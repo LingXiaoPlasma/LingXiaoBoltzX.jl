@@ -41,6 +41,7 @@ function vlasov_stage_update!(
     dvinv = SVector{3, FT}(grid.dv_inv)
     qm = FT(grid.qm)
 
+    has_B0 = fields.has_B0
     AMReX.each_fab(fields.Ex[L]) do mfi, vbx, ex_arr
         gid = Int(AMReX.index(mfi))
         patch = ps.patches[gid]
@@ -52,13 +53,23 @@ function vlasov_stage_update!(
         by_arr = AMReX.array4(fields.By[L], mfi)
         bz_arr = AMReX.array4(fields.Bz[L], mfi)
 
+        if has_B0
+            b0x = AMReX.array4(fields.B0x[L], mfi)
+            b0y = AMReX.array4(fields.B0y[L], mfi)
+            b0z = AMReX.array4(fields.B0z[L], mfi)
+            bx_tot = copy(bx_arr); by_tot = copy(by_arr); bz_tot = copy(bz_arr)
+            @. bx_tot += b0x; @. by_tot += b0y; @. bz_tot += b0z
+        else
+            bx_tot = bx_arr; by_tot = by_arr; bz_tot = bz_arr
+        end
+
         dest = getfield(patch, dest_field)
         fsrc = getfield(patch, src_field)
         fbas = getfield(patch, base_field)
 
         _vlasov_patch_stage!(
             dest, fsrc, fbas, cb, cs, cdt,
-            ex_arr, ey_arr, ez_arr, bx_arr, by_arr, bz_arr,
+            ex_arr, ey_arr, ez_arr, bx_tot, by_tot, bz_tot,
             patch, basis_x, basis_v, inv_dx, vmin, dv, dvinv, qm,
             Val(ND), Val(P), Val(Pv),
         )

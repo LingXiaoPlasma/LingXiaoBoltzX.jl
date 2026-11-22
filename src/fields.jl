@@ -10,17 +10,15 @@
 """
     DGHybridFields{ND}
 
-Macroscopic electromagnetic fields (`Bx, By, Bz, psi, Ex, Ey, Ez`) and fluid moments
-(`n, ux, uy, uz, Pe`) stored in AMReX `MultiFab`s across AMR levels `0:finest_level`.
-
-Each `MultiFab` has `ncomp = P^ND` (one component per spatial GLL node inside an
-element) and `nghost = 1` element along active spatial dimensions so that
-`AMReX.fill_boundary!` supplies all inter-patch, periodic, and MPI neighbor elements
-for strong-form SBP-SAT DG derivatives.
+Macroscopic electromagnetic fields (`Bx, By, Bz, psi, Ex, Ey, Ez, Phi`), optional
+static background field (`B0x, B0y, B0z`), and fluid moments (`n, ux, uy, uz, Pe,
+Pe_par, Pe_perp`) stored in AMReX `MultiFab`s across AMR levels `0:finest_level`.
 """
 mutable struct DGHybridFields{ND}
     P::Int
     n_nodes::Int
+    has_B0::Bool
+    has_cgl::Bool
     Bx::Vector{AMReX.JlMultiFabAllocated}
     By::Vector{AMReX.JlMultiFabAllocated}
     Bz::Vector{AMReX.JlMultiFabAllocated}
@@ -28,12 +26,18 @@ mutable struct DGHybridFields{ND}
     Ex::Vector{AMReX.JlMultiFabAllocated}
     Ey::Vector{AMReX.JlMultiFabAllocated}
     Ez::Vector{AMReX.JlMultiFabAllocated}
+    Phi::Vector{AMReX.JlMultiFabAllocated}
     n::Vector{AMReX.JlMultiFabAllocated}
     ux::Vector{AMReX.JlMultiFabAllocated}
     uy::Vector{AMReX.JlMultiFabAllocated}
     uz::Vector{AMReX.JlMultiFabAllocated}
     Pe::Vector{AMReX.JlMultiFabAllocated}
-    # Reusable scratch MultiFabs per level (zero allocations in hot loops)
+    Pe_par::Vector{AMReX.JlMultiFabAllocated}
+    Pe_perp::Vector{AMReX.JlMultiFabAllocated}
+    B0x::Vector{AMReX.JlMultiFabAllocated}
+    B0y::Vector{AMReX.JlMultiFabAllocated}
+    B0z::Vector{AMReX.JlMultiFabAllocated}
+    # Reusable scratch MultiFabs per level
     Jx::Vector{AMReX.JlMultiFabAllocated}
     Jy::Vector{AMReX.JlMultiFabAllocated}
     Jz::Vector{AMReX.JlMultiFabAllocated}
@@ -50,14 +54,15 @@ mutable struct DGHybridFields{ND}
     rhs_psi::Vector{AMReX.JlMultiFabAllocated}
 end
 
-function DGHybridFields(grid::DGGrid{ND}) where {ND}
+function DGHybridFields(grid::DGGrid{ND}; has_B0::Bool = false, has_cgl::Bool = false) where {ND}
     P = grid.P
     nn = P^ND
     nlev = n_levels(grid)
     alloc_vec(init = 0.0) = [allocate_field_mf(grid, l - 1, nn, 1; init_val = init) for l in 1:nlev]
     return DGHybridFields{ND}(
-        P, nn,
+        P, nn, has_B0, has_cgl,
         alloc_vec(ND == 1 ? grid.Bx0 : 0.0),
+        alloc_vec(0.0),
         alloc_vec(0.0),
         alloc_vec(0.0),
         alloc_vec(0.0),
@@ -83,6 +88,11 @@ function DGHybridFields(grid::DGGrid{ND}) where {ND}
         alloc_vec(0.0),
         alloc_vec(0.0),
         alloc_vec(0.0),
+        alloc_vec(0.0),
+        alloc_vec(0.0),
+        alloc_vec(0.0),
+        alloc_vec(0.0),
+        alloc_vec(0.0),
     )
 end
 
@@ -90,9 +100,7 @@ end
     fill_field_ghosts!(mf, geom, P, ::Val{ND}; is_periodic=(true,true,true), bc_type=:outflow)
 
 Exchange inter-patch, periodic, and MPI guard elements of a DG `MultiFab` via
-`AMReX.fill_boundary!`, then fill non-periodic physical domain guard elements using
-DG-aware extrapolation (`:outflow` copies the boundary trace to the ghost element's
-adjacent face node, `:reflect` mirrors nodes).
+`AMReX.fill_boundary!`, then fill non-periodic physical domain guard elements.
 """
 function fill_field_ghosts!(
         mf::AMReX.JlMultiFab,
@@ -117,7 +125,6 @@ function fill_field_ghosts!(
     AMReX.each_fab(mf) do _, vbx, arr
         rx, ry, rz = AMReX.bounds(vbx)
         @inbounds begin
-            # X physical boundaries
             if !is_periodic[1]
                 if first(rx) == xlo
                     for k in rz, j in ry
@@ -130,7 +137,6 @@ function fill_field_ghosts!(
                     end
                 end
             end
-            # Y physical boundaries
             if ND >= 2 && !is_periodic[2]
                 if first(ry) == ylo
                     for k in rz, i in rx
@@ -143,7 +149,6 @@ function fill_field_ghosts!(
                     end
                 end
             end
-            # Z physical boundaries
             if ND >= 3 && !is_periodic[3]
                 if first(rz) == zlo
                     for j in ry, i in rx

@@ -19,18 +19,26 @@ module LingXiaoXDG
 
 using AMReX
 using FastGaussQuadrature
+using JLD2
+using KernelAbstractions
+using Krylov
 using LinearAlgebra
 using MuladdMacro: @muladd
 using OffsetArrays
+using Polyester: @batch
 using PolynomialBases
 using StaticArrays
 using TimerOutputs: TimerOutput, @timeit, reset_timer!, print_timer
+using WriteVTK
 
 include("basis.jl")
 include("grid.jl")
 include("fields.jl")
+include("field_splitting.jl")
 include("phase_space.jl")
+include("electron_closure.jl")
 include("field_solver.jl")
+include("poisson_solvers.jl")
 include("vlasov_kernels.jl")
 include("amr.jl")
 include("time_integration.jl")
@@ -40,16 +48,24 @@ include("simulation.jl")
 export GLLBasis, gll_basis
 export DGGrid, finest_level, n_levels, ndim_spatial, total_spatial_cells
 export DGHybridFields, fill_field_ghosts!, node_index_1d, node_index_2d, node_index_3d
+export AbstractBackgroundField, UniformBackgroundField, DipoleField, LineDipole2D,
+       evaluate_background_field, fill_background_field!
+export electron_mobility_tensor, initialize_electron_pressure!,
+       advance_electron_pressure_pe!, advance_electron_pressure_cgl!,
+       cgl_pressure_divergence!, apply_inertial_screening!
 export PhasePatch, PhaseSpaceLevel, exchange_vlasov_ghosts!, active_block_ratio
 export activate_halo_blocks!, prune_empty_blocks!
 export spatial_derivative_mf!, compute_current_density!, compute_ohm_electric_field!,
-       faraday_glm_rhs!, solve_fields_subcycled!
+       faraday_glm_rhs!, solve_fields_subcycled!, solve_fields_implicit_midpoint!,
+       compute_faraday_nsub
+export solve_poisson_1d!, solve_poisson_amrex!, solve_poisson!, solve_quasineutral!
 export vlasov_stage_update!, compute_moments!, zhang_shu_limiter!
 export prolongate_dg_1d!, restrict_dg_1d!, prolongate_dg_2d!, restrict_dg_2d!,
        average_down_dg_fields!, average_down_dg_vlasov!,
        fill_coarse_fine_mortar_fields!, fill_coarse_fine_mortar_vlasov!,
        regrid_simulation!
-export compute_vlasov_dt, ssp_rk3_hybrid_step!, ssp_rk2_lowstorage_hybrid_step!
+export compute_vlasov_dt, ssp_rk3_hybrid_step!, ssp_rk2_lowstorage_hybrid_step!,
+       electrostatic_rk2_step!
 export SimulationDiagnostics, compute_diagnostics, write_dg_plotfile
 export Simulation, step!, run_simulation!,
        init_maxwellian!, init_alfven_wave_1d!, init_alfven_wave_2d!, init_alfven_wave_3d!

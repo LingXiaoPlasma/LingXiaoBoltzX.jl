@@ -22,12 +22,22 @@ mutable struct Simulation{ND, FT <: AbstractFloat, P, Pv}
     cfl::Float64
     n_subcycles::Int
     stepper::Symbol
+    field_solver::Symbol
     use_limiter::Bool
     Te::Float64
     gamma_e::Float64
     electron_model::Symbol
+    electron_mass::Float64
+    nu_en::Float64
+    un::NTuple{3, Float64}
+    E0::NTuple{3, Float64}
+    cgl_isotropization_rate::Float64
     eta::Float64
+    eta_h::Float64
+    upwind_fields::Bool
     n_floor::Float64
+    n_bg::Float64
+    poisson_method::Symbol
     bc_type::Symbol
     sparse::Bool
     adapt_sparse::Bool
@@ -37,19 +47,6 @@ mutable struct Simulation{ND, FT <: AbstractFloat, P, Pv}
     timer::TimerOutput
 end
 
-"""
-    Simulation(; dim=1, N_cells=(16,), x_bounds=((0.0, 2π),), Nv=(8, 8, 8),
-               v_bounds=((-3.0, 3.0), (-3.0, 3.0), (-3.0, 3.0)),
-               P=4, Pv=P, FT=Float64, max_grid_size=16, max_level=0,
-               periodic=nothing, periodic_v=false, qm=1.0, Bx0=nothing,
-               ch=nothing, cp=0.1, cfl=0.35, n_subcycles=4, stepper=:ssprk3,
-               use_limiter=true, Te=0.0, gamma_e=5/3, electron_model=:isothermal,
-               eta=0.0, n_floor=1e-4, bc_type=:outflow, sparse=false,
-               adapt_sparse=false, f_spawn=1e-7, f_prune=1e-9, chunk_v=8,
-               refine_boxes=NTuple{6,Float64}[])
-
-Construct an AMReX-backed nodal GLL DG hybrid Vlasov simulation in 1D3V, 2D3V, or 3D3V.
-"""
 function Simulation(;
         dim::Int = 1,
         N_cells::Union{Int, Tuple} = (dim == 1 ? (16,) : dim == 2 ? (8, 8) : (4, 4, 4)),
@@ -74,12 +71,23 @@ function Simulation(;
         cfl::Real = 0.35,
         n_subcycles::Int = 4,
         stepper::Symbol = :ssprk3,
+        field_solver::Symbol = :explicit_rk3,
         use_limiter::Bool = true,
         Te::Real = 0.0,
         gamma_e::Real = 5 / 3,
         electron_model::Symbol = :isothermal,
+        electron_mass::Real = 0.0,
+        nu_en::Real = 0.0,
+        un::NTuple{3, Real} = (0.0, 0.0, 0.0),
+        E0::NTuple{3, Real} = (0.0, 0.0, 0.0),
+        cgl_isotropization_rate::Real = 0.0,
         eta::Real = 0.0,
+        eta_h::Real = 0.0,
+        upwind_fields::Bool = false,
         n_floor::Real = 1.0e-4,
+        n_bg::Real = 1.0,
+        poisson_method::Symbol = :auto,
+        background_field::Union{Nothing, AbstractBackgroundField} = nothing,
         bc_type::Symbol = :outflow,
         sparse::Bool = false,
         adapt_sparse::Bool = false,
@@ -88,8 +96,12 @@ function Simulation(;
         chunk_v::Int = 8,
         refine_boxes::Vector{NTuple{6, Float64}} = NTuple{6, Float64}[],
     )
-    stepper in (:ssprk3, :lowstorage_rk2) || throw(ArgumentError("Unsupported stepper :$stepper (use :ssprk3 or :lowstorage_rk2)"))
-    electron_model in (:isothermal, :adiabatic) || throw(ArgumentError("Unsupported electron_model :$electron_model"))
+    stepper in (:ssprk3, :lowstorage_rk2, :poisson_rk2, :quasineutral) ||
+        throw(ArgumentError("Unsupported stepper :$stepper"))
+    field_solver in (:explicit_rk3, :implicit_midpoint) ||
+        throw(ArgumentError("Unsupported field_solver :$field_solver"))
+    electron_model in (:isothermal, :adiabatic, :pe, :cgl, :inertial) ||
+        throw(ArgumentError("Unsupported electron_model :$electron_model"))
 
     n_sp = N_cells isa Int ? ntuple(_ -> N_cells, Val(dim)) : NTuple{dim, Int}(N_cells)
     xb = if x_bounds isa Tuple{Real, Real}
@@ -121,10 +133,13 @@ function Simulation(;
     bx_ft = gll_basis(Val(P), FT)
     bv_ft = gll_basis(Val(Pv), FT)
     bx_f64 = gll_basis(Val(P), Float64)
-    fields = DGHybridFields(grid)
+    fields = DGHybridFields(grid; has_B0 = (background_field !== nothing), has_cgl = (electron_model === :cgl))
+    if background_field !== nothing
+        fill_background_field!(fields, background_field, bx_f64, grid)
+    end
 
     nlev = n_levels(grid)
-    low_st = (stepper === :lowstorage_rk2)
+    low_st = (stepper in (:lowstorage_rk2, :poisson_rk2, :quasineutral))
     phase = [
         PhaseSpaceLevel(FT, grid, lev; sparse = sparse, low_storage = low_st, chunk_v = chunk_v)
         for lev in 0:(nlev - 1)
@@ -132,26 +147,28 @@ function Simulation(;
 
     return Simulation{dim, FT, P, Pv}(
         grid, bx_ft, bv_ft, bx_f64, fields, phase,
-        0.0, 0, 0.0, Float64(cfl), n_subcycles, stepper, use_limiter,
-        Float64(Te), Float64(gamma_e), electron_model, Float64(eta), Float64(n_floor),
-        bc_type, sparse, adapt_sparse, Float64(f_spawn), Float64(f_prune), chunk_v,
-        TimerOutput(),
+        0.0, 0, 0.0, Float64(cfl), n_subcycles, stepper, field_solver, use_limiter,
+        Float64(Te), Float64(gamma_e), electron_model, Float64(electron_mass),
+        Float64(nu_en), (Float64(un[1]), Float64(un[2]), Float64(un[3])),
+        (Float64(E0[1]), Float64(E0[2]), Float64(E0[3])), Float64(cgl_isotropization_rate),
+        Float64(eta), Float64(eta_h), upwind_fields, Float64(n_floor), Float64(n_bg),
+        poisson_method, bc_type, sparse, adapt_sparse, Float64(f_spawn), Float64(f_prune),
+        chunk_v, TimerOutput(),
     )
 end
 
-"""
-    step!(sim; dt=nothing)
-
-Advance `sim` by one time step (`dt` if specified, otherwise `compute_vlasov_dt(sim)`).
-"""
 function step!(sim::Simulation; dt::Union{Nothing, Real} = nothing)
     dt_val = dt === nothing ? compute_vlasov_dt(sim) : Float64(dt)
     sim.dt = dt_val
 
     if sim.stepper === :ssprk3
         ssp_rk3_hybrid_step!(sim, dt_val)
-    else
+    elseif sim.stepper === :lowstorage_rk2
         ssp_rk2_lowstorage_hybrid_step!(sim, dt_val)
+    elseif sim.stepper === :poisson_rk2
+        electrostatic_rk2_step!(sim, dt_val; mode = :poisson)
+    elseif sim.stepper === :quasineutral
+        electrostatic_rk2_step!(sim, dt_val; mode = :quasineutral)
     end
 
     if sim.sparse && sim.adapt_sparse
@@ -353,11 +370,21 @@ function init_maxwellian!(
         end
 
         compute_moments!(sim.fields, sim.phase[L], sim.basis_v, grid; n_floor = sim.n_floor)
-        compute_ohm_electric_field!(
-            sim.fields, sim.basis_f64, grid, lev;
-            Te = sim.Te, gamma_e = sim.gamma_e,
-            electron_model = sim.electron_model, eta = sim.eta, n_floor = sim.n_floor,
-        )
+        if sim.Te > 0.0
+            initialize_electron_pressure!(sim.fields, grid, sim.Te; gamma_e = sim.gamma_e, electron_model = sim.electron_model, n_floor = sim.n_floor)
+        end
+        if sim.stepper === :poisson_rk2
+            solve_poisson!(sim.fields, sim.basis_f64, grid, lev; n_bg = sim.n_bg, method = sim.poisson_method)
+        elseif sim.stepper === :quasineutral
+            solve_quasineutral!(sim.fields, sim.basis_f64, grid, lev; Te = sim.Te, nu_en = sim.nu_en, electron_mass = sim.electron_mass, E0 = sim.E0, un = sim.un, n_floor = sim.n_floor)
+        else
+            compute_ohm_electric_field!(
+                sim.fields, sim.basis_f64, grid, lev;
+                Te = sim.Te, gamma_e = sim.gamma_e, electron_model = sim.electron_model,
+                electron_mass = sim.electron_mass, nu_en = sim.nu_en, un = sim.un,
+                eta = sim.eta, n_floor = sim.n_floor,
+            )
+        end
     end
     _sync_amr_levels!(sim)
     return sim

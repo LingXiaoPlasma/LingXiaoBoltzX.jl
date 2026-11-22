@@ -100,30 +100,53 @@ function _sync_amr_levels!(sim)
     return nothing
 end
 
-"""
-    ssp_rk3_hybrid_step!(sim, dt)
+function _advance_fields_half!(sim, dt_half::Float64, n_half::Int)
+    grid = sim.grid
+    nlev = n_levels(grid)
+    kw = (;
+        Te = sim.Te, gamma_e = sim.gamma_e, electron_model = sim.electron_model,
+        electron_mass = sim.electron_mass, nu_en = sim.nu_en, un = sim.un,
+        eta = sim.eta, eta_h = sim.eta_h, upwind_fields = sim.upwind_fields,
+        n_floor = sim.n_floor,
+    )
+    for lev in 0:(nlev - 1)
+        if sim.field_solver === :implicit_midpoint
+            solve_fields_implicit_midpoint!(sim.fields, sim.basis_f64, grid, dt_half, lev; kw...)
+        else
+            solve_fields_subcycled!(sim.fields, sim.basis_f64, grid, dt_half, lev; n_sub = n_half, kw...)
+        end
+        if sim.electron_model === :pe
+            advance_electron_pressure_pe!(sim.fields, sim.basis_f64, grid, dt_half, lev; gamma_e = sim.gamma_e, n_floor = sim.n_floor)
+        elseif sim.electron_model === :cgl
+            advance_electron_pressure_cgl!(sim.fields, sim.basis_f64, grid, dt_half, lev; n_floor = sim.n_floor, isotropization_rate = sim.cgl_isotropization_rate)
+        end
+    end
+    return nothing
+end
 
-Advance the coupled Vlasov-Maxwell hybrid system by `dt` using symmetric Strang
-splitting: `dt/2` subcycled SSP-RK3 Faraday-GLM -> full 3-stage SSP-RK3 Vlasov
-update (with moments and Ohm's Law refreshed at every stage) -> `dt/2` subcycled
-SSP-RK3 Faraday-GLM.
-"""
+function _refresh_ohm!(sim)
+    grid = sim.grid
+    nlev = n_levels(grid)
+    for lev in 0:(nlev - 1)
+        compute_ohm_electric_field!(
+            sim.fields, sim.basis_f64, grid, lev;
+            Te = sim.Te, gamma_e = sim.gamma_e, electron_model = sim.electron_model,
+            electron_mass = sim.electron_mass, nu_en = sim.nu_en, un = sim.un,
+            eta = sim.eta, n_floor = sim.n_floor,
+        )
+    end
+    return nothing
+end
+
 function ssp_rk3_hybrid_step!(sim, dt::Real)
     dt_f = Float64(dt)
     grid = sim.grid
     nlev = n_levels(grid)
-    n_half = max(1, cld(sim.n_subcycles, 2))
+    n_sub = sim.n_subcycles > 0 ? sim.n_subcycles : compute_faraday_nsub(sim, dt_f)
+    n_half = max(1, cld(n_sub, 2))
 
     # 1. First Faraday half-step (B^n -> B^{n+1/2})
-    @timeit sim.timer "Field Subcycle" begin
-        for lev in 0:(nlev - 1)
-            solve_fields_subcycled!(
-                sim.fields, sim.basis_f64, grid, 0.5 * dt_f, lev;
-                n_sub = n_half, Te = sim.Te, gamma_e = sim.gamma_e,
-                electron_model = sim.electron_model, eta = sim.eta, n_floor = sim.n_floor,
-            )
-        end
-    end
+    @timeit sim.timer "Field Subcycle" _advance_fields_half!(sim, 0.5 * dt_f, n_half)
     _sync_amr_levels!(sim)
 
     # Save f0 = f^n on all levels
@@ -132,119 +155,45 @@ function ssp_rk3_hybrid_step!(sim, dt::Real)
     end
 
     # 2. Full 3-stage SSP-RK3 Vlasov step
-    # --- Stage 1: f^(1) = f^n + dt * L(f^n) ---
-    @timeit sim.timer "Vlasov Ghost Exchange" _exchange_all_vlasov_ghosts!(sim)
-    @timeit sim.timer "Vlasov Stage Update" begin
-        for lev in 0:(nlev - 1)
-            vlasov_stage_update!(
-                sim.phase[lev + 1], sim.fields, sim.basis_x, sim.basis_v, grid,
-                0.0, 1.0, dt_f; dest_field = :rhs, src_field = :f, base_field = :f0,
-            )
-            _copy_patch_field!(sim.phase[lev + 1], :f, :rhs)
-            if sim.use_limiter
-                zhang_shu_limiter!(sim.phase[lev + 1], sim.basis_x, sim.basis_v)
+    for (cb, cs, cdt) in ((0.0, 1.0, dt_f), (0.75, 0.25, 0.25 * dt_f), (1.0 / 3.0, 2.0 / 3.0, (2.0 / 3.0) * dt_f))
+        @timeit sim.timer "Vlasov Ghost Exchange" _exchange_all_vlasov_ghosts!(sim)
+        @timeit sim.timer "Vlasov Stage Update" begin
+            for lev in 0:(nlev - 1)
+                vlasov_stage_update!(
+                    sim.phase[lev + 1], sim.fields, sim.basis_x, sim.basis_v, grid,
+                    cb, cs, cdt; dest_field = :rhs, src_field = :f, base_field = :f0,
+                )
+                _copy_patch_field!(sim.phase[lev + 1], :f, :rhs)
+                if sim.use_limiter
+                    zhang_shu_limiter!(sim.phase[lev + 1], sim.basis_x, sim.basis_v)
+                end
             end
         end
-    end
-    @timeit sim.timer "Moments" begin
-        for lev in 0:(nlev - 1)
-            compute_moments!(sim.fields, sim.phase[lev + 1], sim.basis_v, grid; n_floor = sim.n_floor)
-            compute_ohm_electric_field!(
-                sim.fields, sim.basis_f64, grid, lev;
-                Te = sim.Te, gamma_e = sim.gamma_e,
-                electron_model = sim.electron_model, eta = sim.eta, n_floor = sim.n_floor,
-            )
-        end
-    end
-    _sync_amr_levels!(sim)
-
-    # --- Stage 2: f^(2) = 3/4 f^n + 1/4 f^(1) + 1/4 dt * L(f^(1)) ---
-    @timeit sim.timer "Vlasov Ghost Exchange" _exchange_all_vlasov_ghosts!(sim)
-    @timeit sim.timer "Vlasov Stage Update" begin
-        for lev in 0:(nlev - 1)
-            vlasov_stage_update!(
-                sim.phase[lev + 1], sim.fields, sim.basis_x, sim.basis_v, grid,
-                0.75, 0.25, 0.25 * dt_f; dest_field = :rhs, src_field = :f, base_field = :f0,
-            )
-            _copy_patch_field!(sim.phase[lev + 1], :f, :rhs)
-            if sim.use_limiter
-                zhang_shu_limiter!(sim.phase[lev + 1], sim.basis_x, sim.basis_v)
+        @timeit sim.timer "Moments" begin
+            for lev in 0:(nlev - 1)
+                compute_moments!(sim.fields, sim.phase[lev + 1], sim.basis_v, grid; n_floor = sim.n_floor)
             end
+            _refresh_ohm!(sim)
         end
+        _sync_amr_levels!(sim)
     end
-    @timeit sim.timer "Moments" begin
-        for lev in 0:(nlev - 1)
-            compute_moments!(sim.fields, sim.phase[lev + 1], sim.basis_v, grid; n_floor = sim.n_floor)
-            compute_ohm_electric_field!(
-                sim.fields, sim.basis_f64, grid, lev;
-                Te = sim.Te, gamma_e = sim.gamma_e,
-                electron_model = sim.electron_model, eta = sim.eta, n_floor = sim.n_floor,
-            )
-        end
-    end
-    _sync_amr_levels!(sim)
-
-    # --- Stage 3: f^(n+1) = 1/3 f^n + 2/3 f^(2) + 2/3 dt * L(f^(2)) ---
-    @timeit sim.timer "Vlasov Ghost Exchange" _exchange_all_vlasov_ghosts!(sim)
-    @timeit sim.timer "Vlasov Stage Update" begin
-        for lev in 0:(nlev - 1)
-            vlasov_stage_update!(
-                sim.phase[lev + 1], sim.fields, sim.basis_x, sim.basis_v, grid,
-                1.0 / 3.0, 2.0 / 3.0, (2.0 / 3.0) * dt_f;
-                dest_field = :rhs, src_field = :f, base_field = :f0,
-            )
-            _copy_patch_field!(sim.phase[lev + 1], :f, :rhs)
-            if sim.use_limiter
-                zhang_shu_limiter!(sim.phase[lev + 1], sim.basis_x, sim.basis_v)
-            end
-        end
-    end
-    @timeit sim.timer "Moments" begin
-        for lev in 0:(nlev - 1)
-            compute_moments!(sim.fields, sim.phase[lev + 1], sim.basis_v, grid; n_floor = sim.n_floor)
-        end
-    end
-    _sync_amr_levels!(sim)
 
     # 3. Second Faraday half-step (B^{n+1/2} -> B^{n+1})
-    @timeit sim.timer "Field Subcycle" begin
-        for lev in 0:(nlev - 1)
-            solve_fields_subcycled!(
-                sim.fields, sim.basis_f64, grid, 0.5 * dt_f, lev;
-                n_sub = n_half, Te = sim.Te, gamma_e = sim.gamma_e,
-                electron_model = sim.electron_model, eta = sim.eta, n_floor = sim.n_floor,
-            )
-        end
-    end
+    @timeit sim.timer "Field Subcycle" _advance_fields_half!(sim, 0.5 * dt_f, n_half)
     _sync_amr_levels!(sim)
     return nothing
 end
 
-"""
-    ssp_rk2_lowstorage_hybrid_step!(sim, dt)
-
-Advance the coupled Vlasov-Maxwell hybrid system by `dt` using symmetric Strang
-splitting with 2-register SSP-RK2 (Heun's method) for `f`.
-"""
 function ssp_rk2_lowstorage_hybrid_step!(sim, dt::Real)
     dt_f = Float64(dt)
     grid = sim.grid
     nlev = n_levels(grid)
-    n_half = max(1, cld(sim.n_subcycles, 2))
+    n_sub = sim.n_subcycles > 0 ? sim.n_subcycles : compute_faraday_nsub(sim, dt_f)
+    n_half = max(1, cld(n_sub, 2))
 
-    # 1. First Faraday half-step
-    @timeit sim.timer "Field Subcycle" begin
-        for lev in 0:(nlev - 1)
-            solve_fields_subcycled!(
-                sim.fields, sim.basis_f64, grid, 0.5 * dt_f, lev;
-                n_sub = n_half, Te = sim.Te, gamma_e = sim.gamma_e,
-                electron_model = sim.electron_model, eta = sim.eta, n_floor = sim.n_floor,
-            )
-        end
-    end
+    @timeit sim.timer "Field Subcycle" _advance_fields_half!(sim, 0.5 * dt_f, n_half)
     _sync_amr_levels!(sim)
 
-    # 2. Stage 1: f0 = f^n + dt * L(f^n), then swap
     @timeit sim.timer "Vlasov Ghost Exchange" _exchange_all_vlasov_ghosts!(sim)
     @timeit sim.timer "Vlasov Stage Update" begin
         for lev in 0:(nlev - 1)
@@ -262,15 +211,10 @@ function ssp_rk2_lowstorage_hybrid_step!(sim, dt::Real)
             zhang_shu_limiter!(sim.phase[lev + 1], sim.basis_x, sim.basis_v)
         end
         compute_moments!(sim.fields, sim.phase[lev + 1], sim.basis_v, grid; n_floor = sim.n_floor)
-        compute_ohm_electric_field!(
-            sim.fields, sim.basis_f64, grid, lev;
-            Te = sim.Te, gamma_e = sim.gamma_e,
-            electron_model = sim.electron_model, eta = sim.eta, n_floor = sim.n_floor,
-        )
     end
+    _refresh_ohm!(sim)
     _sync_amr_levels!(sim)
 
-    # 3. Stage 2: f_next = 0.5 f^n + 0.5 f^(1) + 0.5 dt * L(f^(1))
     @timeit sim.timer "Vlasov Ghost Exchange" _exchange_all_vlasov_ghosts!(sim)
     @timeit sim.timer "Vlasov Stage Update" begin
         for lev in 0:(nlev - 1)
@@ -291,16 +235,64 @@ function ssp_rk2_lowstorage_hybrid_step!(sim, dt::Real)
     end
     _sync_amr_levels!(sim)
 
-    # 4. Second Faraday half-step
-    @timeit sim.timer "Field Subcycle" begin
+    @timeit sim.timer "Field Subcycle" _advance_fields_half!(sim, 0.5 * dt_f, n_half)
+    _sync_amr_levels!(sim)
+    return nothing
+end
+
+"""
+    electrostatic_rk2_step!(sim, dt; mode=:poisson)
+
+2-stage SSP-RK2 electrostatic Vlasov-Poisson (`mode = :poisson`) or periodic E-region
+quasineutral (`mode = :quasineutral`) time step.
+"""
+function electrostatic_rk2_step!(sim, dt::Real; mode::Symbol = :poisson)
+    dt_f = Float64(dt)
+    grid = sim.grid
+    nlev = n_levels(grid)
+
+    function solve_E!()
         for lev in 0:(nlev - 1)
-            solve_fields_subcycled!(
-                sim.fields, sim.basis_f64, grid, 0.5 * dt_f, lev;
-                n_sub = n_half, Te = sim.Te, gamma_e = sim.gamma_e,
-                electron_model = sim.electron_model, eta = sim.eta, n_floor = sim.n_floor,
-            )
+            if mode === :poisson
+                solve_poisson!(sim.fields, sim.basis_f64, grid, lev; n_bg = sim.n_bg, method = sim.poisson_method)
+            else
+                solve_quasineutral!(
+                    sim.fields, sim.basis_f64, grid, lev;
+                    Te = sim.Te, nu_en = sim.nu_en, electron_mass = sim.electron_mass,
+                    E0 = sim.E0, un = sim.un, n_floor = sim.n_floor,
+                )
+            end
         end
     end
-    _sync_amr_levels!(sim)
+
+    # Stage 1
+    _exchange_all_vlasov_ghosts!(sim)
+    for lev in 0:(nlev - 1)
+        vlasov_stage_update!(
+            sim.phase[lev + 1], sim.fields, sim.basis_x, sim.basis_v, grid,
+            0.0, 1.0, dt_f; dest_field = :f0, src_field = :f, base_field = :f,
+        )
+        for patch in values(sim.phase[lev + 1].patches)
+            patch.f, patch.f0 = patch.f0, patch.f
+        end
+        sim.use_limiter && zhang_shu_limiter!(sim.phase[lev + 1], sim.basis_x, sim.basis_v)
+        compute_moments!(sim.fields, sim.phase[lev + 1], sim.basis_v, grid; n_floor = sim.n_floor)
+    end
+    solve_E!()
+
+    # Stage 2
+    _exchange_all_vlasov_ghosts!(sim)
+    for lev in 0:(nlev - 1)
+        vlasov_stage_update!(
+            sim.phase[lev + 1], sim.fields, sim.basis_x, sim.basis_v, grid,
+            0.5, 0.5, 0.5 * dt_f; dest_field = :f0, src_field = :f, base_field = :f0,
+        )
+        for patch in values(sim.phase[lev + 1].patches)
+            patch.f, patch.f0 = patch.f0, patch.f
+        end
+        sim.use_limiter && zhang_shu_limiter!(sim.phase[lev + 1], sim.basis_x, sim.basis_v)
+        compute_moments!(sim.fields, sim.phase[lev + 1], sim.basis_v, grid; n_floor = sim.n_floor)
+    end
+    solve_E!()
     return nothing
 end
