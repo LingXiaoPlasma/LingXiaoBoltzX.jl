@@ -32,6 +32,7 @@ using TimerOutputs: TimerOutput, @timeit, reset_timer!, print_timer
 using WriteVTK
 
 include("basis.jl")
+include("normalization.jl")
 include("grid.jl")
 include("fields.jl")
 include("field_splitting.jl")
@@ -42,6 +43,7 @@ include("electron_closure.jl")
 include("field_solver.jl")
 include("poisson_solvers.jl")
 include("vlasov_kernels.jl")
+include("gpu_kernels.jl")
 include("collisions.jl")
 include("multispecies.jl")
 include("ionosphere_coupling.jl")
@@ -51,7 +53,15 @@ include("cfl_alleviation.jl")
 include("io.jl")
 include("simulation.jl")
 
+function cuda_backend()
+    error("CUDA.jl is not loaded; run `using CUDA` to enable the LingXiaoXDGCUDAExt GPU backend.")
+end
+
 export GLLBasis, gll_basis
+export HybridUnits, to_normalized_velocity, to_si_velocity, to_normalized_length, to_si_length,
+       to_normalized_time, to_si_time, to_normalized_B, to_si_B, to_normalized_E, to_si_E,
+       to_normalized_density, to_si_density
+export ka_vlasov_stage_update_1d!, cuda_backend
 export DGGrid, finest_level, n_levels, ndim_spatial, total_spatial_cells
 export DGHybridFields, fill_field_ghosts!, node_index_1d, node_index_2d, node_index_3d
 export AbstractBackgroundField, UniformBackgroundField, DipoleField, LineDipole2D,
@@ -87,7 +97,9 @@ export prolongate_dg_1d!, restrict_dg_1d!, prolongate_dg_2d!, restrict_dg_2d!,
        regrid_simulation!
 export compute_vlasov_dt, ssp_rk3_hybrid_step!, ssp_rk2_lowstorage_hybrid_step!,
        electrostatic_rk2_step!
-export SimulationDiagnostics, compute_diagnostics, write_dg_plotfile
+export SimulationDiagnostics, compute_diagnostics, write_dg_plotfile,
+       save_checkpoint, load_checkpoint!, write_vtk_vdf,
+       AbstractCallback, SummaryCallback, PlotfileCallback, CheckpointCallback
 export Simulation, step!, run_simulation!,
        init_maxwellian!, init_alfven_wave_1d!, init_alfven_wave_2d!, init_alfven_wave_3d!
 

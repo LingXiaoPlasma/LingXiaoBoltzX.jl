@@ -179,3 +179,175 @@ function write_dg_plotfile(filename::AbstractString, sim; hdf5::Bool = false)
     end
     return filename
 end
+
+# ==============================================================================
+# Native AMReX VisMF + JLD2 Checkpoint / Restart
+# ==============================================================================
+
+"""
+    save_checkpoint(dir::AbstractString, sim)
+
+Save a full restart checkpoint to `dir`:
+- All macroscopic field `MultiFab`s (`Bx, By, Bz, psi, Ex, Ey, Ez, n, ux, uy, uz, Pe`)
+  are written using native AMReX `vismf_write` (parallel-safe).
+- Per-rank `PhasePatch` arrays and simulation metadata (`t, step, dt`) are saved via `JLD2`.
+"""
+function save_checkpoint(dir::AbstractString, sim)
+    mkpath(dir)
+    nlev = n_levels(sim.grid)
+    field_names = (:Bx, :By, :Bz, :psi, :Ex, :Ey, :Ez, :n, :ux, :uy, :uz, :Pe)
+    for lev in 0:(nlev - 1)
+        L = lev + 1
+        ldir = joinpath(dir, "Level_$(lev)")
+        mkpath(ldir)
+        for fn in field_names
+            mf = getfield(sim.fields, fn)[L]
+            AMReX.vismf_write(mf, joinpath(ldir, String(fn)))
+        end
+    end
+
+    rank = Int(AMReX.parallel_myproc())
+    patch_data = Vector{Dict{Int, NamedTuple}}(undef, nlev)
+    for lev in 0:(nlev - 1)
+        d = Dict{Int, NamedTuple}()
+        for (gid, p) in sim.phase[lev + 1].patches
+            d[gid] = (
+                n_active = p.n_active,
+                f = p.f[:, :, :, :, 1:p.n_active],
+                block_coords = p.block_coords[:, 1:p.n_active],
+            )
+        end
+        patch_data[lev + 1] = d
+    end
+
+    jld_path = joinpath(dir, "phase_rank_$(rank).jld2")
+    JLD2.jldsave(jld_path; t = sim.t, step = sim.step, dt = sim.dt, patch_data = patch_data)
+    return dir
+end
+
+"""
+    load_checkpoint!(dir::AbstractString, sim)
+
+Restore field `MultiFab`s via `AMReX.vismf_read!` and `PhasePatch` arrays + metadata
+from `JLD2` into an already-allocated `sim`.
+"""
+function load_checkpoint!(dir::AbstractString, sim)
+    nlev = n_levels(sim.grid)
+    field_names = (:Bx, :By, :Bz, :psi, :Ex, :Ey, :Ez, :n, :ux, :uy, :uz, :Pe)
+    for lev in 0:(nlev - 1)
+        L = lev + 1
+        ldir = joinpath(dir, "Level_$(lev)")
+        for fn in field_names
+            mf = getfield(sim.fields, fn)[L]
+            AMReX.vismf_read!(mf, joinpath(ldir, String(fn)))
+        end
+    end
+
+    rank = Int(AMReX.parallel_myproc())
+    jld_path = joinpath(dir, "phase_rank_$(rank).jld2")
+    data = JLD2.load(jld_path)
+    sim.t = Float64(data["t"])
+    sim.step = Int(data["step"])
+    sim.dt = Float64(data["dt"])
+    patch_data = data["patch_data"]
+
+    for lev in 0:(nlev - 1)
+        ps = sim.phase[lev + 1]
+        for (gid, pdata) in patch_data[lev + 1]
+            patch = ps.patches[gid]
+            na = Int(pdata.n_active)
+            patch.n_active = na
+            patch.f[:, :, :, :, 1:na] .= pdata.f
+            patch.f0[:, :, :, :, 1:na] .= pdata.f
+            patch.block_coords[:, 1:na] .= pdata.block_coords
+            _build_patch_neighbors!(patch, sim.grid.periodic_v)
+        end
+    end
+    return sim
+end
+
+# ==============================================================================
+# 3D Velocity Distribution Function (VDF) ParaView .vtr Export
+# ==============================================================================
+
+"""
+    write_vtk_vdf(filename::AbstractString, sim; cell=(0, 0, 0), sp_node=1, lev=0)
+
+Export the 3D velocity distribution `f(vx, vy, vz)` at 0-based AMReX spatial cell
+`cell` and GLL node `sp_node` to a rectilinear VTK file (`filename.vtr`) for ParaView.
+"""
+function write_vtk_vdf(filename::AbstractString, sim; cell::NTuple{3, Int} = (0, 0, 0), sp_node::Int = 1, lev::Int = 0)
+    grid = sim.grid
+    Pv = grid.Pv
+    nvx, nvy, nvz = grid.Nv
+    ξv = sim.basis_v.ξ
+
+    vx_coords = [grid.vmin[1] + grid.dv[1] * ((iv - 1) + (Float64(ξv[a]) + 1.0) * 0.5) for iv in 1:nvx for a in 1:Pv]
+    vy_coords = [grid.vmin[2] + grid.dv[2] * ((iv - 1) + (Float64(ξv[a]) + 1.0) * 0.5) for iv in 1:nvy for a in 1:Pv]
+    vz_coords = [grid.vmin[3] + grid.dv[3] * ((iv - 1) + (Float64(ξv[a]) + 1.0) * 0.5) for iv in 1:nvz for a in 1:Pv]
+
+    vdf = zeros(Float64, nvx * Pv, nvy * Pv, nvz * Pv)
+    ci, cj, ck = Int32(cell[1]), Int32(cell[2]), Int32(cell[3])
+    for patch in values(sim.phase[lev + 1].patches)
+        coords = patch.block_coords
+        @inbounds for b in 1:patch.n_active
+            (coords[1, b] == ci && coords[2, b] == cj && coords[3, b] == ck) || continue
+            ivx, ivy, ivz = Int(coords[4, b]), Int(coords[5, b]), Int(coords[6, b])
+            for δ in 1:Pv, γ in 1:Pv, β in 1:Pv
+                vdf[(ivx - 1) * Pv + β, (ivy - 1) * Pv + γ, (ivz - 1) * Pv + δ] = Float64(patch.f[β, γ, δ, sp_node, b])
+            end
+        end
+    end
+
+    out = WriteVTK.vtk_grid(String(filename), vx_coords, vy_coords, vz_coords) do vtk
+        vtk["f"] = vdf
+    end
+    return first(out)
+end
+
+# ==============================================================================
+# Simulation Callbacks (Summary, Plotfile, Checkpoint)
+# ==============================================================================
+
+abstract type AbstractCallback end
+
+struct SummaryCallback <: AbstractCallback
+    interval::Int
+    history::Vector{SimulationDiagnostics}
+end
+SummaryCallback(interval::Int = 10) = SummaryCallback(interval, SimulationDiagnostics[])
+
+function (cb::SummaryCallback)(sim)
+    if sim.step % cb.interval == 0
+        push!(cb.history, compute_diagnostics(sim))
+    end
+    return nothing
+end
+
+struct PlotfileCallback <: AbstractCallback
+    prefix::String
+    interval::Int
+    hdf5::Bool
+end
+PlotfileCallback(prefix::AbstractString, interval::Int = 10; hdf5::Bool = false) =
+    PlotfileCallback(String(prefix), interval, hdf5)
+
+function (cb::PlotfileCallback)(sim)
+    if sim.step % cb.interval == 0
+        write_dg_plotfile("$(cb.prefix)_$(lpad(sim.step, 5, '0'))", sim; hdf5 = cb.hdf5)
+    end
+    return nothing
+end
+
+struct CheckpointCallback <: AbstractCallback
+    prefix::String
+    interval::Int
+end
+CheckpointCallback(prefix::AbstractString, interval::Int = 50) = CheckpointCallback(String(prefix), interval)
+
+function (cb::CheckpointCallback)(sim)
+    if sim.step % cb.interval == 0
+        save_checkpoint("$(cb.prefix)_$(lpad(sim.step, 5, '0'))", sim)
+    end
+    return nothing
+end

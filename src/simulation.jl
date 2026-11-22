@@ -217,7 +217,13 @@ end
 
 Advance `sim` until `sim.t >= t_end` (or `max_steps` steps).
 """
-function run_simulation!(sim::Simulation; t_end::Real, dt::Union{Nothing, Real} = nothing, max_steps::Int = 100_000)
+function run_simulation!(
+        sim::Simulation;
+        t_end::Real,
+        dt::Union{Nothing, Real} = nothing,
+        max_steps::Int = 100_000,
+        callbacks::AbstractVector{<:AbstractCallback} = AbstractCallback[],
+    )
     t_target = Float64(t_end)
     n = 0
     while sim.t < t_target - 1.0e-12 && n < max_steps
@@ -225,6 +231,9 @@ function run_simulation!(sim::Simulation; t_end::Real, dt::Union{Nothing, Real} 
         dt_step = min(dt_step, t_target - sim.t)
         step!(sim; dt = dt_step)
         n += 1
+        for cb in callbacks
+            cb(sim)
+        end
     end
     return sim
 end
