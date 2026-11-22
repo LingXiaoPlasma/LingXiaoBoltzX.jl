@@ -65,14 +65,81 @@ function _copy_patch_field!(ps::PhaseSpaceLevel, dst_sym::Symbol, src_sym::Symbo
     return nothing
 end
 
+function _apply_physics_hooks_after_vlasov!(sim, dt_f::Float64)
+    grid = sim.grid
+    nlev = n_levels(grid)
+    # Collisions & ion-neutral sources
+    if sim.collisions !== nothing
+        if sim.collisions isa BGKCollisionOperator
+            for lev in 0:(nlev - 1)
+                if sim.multispecies !== nothing
+                    for s in 1:length(sim.multispecies.species)
+                        bgk_collision_step!(sim.multispecies.phases[s][lev + 1], sim.collisions, sim.basis_v, grid, dt_f)
+                    end
+                else
+                    bgk_collision_step!(sim.phase[lev + 1], sim.collisions, sim.basis_v, grid, dt_f)
+                end
+            end
+        elseif sim.collisions isa DoughertyCollisionOperator
+            for lev in 0:(nlev - 1)
+                if sim.multispecies !== nothing
+                    for s in 1:length(sim.multispecies.species)
+                        dougherty_collision_step!(sim.multispecies.phases[s][lev + 1], sim.collisions, sim.basis_v, grid, dt_f)
+                    end
+                else
+                    dougherty_collision_step!(sim.phase[lev + 1], sim.collisions, sim.basis_v, grid, dt_f)
+                end
+            end
+        elseif sim.collisions isa CoulombCollisionOperator && sim.multispecies !== nothing
+            for lev in 0:(nlev - 1)
+                coulomb_collision_step!(sim.multispecies, sim.collisions, sim.basis_v, grid, dt_f, lev)
+            end
+        end
+    end
+    if sim.ion_source !== nothing
+        for lev in 0:(nlev - 1)
+            ion_source_step!(sim.phase[lev + 1], sim.ion_source, sim.basis_x, sim.basis_v, grid, dt_f)
+        end
+    end
+    # Obstacles & 3D Ionosphere coupling
+    if sim.obstacle !== nothing && sim.obstacle_masks !== nothing
+        for lev in 0:(nlev - 1)
+            if sim.multispecies !== nothing
+                for s in 1:length(sim.multispecies.species)
+                    apply_obstacle_particles!(sim.multispecies.phases[s][lev + 1], sim.obstacle, sim.obstacle_masks[lev + 1], sim.basis_x, sim.basis_v, grid, lev)
+                end
+            else
+                apply_obstacle_particles!(sim.phase[lev + 1], sim.obstacle, sim.obstacle_masks[lev + 1], sim.basis_x, sim.basis_v, grid, lev)
+            end
+            apply_obstacle_fields!(sim.fields, sim.obstacle, sim.obstacle_masks[lev + 1], sim.basis_f64, grid, lev)
+        end
+    end
+    if sim.ionosphere !== nothing && ndim_spatial(grid) == 3
+        update_ionosphere!(sim.ionosphere, sim.fields, sim.basis_f64, grid, sim.t, 0)
+        apply_ionosphere_fields_3d!(sim.fields, sim.ionosphere, sim.basis_f64, grid, 0)
+    end
+    if sim.bcs !== nothing
+        for lev in 0:(nlev - 1)
+            apply_domain_boundaries_fields!(sim.fields, grid, sim.bcs, lev)
+        end
+    end
+    return nothing
+end
+
 function _exchange_all_vlasov_ghosts!(sim)
     grid = sim.grid
     nlev = n_levels(grid)
-    for lev in 0:(nlev - 1)
-        geom = AMReX.geometry(grid, lev)
-        exchange_vlasov_ghosts!(sim.phase[lev + 1], geom, grid; bc_type = sim.bc_type)
-        if lev > 0
-            fill_coarse_fine_mortar_vlasov!(sim.phase[lev + 1], sim.phase[lev], sim.basis_x, grid)
+    phase_lists = sim.multispecies !== nothing ? sim.multispecies.phases : (sim.phase,)
+    for pl in phase_lists
+        for lev in 0:(nlev - 1)
+            geom = AMReX.geometry(grid, lev)
+            exchange_vlasov_ghosts!(pl[lev + 1], geom, grid; bc_type = sim.bc_type)
+            if sim.bcs !== nothing
+                apply_domain_boundaries_vlasov!(pl[lev + 1], geom, sim.basis_v, grid, sim.bcs)
+            end
+            if lev > 0
+                fill_coarse_fine_mortar_vlasov!(pl[lev + 1], pl[lev], sim.basis_x, grid)
+            end
         end
     end
     return nothing
@@ -109,11 +176,15 @@ function _advance_fields_half!(sim, dt_half::Float64, n_half::Int)
         eta = sim.eta, eta_h = sim.eta_h, upwind_fields = sim.upwind_fields,
         n_floor = sim.n_floor,
     )
+    post_ohm = (sim.obstacle !== nothing && sim.obstacle_masks !== nothing) ?
+        (l -> apply_obstacle_fields!(sim.fields, sim.obstacle, sim.obstacle_masks[l + 1], sim.basis_f64, grid, l)) :
+        nothing
     for lev in 0:(nlev - 1)
         if sim.field_solver === :implicit_midpoint
             solve_fields_implicit_midpoint!(sim.fields, sim.basis_f64, grid, dt_half, lev; kw...)
+            post_ohm !== nothing && post_ohm(lev)
         else
-            solve_fields_subcycled!(sim.fields, sim.basis_f64, grid, dt_half, lev; n_sub = n_half, kw...)
+            solve_fields_subcycled!(sim.fields, sim.basis_f64, grid, dt_half, lev; n_sub = n_half, post_ohm_fn = post_ohm, kw...)
         end
         if sim.electron_model === :pe
             advance_electron_pressure_pe!(sim.fields, sim.basis_f64, grid, dt_half, lev; gamma_e = sim.gamma_e, n_floor = sim.n_floor)
@@ -149,37 +220,61 @@ function ssp_rk3_hybrid_step!(sim, dt::Real)
     @timeit sim.timer "Field Subcycle" _advance_fields_half!(sim, 0.5 * dt_f, n_half)
     _sync_amr_levels!(sim)
 
-    # Save f0 = f^n on all levels
-    for lev in 0:(nlev - 1)
-        _copy_patch_field!(sim.phase[lev + 1], :f0, :f)
+    # Save f0 = f^n on all levels (all species)
+    ms = sim.multispecies
+    n_sp = ms === nothing ? 1 : length(ms.species)
+    for s in 1:n_sp, lev in 0:(nlev - 1)
+        ps = ms === nothing ? sim.phase[lev + 1] : ms.phases[s][lev + 1]
+        _copy_patch_field!(ps, :f0, :f)
     end
 
     # 2. Full 3-stage SSP-RK3 Vlasov step
     for (cb, cs, cdt) in ((0.0, 1.0, dt_f), (0.75, 0.25, 0.25 * dt_f), (1.0 / 3.0, 2.0 / 3.0, (2.0 / 3.0) * dt_f))
         @timeit sim.timer "Vlasov Ghost Exchange" _exchange_all_vlasov_ghosts!(sim)
         @timeit sim.timer "Vlasov Stage Update" begin
-            for lev in 0:(nlev - 1)
+            for s in 1:n_sp, lev in 0:(nlev - 1)
+                ps = ms === nothing ? sim.phase[lev + 1] : ms.phases[s][lev + 1]
+                qm_s = ms === nothing ? nothing : ms.species[s].qm
+                ct_imf = sim.obstacle_masks === nothing ? nothing : sim.obstacle_masks[lev + 1]
                 vlasov_stage_update!(
-                    sim.phase[lev + 1], sim.fields, sim.basis_x, sim.basis_v, grid,
+                    ps, sim.fields, sim.basis_x, sim.basis_v, grid,
                     cb, cs, cdt; dest_field = :rhs, src_field = :f, base_field = :f0,
+                    qm_override = qm_s, cell_type_imf = ct_imf,
                 )
-                _copy_patch_field!(sim.phase[lev + 1], :f, :rhs)
+                _copy_patch_field!(ps, :f, :rhs)
                 if sim.use_limiter
-                    zhang_shu_limiter!(sim.phase[lev + 1], sim.basis_x, sim.basis_v)
+                    zhang_shu_limiter!(ps, sim.basis_x, sim.basis_v)
                 end
             end
         end
         @timeit sim.timer "Moments" begin
             for lev in 0:(nlev - 1)
-                compute_moments!(sim.fields, sim.phase[lev + 1], sim.basis_v, grid; n_floor = sim.n_floor)
+                if ms !== nothing
+                    compute_multispecies_moments!(sim.fields, ms, sim.basis_v, grid, lev; n_floor = sim.n_floor)
+                else
+                    compute_moments!(sim.fields, sim.phase[lev + 1], sim.basis_v, grid; n_floor = sim.n_floor)
+                end
             end
             _refresh_ohm!(sim)
         end
         _sync_amr_levels!(sim)
     end
 
+    # Apply collisions, ion sources, obstacles, ionosphere, and outer field BCs
+    _apply_physics_hooks_after_vlasov!(sim, dt_f)
+    for lev in 0:(nlev - 1)
+        if ms !== nothing
+            compute_multispecies_moments!(sim.fields, ms, sim.basis_v, grid, lev; n_floor = sim.n_floor)
+        else
+            compute_moments!(sim.fields, sim.phase[lev + 1], sim.basis_v, grid; n_floor = sim.n_floor)
+        end
+    end
+
     # 3. Second Faraday half-step (B^{n+1/2} -> B^{n+1})
     @timeit sim.timer "Field Subcycle" _advance_fields_half!(sim, 0.5 * dt_f, n_half)
+    if sim.bcs !== nothing
+        for lev in 0:(nlev - 1); apply_domain_boundaries_fields!(sim.fields, grid, sim.bcs, lev); end
+    end
     _sync_amr_levels!(sim)
     return nothing
 end

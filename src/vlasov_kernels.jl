@@ -31,6 +31,8 @@ function vlasov_stage_update!(
         dest_field::Symbol = :rhs,
         src_field::Symbol = :f,
         base_field::Symbol = :f0,
+        qm_override::Union{Nothing, Real} = nothing,
+        cell_type_imf::Union{Nothing, AMReX.JliMultiFab} = nothing,
     ) where {ND, FT, P, Pv}
     L = ps.lev + 1
     geom = AMReX.geometry(grid, ps.lev)
@@ -39,7 +41,7 @@ function vlasov_stage_update!(
     vmin = SVector{3, FT}(grid.vmin)
     dv   = SVector{3, FT}(grid.dv)
     dvinv = SVector{3, FT}(grid.dv_inv)
-    qm = FT(grid.qm)
+    qm = FT(qm_override === nothing ? grid.qm : qm_override)
 
     has_B0 = fields.has_B0
     AMReX.each_fab(fields.Ex[L]) do mfi, vbx, ex_arr
@@ -52,6 +54,7 @@ function vlasov_stage_update!(
         bx_arr = AMReX.array4(fields.Bx[L], mfi)
         by_arr = AMReX.array4(fields.By[L], mfi)
         bz_arr = AMReX.array4(fields.Bz[L], mfi)
+        ct_arr = cell_type_imf === nothing ? nothing : AMReX.iarray4(cell_type_imf, mfi)
 
         if has_B0
             b0x = AMReX.array4(fields.B0x[L], mfi)
@@ -71,7 +74,7 @@ function vlasov_stage_update!(
             dest, fsrc, fbas, cb, cs, cdt,
             ex_arr, ey_arr, ez_arr, bx_tot, by_tot, bz_tot,
             patch, basis_x, basis_v, inv_dx, vmin, dv, dvinv, qm,
-            Val(ND), Val(P), Val(Pv),
+            Val(ND), Val(P), Val(Pv), ct_arr,
         )
     end
     return nothing
@@ -93,6 +96,7 @@ end
         dv_inv::SVector{3, FT},
         qm::FT,
         ::Val{1}, ::Val{P}, ::Val{Pv},
+        ct_arr = nothing,
     ) where {FT, P, Pv}
     Dwx = basis_x.D_weak; winvx = basis_x.w_inv
     ξv = basis_v.ξ; Dwv = basis_v.D_weak; winvv = basis_v.w_inv
@@ -207,6 +211,7 @@ end
         dv_inv::SVector{3, FT},
         qm::FT,
         ::Val{2}, ::Val{P}, ::Val{Pv},
+        ct_arr = nothing,
     ) where {FT, P, Pv}
     Dwx = basis_x.D_weak; winvx = basis_x.w_inv
     ξv = basis_v.ξ; Dwv = basis_v.D_weak; winvv = basis_v.w_inv
@@ -283,28 +288,38 @@ end
                         Lvz = Lvz .- _upwind(a_z, nbr, own) .* winvv[1]
                     end
 
-                    # Spatial x & y
-                    Lx = z; Ly = z
-                    for m in 1:P
-                        Lx = Lx .+ Dwx[ax, m] .* _vrow(f, γ, δ, node_index_2d(m, ay, P), b, Val(Pv))
-                        Ly = Ly .+ Dwx[ay, m] .* _vrow(f, γ, δ, node_index_2d(ax, m, P), b, Val(Pv))
-                    end
-                    Lx = Lx .* vx
-                    Ly = Ly .* vy
+                    # Spatial x & y (switches to conservative GLL sub-cell upwind FV on obstacle cut cells)
+                    is_cut = ct_arr !== nothing && ct_arr[ci, cj, ck, 1] == Int32(1)
+                    if is_cut
+                        fl_x = ax == 1 ? (n_xm == 0 ? _bcrow(bc_xm, γ, δ, ay, fc_x, iv, Val(Pv)) : _vrow(f, γ, δ, node_index_2d(P, ay, P), n_xm, Val(Pv))) : _vrow(f, γ, δ, node_index_2d(ax - 1, ay, P), b, Val(Pv))
+                        fr_x = ax == P ? (n_xp == 0 ? _bcrow(bc_xp, γ, δ, ay, fc_x, iv, Val(Pv)) : _vrow(f, γ, δ, node_index_2d(1, ay, P), n_xp, Val(Pv))) : _vrow(f, γ, δ, node_index_2d(ax + 1, ay, P), b, Val(Pv))
+                        Lx = (_upwind(vx, own, fr_x) .- _upwind(vx, fl_x, own)) .* winvx[ax]
+                        fl_y = ay == 1 ? (n_ym == 0 ? _bcrow(bc_ym, γ, δ, ax, fc_y, iv, Val(Pv)) : _vrow(f, γ, δ, node_index_2d(ax, P, P), n_ym, Val(Pv))) : _vrow(f, γ, δ, node_index_2d(ax, ay - 1, P), b, Val(Pv))
+                        fr_y = ay == P ? (n_yp == 0 ? _bcrow(bc_yp, γ, δ, ax, fc_y, iv, Val(Pv)) : _vrow(f, γ, δ, node_index_2d(ax, 1, P), n_yp, Val(Pv))) : _vrow(f, γ, δ, node_index_2d(ax, ay + 1, P), b, Val(Pv))
+                        Ly = (_upwind(vyv, own, fr_y) .- _upwind(vyv, fl_y, own)) .* winvx[ay]
+                    else
+                        Lx = z; Ly = z
+                        for m in 1:P
+                            Lx = Lx .+ Dwx[ax, m] .* _vrow(f, γ, δ, node_index_2d(m, ay, P), b, Val(Pv))
+                            Ly = Ly .+ Dwx[ay, m] .* _vrow(f, γ, δ, node_index_2d(ax, m, P), b, Val(Pv))
+                        end
+                        Lx = Lx .* vx
+                        Ly = Ly .* vy
 
-                    if ax == P
-                        nbr = n_xp == 0 ? _bcrow(bc_xp, γ, δ, ay, fc_x, iv, Val(Pv)) : _vrow(f, γ, δ, node_index_2d(1, ay, P), n_xp, Val(Pv))
-                        Lx = Lx .+ _upwind(vx, own, nbr) .* winvx[P]
-                    elseif ax == 1
-                        nbr = n_xm == 0 ? _bcrow(bc_xm, γ, δ, ay, fc_x, iv, Val(Pv)) : _vrow(f, γ, δ, node_index_2d(P, ay, P), n_xm, Val(Pv))
-                        Lx = Lx .- _upwind(vx, nbr, own) .* winvx[1]
-                    end
-                    if ay == P
-                        nbr = n_yp == 0 ? _bcrow(bc_yp, γ, δ, ax, fc_y, iv, Val(Pv)) : _vrow(f, γ, δ, node_index_2d(ax, 1, P), n_yp, Val(Pv))
-                        Ly = Ly .+ _upwind(vyv, own, nbr) .* winvx[P]
-                    elseif ay == 1
-                        nbr = n_ym == 0 ? _bcrow(bc_ym, γ, δ, ax, fc_y, iv, Val(Pv)) : _vrow(f, γ, δ, node_index_2d(ax, P, P), n_ym, Val(Pv))
-                        Ly = Ly .- _upwind(vyv, nbr, own) .* winvx[1]
+                        if ax == P
+                            nbr = n_xp == 0 ? _bcrow(bc_xp, γ, δ, ay, fc_x, iv, Val(Pv)) : _vrow(f, γ, δ, node_index_2d(1, ay, P), n_xp, Val(Pv))
+                            Lx = Lx .+ _upwind(vx, own, nbr) .* winvx[P]
+                        elseif ax == 1
+                            nbr = n_xm == 0 ? _bcrow(bc_xm, γ, δ, ay, fc_x, iv, Val(Pv)) : _vrow(f, γ, δ, node_index_2d(P, ay, P), n_xm, Val(Pv))
+                            Lx = Lx .- _upwind(vx, nbr, own) .* winvx[1]
+                        end
+                        if ay == P
+                            nbr = n_yp == 0 ? _bcrow(bc_yp, γ, δ, ax, fc_y, iv, Val(Pv)) : _vrow(f, γ, δ, node_index_2d(ax, 1, P), n_yp, Val(Pv))
+                            Ly = Ly .+ _upwind(vyv, own, nbr) .* winvx[P]
+                        elseif ay == 1
+                            nbr = n_ym == 0 ? _bcrow(bc_ym, γ, δ, ax, fc_y, iv, Val(Pv)) : _vrow(f, γ, δ, node_index_2d(ax, P, P), n_ym, Val(Pv))
+                            Ly = Ly .- _upwind(vyv, nbr, own) .* winvx[1]
+                        end
                     end
 
                     rhs_v = .-(cx .* Lx .+ cy .* Ly .+ cvx .* Lvx .+ cvy .* Lvy .+ cvz .* Lvz)
@@ -335,6 +350,7 @@ end
         dv_inv::SVector{3, FT},
         qm::FT,
         ::Val{3}, ::Val{P}, ::Val{Pv},
+        ct_arr = nothing,
     ) where {FT, P, Pv}
     Dwx = basis_x.D_weak; winvx = basis_x.w_inv
     ξv = basis_v.ξ; Dwv = basis_v.D_weak; winvv = basis_v.w_inv

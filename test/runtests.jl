@@ -10,6 +10,7 @@ try
     @testset "LingXiaoXDG.jl Full Test Suite" begin
         include("test_basis_and_operators.jl")
         include("test_closures_and_fields.jl")
+        include("test_additional_physics.jl")
         include("test_1d3v_hybrid.jl")
         include("test_2d3v_3d3v_hybrid.jl")
         include("test_amr.jl")

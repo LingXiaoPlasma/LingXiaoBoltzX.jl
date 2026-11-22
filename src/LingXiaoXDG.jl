@@ -36,10 +36,15 @@ include("grid.jl")
 include("fields.jl")
 include("field_splitting.jl")
 include("phase_space.jl")
+include("boundaries.jl")
+include("obstacles.jl")
 include("electron_closure.jl")
 include("field_solver.jl")
 include("poisson_solvers.jl")
 include("vlasov_kernels.jl")
+include("collisions.jl")
+include("multispecies.jl")
+include("ionosphere_coupling.jl")
 include("amr.jl")
 include("time_integration.jl")
 include("io.jl")
@@ -50,6 +55,18 @@ export DGGrid, finest_level, n_levels, ndim_spatial, total_spatial_cells
 export DGHybridFields, fill_field_ghosts!, node_index_1d, node_index_2d, node_index_3d
 export AbstractBackgroundField, UniformBackgroundField, DipoleField, LineDipole2D,
        evaluate_background_field, fill_background_field!
+export FaceBC, DomainBoundaries, BoundaryCondition1D, DomainBoundaries2D, DomainBoundaries3D,
+       apply_domain_boundaries_fields!, apply_domain_boundaries_vlasov!
+export AbstractObstacle, SphericalObstacle, CylindricalObstacle, EllipsoidalObstacle,
+       is_inside_obstacle, obstacle_distance, obstacle_normal, build_obstacle_masks,
+       apply_obstacle_fields!, apply_obstacle_particles!
+export AbstractCollisionOperator, BGKCollisionOperator, bgk_collision_step!,
+       DoughertyCollisionOperator, dougherty_collision_step!,
+       CoulombCollisionOperator, coulomb_collision_step!,
+       ExosphereProfile, exosphere_profile, IonNeutralSource, ion_source_step!
+export IonSpecies, Proton, Alpha, Oxygen, MultiSpeciesState, compute_multispecies_moments!
+export AbstractConductanceModel, UniformConductance, SolarEUVConductance, CustomConductance,
+       IonosphereCoupler, update_ionosphere!, apply_ionosphere_fields_3d!, cross_polar_cap_potential
 export electron_mobility_tensor, initialize_electron_pressure!,
        advance_electron_pressure_pe!, advance_electron_pressure_cgl!,
        cgl_pressure_divergence!, apply_inertial_screening!

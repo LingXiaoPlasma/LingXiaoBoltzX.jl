@@ -39,6 +39,13 @@ mutable struct Simulation{ND, FT <: AbstractFloat, P, Pv}
     n_bg::Float64
     poisson_method::Symbol
     bc_type::Symbol
+    bcs::Union{Nothing, DomainBoundaries}
+    obstacle::Union{Nothing, AbstractObstacle}
+    obstacle_masks::Union{Nothing, Vector{AMReX.JliMultiFabAllocated}}
+    collisions::Union{Nothing, AbstractCollisionOperator}
+    ion_source::Union{Nothing, IonNeutralSource}
+    ionosphere::Union{Nothing, IonosphereCoupler}
+    multispecies::Union{Nothing, MultiSpeciesState{ND, FT}}
     sparse::Bool
     adapt_sparse::Bool
     f_spawn::Float64
@@ -89,6 +96,12 @@ function Simulation(;
         poisson_method::Symbol = :auto,
         background_field::Union{Nothing, AbstractBackgroundField} = nothing,
         bc_type::Symbol = :outflow,
+        bcs::Union{Nothing, DomainBoundaries} = nothing,
+        obstacle::Union{Nothing, AbstractObstacle} = nothing,
+        collisions::Union{Nothing, AbstractCollisionOperator} = nothing,
+        ion_source::Union{Nothing, IonNeutralSource} = nothing,
+        ionosphere::Union{Nothing, IonosphereCoupler} = nothing,
+        species::Union{Nothing, Vector{IonSpecies}} = nothing,
         sparse::Bool = false,
         adapt_sparse::Bool = false,
         f_spawn::Real = 1.0e-7,
@@ -140,10 +153,12 @@ function Simulation(;
 
     nlev = n_levels(grid)
     low_st = (stepper in (:lowstorage_rk2, :poisson_rk2, :quasineutral))
-    phase = [
+    ms_state = species === nothing ? nothing : MultiSpeciesState(FT, species, grid; sparse = sparse, low_storage = low_st, chunk_v = chunk_v)
+    phase = ms_state !== nothing ? ms_state.phases[1] : [
         PhaseSpaceLevel(FT, grid, lev; sparse = sparse, low_storage = low_st, chunk_v = chunk_v)
         for lev in 0:(nlev - 1)
     ]
+    obs_masks = obstacle === nothing ? nothing : build_obstacle_masks(obstacle, bx_f64, grid)
 
     return Simulation{dim, FT, P, Pv}(
         grid, bx_ft, bv_ft, bx_f64, fields, phase,
@@ -152,7 +167,8 @@ function Simulation(;
         Float64(nu_en), (Float64(un[1]), Float64(un[2]), Float64(un[3])),
         (Float64(E0[1]), Float64(E0[2]), Float64(E0[3])), Float64(cgl_isotropization_rate),
         Float64(eta), Float64(eta_h), upwind_fields, Float64(n_floor), Float64(n_bg),
-        poisson_method, bc_type, sparse, adapt_sparse, Float64(f_spawn), Float64(f_prune),
+        poisson_method, bc_type, bcs, obstacle, obs_masks, collisions, ion_source,
+        ionosphere, ms_state, sparse, adapt_sparse, Float64(f_spawn), Float64(f_prune),
         chunk_v, TimerOutput(),
     )
 end

@@ -612,6 +612,7 @@ function solve_fields_subcycled!(
         eta_h::Real = 0.0,
         upwind_fields::Bool = false,
         n_floor::Real = 1.0e-4,
+        post_ohm_fn = nothing,
     ) where {ND, P}
     L = lev + 1
     nn = fields.n_nodes
@@ -633,6 +634,7 @@ function solve_fields_subcycled!(
         AMReX.copy!(Bz0, Bz, 0, 0, nn, 0)
 
         compute_ohm_electric_field!(fields, basis, grid, lev; ohm_kw...)
+        post_ohm_fn !== nothing && post_ohm_fn(lev)
         faraday_glm_rhs!(fields, basis, grid, lev; far_kw...)
         if ND >= 2
             AMReX.saxpy!(Bx, dt_sub, rBx, 0, 0, nn, 0)
@@ -642,6 +644,7 @@ function solve_fields_subcycled!(
         AMReX.saxpy!(Bz, dt_sub, rBz, 0, 0, nn, 0)
 
         compute_ohm_electric_field!(fields, basis, grid, lev; ohm_kw...)
+        post_ohm_fn !== nothing && post_ohm_fn(lev)
         faraday_glm_rhs!(fields, basis, grid, lev; far_kw...)
         if ND >= 2
             AMReX.lincomb!(Bx, 0.75, Bx0, 0, 0.25, Bx, 0, 0, nn, 0)
@@ -655,6 +658,7 @@ function solve_fields_subcycled!(
         AMReX.saxpy!(Bz, 0.25 * dt_sub, rBz, 0, 0, nn, 0)
 
         compute_ohm_electric_field!(fields, basis, grid, lev; ohm_kw...)
+        post_ohm_fn !== nothing && post_ohm_fn(lev)
         faraday_glm_rhs!(fields, basis, grid, lev; far_kw...)
         c1, c2, c3 = 1.0 / 3.0, 2.0 / 3.0, (2.0 / 3.0) * dt_sub
         if ND >= 2
@@ -670,6 +674,7 @@ function solve_fields_subcycled!(
     end
 
     compute_ohm_electric_field!(fields, basis, grid, lev; ohm_kw...)
+    post_ohm_fn !== nothing && post_ohm_fn(lev)
     return nothing
 end
 
