@@ -240,6 +240,41 @@ end
 # Generalized Ohm's Law: E = -u × B + (J × B - ∇Pe) / n + η J
 # ==============================================================================
 
+@muladd function _ohm_fab_loop!(
+        ex_arr, ey_arr, ez_arr,
+        bx_arr, by_arr, bz_arr,
+        b0x_arr, b0y_arr, b0z_arr,
+        n_arr, ux_arr, uy_arr, uz_arr,
+        jx_arr, jy_arr, jz_arr,
+        dpx, dpy, dpz,
+        rx, ry, rz, nn::Int,
+        nf_f::Float64, eta_f::Float64, alpha_e::Float64,
+        unx::Float64, uny::Float64, unz::Float64,
+        has_B0::Bool, has_grad_pe::Bool,
+    )
+    @inbounds for c in 1:nn, k in rz, j in ry, i in rx
+        inv_n = inv(max(n_arr[i, j, k, c], nf_f))
+        ux = ux_arr[i, j, k, c]; uy = uy_arr[i, j, k, c]; uz = uz_arr[i, j, k, c]
+        bx = has_B0 ? (bx_arr[i, j, k, c] + b0x_arr[i, j, k, c]) : bx_arr[i, j, k, c]
+        by = has_B0 ? (by_arr[i, j, k, c] + b0y_arr[i, j, k, c]) : by_arr[i, j, k, c]
+        bz = has_B0 ? (bz_arr[i, j, k, c] + b0z_arr[i, j, k, c]) : bz_arr[i, j, k, c]
+        jx = jx_arr[i, j, k, c]; jy = jy_arr[i, j, k, c]; jz = jz_arr[i, j, k, c]
+
+        gx = has_grad_pe ? dpx[i, j, k, c] : 0.0
+        gy = has_grad_pe ? dpy[i, j, k, c] : 0.0
+        gz = has_grad_pe ? dpz[i, j, k, c] : 0.0
+
+        drag_x = alpha_e > 0.0 ? -alpha_e * ((ux - jx * inv_n) - unx) : 0.0
+        drag_y = alpha_e > 0.0 ? -alpha_e * ((uy - jy * inv_n) - uny) : 0.0
+        drag_z = alpha_e > 0.0 ? -alpha_e * ((uz - jz * inv_n) - unz) : 0.0
+
+        ex_arr[i, j, k, c] = -(uy * bz - uz * by) + (jy * bz - jz * by - gx) * inv_n + eta_f * jx + drag_x
+        ey_arr[i, j, k, c] = -(uz * bx - ux * bz) + (jz * bx - jx * bz - gy) * inv_n + eta_f * jy + drag_y
+        ez_arr[i, j, k, c] = -(ux * by - uy * bx) + (jx * by - jy * bx - gz) * inv_n + eta_f * jz + drag_z
+    end
+    return nothing
+end
+
 function compute_ohm_electric_field!(
         fields::DGHybridFields{ND},
         basis::GLLBasis{P, Float64},
@@ -269,18 +304,22 @@ function compute_ohm_electric_field!(
     alpha_e = Float64(electron_mass) * Float64(nu_en)
     unx, uny, unz = Float64(un[1]), Float64(un[2]), Float64(un[3])
 
+    has_grad_pe = false
     if electron_model === :cgl
         cgl_pressure_divergence!(fields.d1[L], fields.d2[L], fields.d3[L], fields, basis, grid, lev)
+        has_grad_pe = true
     else
         use_pe = (electron_model === :pe) || (Te_f > 0.0)
         if use_pe
+            has_grad_pe = true
             if electron_model !== :pe
+                is_adi = electron_model === :adiabatic
                 AMReX.each_fab(fields.Pe[L]) do mfi, vbx, pe_arr
                     n_arr = AMReX.array4(fields.n[L], mfi)
                     rx, ry, rz = AMReX.bounds(vbx)
                     @inbounds for c in 1:nn, k in rz, j in ry, i in rx
                         nv = max(n_arr[i, j, k, c], nf_f)
-                        pe_arr[i, j, k, c] = electron_model === :adiabatic ? (Te_f * nv^ge_f) : (Te_f * nv)
+                        pe_arr[i, j, k, c] = is_adi ? (Te_f * nv^ge_f) : (Te_f * nv)
                     end
                 end
             end
@@ -296,10 +335,6 @@ function compute_ohm_electric_field!(
             else
                 AMReX.set_val!(fields.d3[L], 0.0)
             end
-        else
-            AMReX.set_val!(fields.d1[L], 0.0)
-            AMReX.set_val!(fields.d2[L], 0.0)
-            AMReX.set_val!(fields.d3[L], 0.0)
         end
     end
 
@@ -324,23 +359,13 @@ function compute_ohm_electric_field!(
         dpz    = AMReX.array4(fields.d3[L], mfi)
         rx, ry, rz = AMReX.bounds(vbx)
 
-        @inbounds for c in 1:nn, k in rz, j in ry, i in rx
-            inv_n = inv(max(n_arr[i, j, k, c], nf_f))
-            ux = ux_arr[i, j, k, c]; uy = uy_arr[i, j, k, c]; uz = uz_arr[i, j, k, c]
-            bx = bx_arr[i, j, k, c] + (has_B0 ? b0x_arr[i, j, k, c] : 0.0)
-            by = by_arr[i, j, k, c] + (has_B0 ? b0y_arr[i, j, k, c] : 0.0)
-            bz = bz_arr[i, j, k, c] + (has_B0 ? b0z_arr[i, j, k, c] : 0.0)
-            jx = jx_arr[i, j, k, c]; jy = jy_arr[i, j, k, c]; jz = jz_arr[i, j, k, c]
-
-            # Electron velocity u_e = u_i - J / n for collisional drag -α_e (u_e - u_n)
-            drag_x = alpha_e > 0.0 ? -alpha_e * ((ux - jx * inv_n) - unx) : 0.0
-            drag_y = alpha_e > 0.0 ? -alpha_e * ((uy - jy * inv_n) - uny) : 0.0
-            drag_z = alpha_e > 0.0 ? -alpha_e * ((uz - jz * inv_n) - unz) : 0.0
-
-            ex_arr[i, j, k, c] = -(uy * bz - uz * by) + (jy * bz - jz * by - dpx[i, j, k, c]) * inv_n + eta_f * jx + drag_x
-            ey_arr[i, j, k, c] = -(uz * bx - ux * bz) + (jz * bx - jx * bz - dpy[i, j, k, c]) * inv_n + eta_f * jy + drag_y
-            ez_arr[i, j, k, c] = -(ux * by - uy * bx) + (jx * by - jy * bx - dpz[i, j, k, c]) * inv_n + eta_f * jz + drag_z
-        end
+        _ohm_fab_loop!(
+            ex_arr, ey_arr, ez_arr, bx_arr, by_arr, bz_arr,
+            b0x_arr, b0y_arr, b0z_arr, n_arr, ux_arr, uy_arr, uz_arr,
+            jx_arr, jy_arr, jz_arr, dpx, dpy, dpz,
+            rx, ry, rz, nn, nf_f, eta_f, alpha_e, unx, uny, unz,
+            has_B0, has_grad_pe,
+        )
     end
 
     # Electron inertia Helmholtz screening: (1 - (m_e / n) ∇²) E = E_rhs
@@ -595,6 +620,73 @@ function compute_faraday_nsub(sim, dt::Real; c_sub::Real = 0.6, min_nsub::Int = 
     return min(max_nsub, max(min_nsub, 2 * n_half))
 end
 
+@muladd function _fused_field_rk_update!(
+        Bx, By, Bz, psi, Bx0, By0, Bz0, psi0, rBx, rBy, rBz, rPsi,
+        nn::Int, ::Val{ND}, stage::Int, dt_sub::Float64,
+    ) where {ND}
+    AMReX.each_fab(By) do mfi, vbx, by_a
+        bz_a = AMReX.array4(Bz, mfi)
+        by0_a = AMReX.array4(By0, mfi); bz0_a = AMReX.array4(Bz0, mfi)
+        rby_a = AMReX.array4(rBy, mfi); rbz_a = AMReX.array4(rBz, mfi)
+        rx, ry, rz = AMReX.bounds(vbx)
+        if ND == 1
+            if stage == 1
+                @inbounds for c in 1:nn, k in rz, j in ry, i in rx
+                    by0 = by_a[i, j, k, c]; bz0 = bz_a[i, j, k, c]
+                    by0_a[i, j, k, c] = by0; bz0_a[i, j, k, c] = bz0
+                    by_a[i, j, k, c] = by0 + dt_sub * rby_a[i, j, k, c]
+                    bz_a[i, j, k, c] = bz0 + dt_sub * rbz_a[i, j, k, c]
+                end
+            elseif stage == 2
+                c3 = 0.25 * dt_sub
+                @inbounds for c in 1:nn, k in rz, j in ry, i in rx
+                    by_a[i, j, k, c] = 0.75 * by0_a[i, j, k, c] + 0.25 * by_a[i, j, k, c] + c3 * rby_a[i, j, k, c]
+                    bz_a[i, j, k, c] = 0.75 * bz0_a[i, j, k, c] + 0.25 * bz_a[i, j, k, c] + c3 * rbz_a[i, j, k, c]
+                end
+            else
+                c1 = 1.0 / 3.0; c2 = 2.0 / 3.0; c3 = (2.0 / 3.0) * dt_sub
+                @inbounds for c in 1:nn, k in rz, j in ry, i in rx
+                    by_a[i, j, k, c] = c1 * by0_a[i, j, k, c] + c2 * by_a[i, j, k, c] + c3 * rby_a[i, j, k, c]
+                    bz_a[i, j, k, c] = c1 * bz0_a[i, j, k, c] + c2 * bz_a[i, j, k, c] + c3 * rbz_a[i, j, k, c]
+                end
+            end
+        else
+            bx_a = AMReX.array4(Bx, mfi); ps_a = AMReX.array4(psi, mfi)
+            bx0_a = AMReX.array4(Bx0, mfi); ps0_a = AMReX.array4(psi0, mfi)
+            rbx_a = AMReX.array4(rBx, mfi); rps_a = AMReX.array4(rPsi, mfi)
+            if stage == 1
+                @inbounds for c in 1:nn, k in rz, j in ry, i in rx
+                    bx0 = bx_a[i, j, k, c]; by0 = by_a[i, j, k, c]
+                    bz0 = bz_a[i, j, k, c]; ps0 = ps_a[i, j, k, c]
+                    bx0_a[i, j, k, c] = bx0; by0_a[i, j, k, c] = by0
+                    bz0_a[i, j, k, c] = bz0; ps0_a[i, j, k, c] = ps0
+                    bx_a[i, j, k, c] = bx0 + dt_sub * rbx_a[i, j, k, c]
+                    by_a[i, j, k, c] = by0 + dt_sub * rby_a[i, j, k, c]
+                    bz_a[i, j, k, c] = bz0 + dt_sub * rbz_a[i, j, k, c]
+                    ps_a[i, j, k, c] = ps0 + dt_sub * rps_a[i, j, k, c]
+                end
+            elseif stage == 2
+                c3 = 0.25 * dt_sub
+                @inbounds for c in 1:nn, k in rz, j in ry, i in rx
+                    bx_a[i, j, k, c] = 0.75 * bx0_a[i, j, k, c] + 0.25 * bx_a[i, j, k, c] + c3 * rbx_a[i, j, k, c]
+                    by_a[i, j, k, c] = 0.75 * by0_a[i, j, k, c] + 0.25 * by_a[i, j, k, c] + c3 * rby_a[i, j, k, c]
+                    bz_a[i, j, k, c] = 0.75 * bz0_a[i, j, k, c] + 0.25 * bz_a[i, j, k, c] + c3 * rbz_a[i, j, k, c]
+                    ps_a[i, j, k, c] = 0.75 * ps0_a[i, j, k, c] + 0.25 * ps_a[i, j, k, c] + c3 * rps_a[i, j, k, c]
+                end
+            else
+                c1 = 1.0 / 3.0; c2 = 2.0 / 3.0; c3 = (2.0 / 3.0) * dt_sub
+                @inbounds for c in 1:nn, k in rz, j in ry, i in rx
+                    bx_a[i, j, k, c] = c1 * bx0_a[i, j, k, c] + c2 * bx_a[i, j, k, c] + c3 * rbx_a[i, j, k, c]
+                    by_a[i, j, k, c] = c1 * by0_a[i, j, k, c] + c2 * by_a[i, j, k, c] + c3 * rby_a[i, j, k, c]
+                    bz_a[i, j, k, c] = c1 * bz0_a[i, j, k, c] + c2 * bz_a[i, j, k, c] + c3 * rbz_a[i, j, k, c]
+                    ps_a[i, j, k, c] = c1 * ps0_a[i, j, k, c] + c2 * ps_a[i, j, k, c] + c3 * rps_a[i, j, k, c]
+                end
+            end
+        end
+    end
+    return nothing
+end
+
 function solve_fields_subcycled!(
         fields::DGHybridFields{ND},
         basis::GLLBasis{P, Float64},
@@ -621,59 +713,35 @@ function solve_fields_subcycled!(
     Bx0, By0, Bz0, psi0 = fields.Bx0[L], fields.By0[L], fields.Bz0[L], fields.psi0[L]
     rBx, rBy, rBz, rPsi = fields.rhs_Bx[L], fields.rhs_By[L], fields.rhs_Bz[L], fields.rhs_psi[L]
 
-    ohm_kw = (; Te = Te, gamma_e = gamma_e, electron_model = electron_model,
-                electron_mass = electron_mass, nu_en = nu_en, un = un, eta = eta, n_floor = n_floor)
-    far_kw = (; eta_h = eta_h, upwind_fields = upwind_fields)
-
     for _ in 1:n_sub
-        if ND >= 2
-            AMReX.copy!(Bx0, Bx, 0, 0, nn, 0)
-            AMReX.copy!(psi0, psi, 0, 0, nn, 0)
-        end
-        AMReX.copy!(By0, By, 0, 0, nn, 0)
-        AMReX.copy!(Bz0, Bz, 0, 0, nn, 0)
-
-        compute_ohm_electric_field!(fields, basis, grid, lev; ohm_kw...)
+        # Stage 1: save B0 and advance B <- B0 + dt_sub * L(B0)
+        compute_ohm_electric_field!(fields, basis, grid, lev;
+            Te = Te, gamma_e = gamma_e, electron_model = electron_model,
+            electron_mass = electron_mass, nu_en = nu_en, un = un, eta = eta, n_floor = n_floor)
         post_ohm_fn !== nothing && post_ohm_fn(lev)
-        faraday_glm_rhs!(fields, basis, grid, lev; far_kw...)
-        if ND >= 2
-            AMReX.saxpy!(Bx, dt_sub, rBx, 0, 0, nn, 0)
-            AMReX.saxpy!(psi, dt_sub, rPsi, 0, 0, nn, 0)
-        end
-        AMReX.saxpy!(By, dt_sub, rBy, 0, 0, nn, 0)
-        AMReX.saxpy!(Bz, dt_sub, rBz, 0, 0, nn, 0)
+        faraday_glm_rhs!(fields, basis, grid, lev; eta_h = eta_h, upwind_fields = upwind_fields)
+        _fused_field_rk_update!(Bx, By, Bz, psi, Bx0, By0, Bz0, psi0, rBx, rBy, rBz, rPsi, nn, Val(ND), 1, dt_sub)
 
-        compute_ohm_electric_field!(fields, basis, grid, lev; ohm_kw...)
+        # Stage 2: B <- 3/4 B0 + 1/4 B + 1/4 dt_sub L(B)
+        compute_ohm_electric_field!(fields, basis, grid, lev;
+            Te = Te, gamma_e = gamma_e, electron_model = electron_model,
+            electron_mass = electron_mass, nu_en = nu_en, un = un, eta = eta, n_floor = n_floor)
         post_ohm_fn !== nothing && post_ohm_fn(lev)
-        faraday_glm_rhs!(fields, basis, grid, lev; far_kw...)
-        if ND >= 2
-            AMReX.lincomb!(Bx, 0.75, Bx0, 0, 0.25, Bx, 0, 0, nn, 0)
-            AMReX.saxpy!(Bx, 0.25 * dt_sub, rBx, 0, 0, nn, 0)
-            AMReX.lincomb!(psi, 0.75, psi0, 0, 0.25, psi, 0, 0, nn, 0)
-            AMReX.saxpy!(psi, 0.25 * dt_sub, rPsi, 0, 0, nn, 0)
-        end
-        AMReX.lincomb!(By, 0.75, By0, 0, 0.25, By, 0, 0, nn, 0)
-        AMReX.saxpy!(By, 0.25 * dt_sub, rBy, 0, 0, nn, 0)
-        AMReX.lincomb!(Bz, 0.75, Bz0, 0, 0.25, Bz, 0, 0, nn, 0)
-        AMReX.saxpy!(Bz, 0.25 * dt_sub, rBz, 0, 0, nn, 0)
+        faraday_glm_rhs!(fields, basis, grid, lev; eta_h = eta_h, upwind_fields = upwind_fields)
+        _fused_field_rk_update!(Bx, By, Bz, psi, Bx0, By0, Bz0, psi0, rBx, rBy, rBz, rPsi, nn, Val(ND), 2, dt_sub)
 
-        compute_ohm_electric_field!(fields, basis, grid, lev; ohm_kw...)
+        # Stage 3: B <- 1/3 B0 + 2/3 B + 2/3 dt_sub L(B)
+        compute_ohm_electric_field!(fields, basis, grid, lev;
+            Te = Te, gamma_e = gamma_e, electron_model = electron_model,
+            electron_mass = electron_mass, nu_en = nu_en, un = un, eta = eta, n_floor = n_floor)
         post_ohm_fn !== nothing && post_ohm_fn(lev)
-        faraday_glm_rhs!(fields, basis, grid, lev; far_kw...)
-        c1, c2, c3 = 1.0 / 3.0, 2.0 / 3.0, (2.0 / 3.0) * dt_sub
-        if ND >= 2
-            AMReX.lincomb!(Bx, c1, Bx0, 0, c2, Bx, 0, 0, nn, 0)
-            AMReX.saxpy!(Bx, c3, rBx, 0, 0, nn, 0)
-            AMReX.lincomb!(psi, c1, psi0, 0, c2, psi, 0, 0, nn, 0)
-            AMReX.saxpy!(psi, c3, rPsi, 0, 0, nn, 0)
-        end
-        AMReX.lincomb!(By, c1, By0, 0, c2, By, 0, 0, nn, 0)
-        AMReX.saxpy!(By, c3, rBy, 0, 0, nn, 0)
-        AMReX.lincomb!(Bz, c1, Bz0, 0, c2, Bz, 0, 0, nn, 0)
-        AMReX.saxpy!(Bz, c3, rBz, 0, 0, nn, 0)
+        faraday_glm_rhs!(fields, basis, grid, lev; eta_h = eta_h, upwind_fields = upwind_fields)
+        _fused_field_rk_update!(Bx, By, Bz, psi, Bx0, By0, Bz0, psi0, rBx, rBy, rBz, rPsi, nn, Val(ND), 3, dt_sub)
     end
 
-    compute_ohm_electric_field!(fields, basis, grid, lev; ohm_kw...)
+    compute_ohm_electric_field!(fields, basis, grid, lev;
+        Te = Te, gamma_e = gamma_e, electron_model = electron_model,
+        electron_mass = electron_mass, nu_en = nu_en, un = un, eta = eta, n_floor = n_floor)
     post_ohm_fn !== nothing && post_ohm_fn(lev)
     return nothing
 end

@@ -112,7 +112,7 @@ end
     bc_xp = patch.f_bc[2]
     Nv = patch.Nv
 
-    Threads.@threads for b in 1:patch.n_active
+    Threads.@threads :static for b in 1:patch.n_active
         @inbounds begin
             ci = Int(coords[1, b]); cj = Int(coords[2, b]); ck = Int(coords[3, b])
             ivx = Int(coords[4, b]); ivy = Int(coords[5, b]); ivz = Int(coords[6, b])
@@ -124,14 +124,16 @@ end
             n_vzp = Int(nbrs[7, b]); n_vzm = Int(nbrs[8, b])
 
             vx = SVector{Pv}(ntuple(β -> vmin[1] + dv[1] * (FT(ivx - 1) + (ξv[β] + one(FT)) * half), Val(Pv)))
+            vy_v = SVector{Pv}(ntuple(γ -> vmin[2] + dv[2] * (FT(ivy - 1) + (ξv[γ] + one(FT)) * half), Val(Pv)))
+            vz_v = SVector{Pv}(ntuple(δ -> vmin[3] + dv[3] * (FT(ivz - 1) + (ξv[δ] + one(FT)) * half), Val(Pv)))
 
             for ax in 1:P
                 ex = FT(Ex[ci, cj, ck, ax]); ey = FT(Ey[ci, cj, ck, ax]); ez = FT(Ez[ci, cj, ck, ax])
                 bx = FT(Bx[ci, cj, ck, ax]); by = FT(By[ci, cj, ck, ax]); bz = FT(Bz[ci, cj, ck, ax])
 
                 for δ in 1:Pv, γ in 1:Pv
-                    vy = vmin[2] + dv[2] * (FT(ivy - 1) + (ξv[γ] + one(FT)) * half)
-                    vz = vmin[3] + dv[3] * (FT(ivz - 1) + (ξv[δ] + one(FT)) * half)
+                    vy = vy_v[γ]
+                    vz = vz_v[δ]
 
                     a_x = fill(qm * (ex + vy * bz - vz * by), SVector{Pv, FT})
                     a_y = qm .* ((ey + vz * bx) .- vx .* bz)
@@ -228,7 +230,7 @@ end
     rx, ry, rz = patch.rx, patch.ry, patch.rz
     Nv = patch.Nv
 
-    Threads.@threads for b in 1:patch.n_active
+    Threads.@threads :static for b in 1:patch.n_active
         @inbounds begin
             ci = Int(coords[1, b]); cj = Int(coords[2, b]); ck = Int(coords[3, b])
             ivx = Int(coords[4, b]); ivy = Int(coords[5, b]); ivz = Int(coords[6, b])
@@ -243,6 +245,8 @@ end
             n_vzp = Int(nbrs[9, b]); n_vzm = Int(nbrs[10, b])
 
             vx = SVector{Pv}(ntuple(β -> vmin[1] + dv[1] * (FT(ivx - 1) + (ξv[β] + one(FT)) * half), Val(Pv)))
+            vy_v = SVector{Pv}(ntuple(γ -> vmin[2] + dv[2] * (FT(ivy - 1) + (ξv[γ] + one(FT)) * half), Val(Pv)))
+            vz_v = SVector{Pv}(ntuple(δ -> vmin[3] + dv[3] * (FT(ivz - 1) + (ξv[δ] + one(FT)) * half), Val(Pv)))
 
             for ay in 1:P, ax in 1:P
                 sp = node_index_2d(ax, ay, P)
@@ -250,8 +254,8 @@ end
                 bx = FT(Bx[ci, cj, ck, sp]); by = FT(By[ci, cj, ck, sp]); bz = FT(Bz[ci, cj, ck, sp])
 
                 for δ in 1:Pv, γ in 1:Pv
-                    vy = vmin[2] + dv[2] * (FT(ivy - 1) + (ξv[γ] + one(FT)) * half)
-                    vz = vmin[3] + dv[3] * (FT(ivz - 1) + (ξv[δ] + one(FT)) * half)
+                    vy = vy_v[γ]
+                    vz = vz_v[δ]
                     vyv = fill(vy, SVector{Pv, FT})
 
                     a_x = fill(qm * (ex + vy * bz - vz * by), SVector{Pv, FT})
@@ -368,7 +372,7 @@ end
     rx, ry, rz = patch.rx, patch.ry, patch.rz
     Nv = patch.Nv
 
-    Threads.@threads for b in 1:patch.n_active
+    Threads.@threads :static for b in 1:patch.n_active
         @inbounds begin
             ci = Int(coords[1, b]); cj = Int(coords[2, b]); ck = Int(coords[3, b])
             ivx = Int(coords[4, b]); ivy = Int(coords[5, b]); ivz = Int(coords[6, b])
@@ -385,6 +389,8 @@ end
             n_vzp = Int(nbrs[11, b]); n_vzm = Int(nbrs[12, b])
 
             vx = SVector{Pv}(ntuple(β -> vmin[1] + dv[1] * (FT(ivx - 1) + (ξv[β] + one(FT)) * half), Val(Pv)))
+            vy_v = SVector{Pv}(ntuple(γ -> vmin[2] + dv[2] * (FT(ivy - 1) + (ξv[γ] + one(FT)) * half), Val(Pv)))
+            vz_v = SVector{Pv}(ntuple(δ -> vmin[3] + dv[3] * (FT(ivz - 1) + (ξv[δ] + one(FT)) * half), Val(Pv)))
 
             for az in 1:P, ay in 1:P, ax in 1:P
                 sp = node_index_3d(ax, ay, az, P)
@@ -395,8 +401,8 @@ end
                 sz = ax + P * (ay - 1)
 
                 for δ in 1:Pv, γ in 1:Pv
-                    vy = vmin[2] + dv[2] * (FT(ivy - 1) + (ξv[γ] + one(FT)) * half)
-                    vz = vmin[3] + dv[3] * (FT(ivz - 1) + (ξv[δ] + one(FT)) * half)
+                    vy = vy_v[γ]
+                    vz = vz_v[δ]
                     vyv = fill(vy, SVector{Pv, FT})
                     vzv = fill(vz, SVector{Pv, FT})
 
@@ -486,6 +492,81 @@ end
 Integrate `n = ∫ f d³v` and `u = (1/max(n, n_floor)) ∫ v f d³v` from per-patch
 `PhaseSpaceLevel` directly into the AMReX `MultiFab`s `fields.n, ux, uy, uz`.
 """
+@muladd function _compute_moments_dense_patch!(
+        n_arr, ux_arr, uy_arr, uz_arr,
+        patch::PhasePatch{ND, FT},
+        ξv::SVector{Pv, Float64},
+        wv::SVector{Pv, Float64},
+        vmin::SVector{3, Float64},
+        dv::SVector{3, Float64},
+        vol_v::Float64,
+        floor_val::Float64,
+        nn::Int,
+        ::Val{Pv},
+    ) where {ND, FT, Pv}
+    rx, ry, rz = patch.rx, patch.ry, patch.rz
+    ilo, jlo, klo = first(rx), first(ry), first(rz)
+    nx, ny, nz = length(rx), length(ry), length(rz)
+    n_sp_cells = nx * ny * nz
+    nvx, nvy, nvz = patch.Nv
+    f = patch.f
+
+    # Precompute 1D velocity node tables (tiny stack/L1 arrays)
+    vx_tbl = ntuple(β -> vmin[1] + dv[1] * (ξv[β] + 1.0) * 0.5, Val(Pv))
+    vy_tbl = ntuple(γ -> vmin[2] + dv[2] * (ξv[γ] + 1.0) * 0.5, Val(Pv))
+    vz_tbl = ntuple(δ -> vmin[3] + dv[3] * (ξv[δ] + 1.0) * 0.5, Val(Pv))
+    dvx, dvy, dvz = dv[1], dv[2], dv[3]
+
+    Threads.@threads :static for ic in 1:n_sp_cells
+        @inbounds begin
+            rem0 = ic - 1
+            di = rem0 % nx
+            rem1 = rem0 ÷ nx
+            dj = rem1 % ny
+            dk = rem1 ÷ ny
+            ci = ilo + di; cj = jlo + dj; ck = klo + dk
+
+            for sp in 1:nn
+                s0 = 0.0; s1x = 0.0; s1y = 0.0; s1z = 0.0
+                b = ic
+                for ivz in 1:nvz
+                    vz_off = (ivz - 1) * dvz
+                    for ivy in 1:nvy
+                        vy_off = (ivy - 1) * dvy
+                        for ivx in 1:nvx
+                            vx_off = (ivx - 1) * dvx
+                            for δ in 1:Pv
+                                wδ = wv[δ]; vzδ = vz_tbl[δ] + vz_off
+                                for γ in 1:Pv
+                                    wγδ = wv[γ] * wδ; vyγ = vy_tbl[γ] + vy_off
+                                    t0 = 0.0; tx = 0.0
+                                    for β in 1:Pv
+                                        fv = Float64(f[β, γ, δ, sp, b]) * wv[β]
+                                        t0 += fv
+                                        tx += fv * (vx_tbl[β] + vx_off)
+                                    end
+                                    s0  += wγδ * t0
+                                    s1x += wγδ * tx
+                                    s1y += wγδ * vyγ * t0
+                                    s1z += wγδ * vzδ * t0
+                                end
+                            end
+                            b += n_sp_cells
+                        end
+                    end
+                end
+                nval = vol_v * s0
+                inv_n = inv(max(nval, floor_val))
+                n_arr[ci, cj, ck, sp]  = nval
+                ux_arr[ci, cj, ck, sp] = vol_v * s1x * inv_n
+                uy_arr[ci, cj, ck, sp] = vol_v * s1y * inv_n
+                uz_arr[ci, cj, ck, sp] = vol_v * s1z * inv_n
+            end
+        end
+    end
+    return nothing
+end
+
 @muladd function compute_moments!(
         fields::DGHybridFields{ND},
         ps::PhaseSpaceLevel{ND, FT},
@@ -502,10 +583,13 @@ Integrate `n = ∫ f d³v` and `u = (1/max(n, n_floor)) ∫ v f d³v` from per-p
     dv = grid.dv
     floor_val = Float64(n_floor)
 
-    AMReX.set_val!(fields.n[L], 0.0)
-    AMReX.set_val!(fields.ux[L], 0.0)
-    AMReX.set_val!(fields.uy[L], 0.0)
-    AMReX.set_val!(fields.uz[L], 0.0)
+    any_sparse = any(p -> p.sparse, values(ps.patches))
+    if any_sparse
+        AMReX.set_val!(fields.n[L], 0.0)
+        AMReX.set_val!(fields.ux[L], 0.0)
+        AMReX.set_val!(fields.uy[L], 0.0)
+        AMReX.set_val!(fields.uz[L], 0.0)
+    end
 
     AMReX.each_fab(fields.n[L]) do mfi, vbx, n_arr
         gid = Int(AMReX.index(mfi))
@@ -513,6 +597,14 @@ Integrate `n = ∫ f d³v` and `u = (1/max(n, n_floor)) ∫ v f d³v` from per-p
         ux_arr = AMReX.array4(fields.ux[L], mfi)
         uy_arr = AMReX.array4(fields.uy[L], mfi)
         uz_arr = AMReX.array4(fields.uz[L], mfi)
+
+        if !patch.sparse
+            _compute_moments_dense_patch!(
+                n_arr, ux_arr, uy_arr, uz_arr,
+                patch, ξv, wv, vmin, dv, vol_v, floor_val, nn, Val(Pv),
+            )
+            return
+        end
 
         coords = patch.block_coords
         f = patch.f
@@ -570,6 +662,23 @@ end
 Apply the conservative positivity-preserving Zhang-Shu linear scaling limiter
 to every active phase-space element across all local AMReX patches.
 """
+@inline function _spatial_weight(sp::Int, wx::SVector{P, FT}, ::Val{1}) where {P, FT}
+    return @inbounds wx[sp]
+end
+@inline function _spatial_weight(sp::Int, wx::SVector{P, FT}, ::Val{2}) where {P, FT}
+    ax = (sp - 1) % P + 1
+    ay = (sp - 1) ÷ P + 1
+    return @inbounds wx[ax] * wx[ay]
+end
+@inline function _spatial_weight(sp::Int, wx::SVector{P, FT}, ::Val{3}) where {P, FT}
+    rem0 = sp - 1
+    ax = rem0 % P + 1
+    rem1 = rem0 ÷ P
+    ay = rem1 % P + 1
+    az = rem1 ÷ P + 1
+    return @inbounds wx[ax] * wx[ay] * wx[az]
+end
+
 function zhang_shu_limiter!(
         ps::PhaseSpaceLevel{ND, FT},
         basis_x::GLLBasis{P, FT},
@@ -580,32 +689,16 @@ function zhang_shu_limiter!(
     wv = basis_v.w
     eps_t = FT(eps_tiny)
     inv_norm = FT(1.0 / (2.0^(ND + 3)))
-
-    # Precompute spatial GLL quadrature weights for 1..P^ND
     nn = P^ND
-    w_sp = Vector{FT}(undef, nn)
-    if ND == 1
-        for ax in 1:P
-            w_sp[ax] = wx[ax]
-        end
-    elseif ND == 2
-        for ay in 1:P, ax in 1:P
-            w_sp[node_index_2d(ax, ay, P)] = wx[ax] * wx[ay]
-        end
-    else
-        for az in 1:P, ay in 1:P, ax in 1:P
-            w_sp[node_index_3d(ax, ay, az, P)] = wx[ax] * wx[ay] * wx[az]
-        end
-    end
 
     for patch in values(ps.patches)
         f = patch.f
-        Threads.@threads for b in 1:patch.n_active
+        Threads.@threads :static for b in 1:patch.n_active
             @inbounds begin
                 sum_w = zero(FT)
                 f_min = f[1, 1, 1, 1, b]
                 for sp in 1:nn
-                    ws = w_sp[sp]
+                    ws = _spatial_weight(sp, wx, Val(ND))
                     for δ in 1:Pv, γ in 1:Pv
                         wgs = wv[γ] * wv[δ] * ws
                         for β in 1:Pv
@@ -652,7 +745,7 @@ function subcell_limiter!(
     nn = P^ND
     for patch in values(ps.patches)
         f = patch.f
-        Threads.@threads for b in 1:patch.n_active
+        Threads.@threads :static for b in 1:patch.n_active
             @inbounds begin
                 has_neg = false
                 for sp in 1:nn, δ in 1:Pv, γ in 1:Pv, β in 1:Pv
