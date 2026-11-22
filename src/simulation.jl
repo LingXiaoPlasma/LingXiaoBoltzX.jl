@@ -24,6 +24,8 @@ mutable struct Simulation{ND, FT <: AbstractFloat, P, Pv}
     stepper::Symbol
     field_solver::Symbol
     use_limiter::Bool
+    limiter_mode::Symbol
+    r_core::Float64
     Te::Float64
     gamma_e::Float64
     electron_model::Symbol
@@ -80,6 +82,8 @@ function Simulation(;
         stepper::Symbol = :ssprk3,
         field_solver::Symbol = :explicit_rk3,
         use_limiter::Bool = true,
+        limiter_mode::Symbol = :zhang_shu,
+        r_core::Real = 1.5,
         Te::Real = 0.0,
         gamma_e::Real = 5 / 3,
         electron_model::Symbol = :isothermal,
@@ -109,8 +113,10 @@ function Simulation(;
         chunk_v::Int = 8,
         refine_boxes::Vector{NTuple{6, Float64}} = NTuple{6, Float64}[],
     )
-    stepper in (:ssprk3, :lowstorage_rk2, :poisson_rk2, :quasineutral) ||
+    stepper in (:ssprk3, :lowstorage_rk2, :poisson_rk2, :quasineutral, :imex_ark2, :lts, :boris_strang) ||
         throw(ArgumentError("Unsupported stepper :$stepper"))
+    limiter_mode in (:zhang_shu, :subcell, :moment_preserving) ||
+        throw(ArgumentError("Unsupported limiter_mode :$limiter_mode"))
     field_solver in (:explicit_rk3, :implicit_midpoint) ||
         throw(ArgumentError("Unsupported field_solver :$field_solver"))
     electron_model in (:isothermal, :adiabatic, :pe, :cgl, :inertial) ||
@@ -163,6 +169,7 @@ function Simulation(;
     return Simulation{dim, FT, P, Pv}(
         grid, bx_ft, bv_ft, bx_f64, fields, phase,
         0.0, 0, 0.0, Float64(cfl), n_subcycles, stepper, field_solver, use_limiter,
+        limiter_mode, Float64(r_core),
         Float64(Te), Float64(gamma_e), electron_model, Float64(electron_mass),
         Float64(nu_en), (Float64(un[1]), Float64(un[2]), Float64(un[3])),
         (Float64(E0[1]), Float64(E0[2]), Float64(E0[3])), Float64(cgl_isotropization_rate),
@@ -185,6 +192,12 @@ function step!(sim::Simulation; dt::Union{Nothing, Real} = nothing)
         electrostatic_rk2_step!(sim, dt_val; mode = :poisson)
     elseif sim.stepper === :quasineutral
         electrostatic_rk2_step!(sim, dt_val; mode = :quasineutral)
+    elseif sim.stepper === :imex_ark2
+        imex_ark2_hybrid_step!(sim, dt_val)
+    elseif sim.stepper === :lts
+        lts_hybrid_step!(sim, dt_val; r_core = sim.r_core)
+    elseif sim.stepper === :boris_strang
+        boris_strang_hybrid_step!(sim, dt_val)
     end
 
     if sim.sparse && sim.adapt_sparse

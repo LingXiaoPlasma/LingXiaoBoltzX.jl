@@ -243,7 +243,7 @@ function ssp_rk3_hybrid_step!(sim, dt::Real)
                 )
                 _copy_patch_field!(ps, :f, :rhs)
                 if sim.use_limiter
-                    zhang_shu_limiter!(ps, sim.basis_x, sim.basis_v)
+                    apply_limiter!(ps, sim.basis_x, sim.basis_v, grid; mode = sim.limiter_mode)
                 end
             end
         end

@@ -47,6 +47,7 @@ include("multispecies.jl")
 include("ionosphere_coupling.jl")
 include("amr.jl")
 include("time_integration.jl")
+include("cfl_alleviation.jl")
 include("io.jl")
 include("simulation.jl")
 
@@ -76,7 +77,10 @@ export spatial_derivative_mf!, compute_current_density!, compute_ohm_electric_fi
        faraday_glm_rhs!, solve_fields_subcycled!, solve_fields_implicit_midpoint!,
        compute_faraday_nsub
 export solve_poisson_1d!, solve_poisson_amrex!, solve_poisson!, solve_quasineutral!
-export vlasov_stage_update!, compute_moments!, zhang_shu_limiter!
+export vlasov_stage_update!, compute_moments!, zhang_shu_limiter!,
+       subcell_limiter!, moment_preserving_limiter!, apply_limiter!
+export VelocityShells, classify_velocity_shells, rodrigues_rotate,
+       boris_rotation_step!, boris_strang_hybrid_step!, lts_hybrid_step!, imex_ark2_hybrid_step!
 export prolongate_dg_1d!, restrict_dg_1d!, prolongate_dg_2d!, restrict_dg_2d!,
        average_down_dg_fields!, average_down_dg_vlasov!,
        fill_coarse_fine_mortar_fields!, fill_coarse_fine_mortar_vlasov!,
