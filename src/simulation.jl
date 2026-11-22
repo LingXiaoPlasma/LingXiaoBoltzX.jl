@@ -1,0 +1,425 @@
+# ==============================================================================
+# High-Level Simulation Driver & Standard Initializers
+# ==============================================================================
+
+"""
+    Simulation{ND, FT, P, Pv}
+
+User-facing simulation container for `LingXiaoXDG`, bundling the AMReX-backed
+`DGGrid`, `GLLBasis`, `DGHybridFields`, per-level `PhaseSpaceLevel`s, time-stepping
+parameters, and `TimerOutput`.
+"""
+mutable struct Simulation{ND, FT <: AbstractFloat, P, Pv}
+    grid::DGGrid{ND}
+    basis_x::GLLBasis{P, FT}
+    basis_v::GLLBasis{Pv, FT}
+    basis_f64::GLLBasis{P, Float64}
+    fields::DGHybridFields{ND}
+    phase::Vector{PhaseSpaceLevel{ND, FT}}
+    t::Float64
+    step::Int
+    dt::Float64
+    cfl::Float64
+    n_subcycles::Int
+    stepper::Symbol
+    use_limiter::Bool
+    Te::Float64
+    gamma_e::Float64
+    electron_model::Symbol
+    eta::Float64
+    n_floor::Float64
+    bc_type::Symbol
+    sparse::Bool
+    adapt_sparse::Bool
+    f_spawn::Float64
+    f_prune::Float64
+    chunk_v::Int
+    timer::TimerOutput
+end
+
+"""
+    Simulation(; dim=1, N_cells=(16,), x_bounds=((0.0, 2π),), Nv=(8, 8, 8),
+               v_bounds=((-3.0, 3.0), (-3.0, 3.0), (-3.0, 3.0)),
+               P=4, Pv=P, FT=Float64, max_grid_size=16, max_level=0,
+               periodic=nothing, periodic_v=false, qm=1.0, Bx0=nothing,
+               ch=nothing, cp=0.1, cfl=0.35, n_subcycles=4, stepper=:ssprk3,
+               use_limiter=true, Te=0.0, gamma_e=5/3, electron_model=:isothermal,
+               eta=0.0, n_floor=1e-4, bc_type=:outflow, sparse=false,
+               adapt_sparse=false, f_spawn=1e-7, f_prune=1e-9, chunk_v=8,
+               refine_boxes=NTuple{6,Float64}[])
+
+Construct an AMReX-backed nodal GLL DG hybrid Vlasov simulation in 1D3V, 2D3V, or 3D3V.
+"""
+function Simulation(;
+        dim::Int = 1,
+        N_cells::Union{Int, Tuple} = (dim == 1 ? (16,) : dim == 2 ? (8, 8) : (4, 4, 4)),
+        x_bounds::Union{Tuple{Real, Real}, Tuple} = (
+            dim == 1 ? ((0.0, 2π),) :
+            dim == 2 ? ((0.0, 2π), (0.0, 2π)) :
+                       ((0.0, 2π), (0.0, 2π), (0.0, 2π))
+        ),
+        Nv::Union{Int, NTuple{3, Int}} = (8, 8, 8),
+        v_bounds::Union{Tuple{Real, Real}, NTuple{3, Tuple{Real, Real}}} = ((-3.0, 3.0), (-3.0, 3.0), (-3.0, 3.0)),
+        P::Int = 4,
+        Pv::Int = P,
+        FT::Type{<:AbstractFloat} = Float64,
+        max_grid_size::Union{Int, NTuple{3, Int}} = 16,
+        max_level::Int = 0,
+        periodic = nothing,
+        periodic_v::Bool = false,
+        qm::Real = 1.0,
+        Bx0 = nothing,
+        ch = nothing,
+        cp::Real = 0.1,
+        cfl::Real = 0.35,
+        n_subcycles::Int = 4,
+        stepper::Symbol = :ssprk3,
+        use_limiter::Bool = true,
+        Te::Real = 0.0,
+        gamma_e::Real = 5 / 3,
+        electron_model::Symbol = :isothermal,
+        eta::Real = 0.0,
+        n_floor::Real = 1.0e-4,
+        bc_type::Symbol = :outflow,
+        sparse::Bool = false,
+        adapt_sparse::Bool = false,
+        f_spawn::Real = 1.0e-7,
+        f_prune::Real = 1.0e-9,
+        chunk_v::Int = 8,
+        refine_boxes::Vector{NTuple{6, Float64}} = NTuple{6, Float64}[],
+    )
+    stepper in (:ssprk3, :lowstorage_rk2) || throw(ArgumentError("Unsupported stepper :$stepper (use :ssprk3 or :lowstorage_rk2)"))
+    electron_model in (:isothermal, :adiabatic) || throw(ArgumentError("Unsupported electron_model :$electron_model"))
+
+    n_sp = N_cells isa Int ? ntuple(_ -> N_cells, Val(dim)) : NTuple{dim, Int}(N_cells)
+    xb = if x_bounds isa Tuple{Real, Real}
+        ntuple(_ -> x_bounds, Val(dim))
+    else
+        NTuple{dim, Tuple{Real, Real}}(x_bounds)
+    end
+    nv3 = Nv isa Int ? (Nv, Nv, Nv) : Nv
+    vb3 = v_bounds isa Tuple{Real, Real} ? (v_bounds, v_bounds, v_bounds) : v_bounds
+    per = if periodic === nothing
+        ntuple(_ -> true, Val(dim))
+    elseif periodic isa Bool
+        ntuple(_ -> periodic, Val(dim))
+    else
+        NTuple{dim, Bool}(periodic)
+    end
+
+    bx0_val = Bx0 === nothing ? (dim == 1 ? 1.0 : 0.0) : Float64(Bx0)
+    ch_val  = ch  === nothing ? (dim >= 2 ? 1.0 : 0.0) : Float64(ch)
+
+    grid = DGGrid{dim}(
+        n_sp, xb, nv3, vb3;
+        P = P, Pv = Pv, is_periodic = per, periodic_v = periodic_v,
+        max_level = max_level, max_grid_size = max_grid_size,
+        qm = qm, Bx0 = bx0_val, ch = ch_val, cp = cp,
+        refine_boxes = refine_boxes,
+    )
+
+    bx_ft = gll_basis(Val(P), FT)
+    bv_ft = gll_basis(Val(Pv), FT)
+    bx_f64 = gll_basis(Val(P), Float64)
+    fields = DGHybridFields(grid)
+
+    nlev = n_levels(grid)
+    low_st = (stepper === :lowstorage_rk2)
+    phase = [
+        PhaseSpaceLevel(FT, grid, lev; sparse = sparse, low_storage = low_st, chunk_v = chunk_v)
+        for lev in 0:(nlev - 1)
+    ]
+
+    return Simulation{dim, FT, P, Pv}(
+        grid, bx_ft, bv_ft, bx_f64, fields, phase,
+        0.0, 0, 0.0, Float64(cfl), n_subcycles, stepper, use_limiter,
+        Float64(Te), Float64(gamma_e), electron_model, Float64(eta), Float64(n_floor),
+        bc_type, sparse, adapt_sparse, Float64(f_spawn), Float64(f_prune), chunk_v,
+        TimerOutput(),
+    )
+end
+
+"""
+    step!(sim; dt=nothing)
+
+Advance `sim` by one time step (`dt` if specified, otherwise `compute_vlasov_dt(sim)`).
+"""
+function step!(sim::Simulation; dt::Union{Nothing, Real} = nothing)
+    dt_val = dt === nothing ? compute_vlasov_dt(sim) : Float64(dt)
+    sim.dt = dt_val
+
+    if sim.stepper === :ssprk3
+        ssp_rk3_hybrid_step!(sim, dt_val)
+    else
+        ssp_rk2_lowstorage_hybrid_step!(sim, dt_val)
+    end
+
+    if sim.sparse && sim.adapt_sparse
+        for lev in 0:finest_level(sim.grid)
+            activate_halo_blocks!(sim.phase[lev + 1], sim.grid; f_spawn = sim.f_spawn)
+            prune_empty_blocks!(sim.phase[lev + 1], sim.grid; f_prune = sim.f_prune)
+        end
+    end
+
+    sim.t += dt_val
+    sim.step += 1
+    return sim
+end
+
+"""
+    run_simulation!(sim; t_end, dt=nothing, max_steps=100_000)
+
+Advance `sim` until `sim.t >= t_end` (or `max_steps` steps).
+"""
+function run_simulation!(sim::Simulation; t_end::Real, dt::Union{Nothing, Real} = nothing, max_steps::Int = 100_000)
+    t_target = Float64(t_end)
+    n = 0
+    while sim.t < t_target - 1.0e-12 && n < max_steps
+        dt_step = dt === nothing ? compute_vlasov_dt(sim) : Float64(dt)
+        dt_step = min(dt_step, t_target - sim.t)
+        step!(sim; dt = dt_step)
+        n += 1
+    end
+    return sim
+end
+
+# ==============================================================================
+# Standard Initializers (Maxwellian & Circularly Polarized Alfvén Waves)
+# ==============================================================================
+
+function _seed_patch_from_fn!(
+        patch::PhasePatch{ND, FT},
+        f_fn::F,
+        basis_x::GLLBasis{P},
+        basis_v::GLLBasis{Pv},
+        grid::DGGrid{ND},
+        geom::AMReX.JlGeometry;
+        f_thresh::Real = 1.0e-7,
+    ) where {ND, FT, P, Pv, F}
+    plo = AMReX.prob_lo_tuple(geom)
+    dx = AMReX.cell_sizes(geom)
+    ξx = basis_x.ξ
+    ξv = basis_v.ξ
+    nvx, nvy, nvz = grid.Nv
+    rx, ry, rz = patch.rx, patch.ry, patch.rz
+
+    if !patch.sparse
+        coords = patch.block_coords
+        f = patch.f
+        @inbounds for b in 1:patch.n_active
+            ci, cj, ck = Int(coords[1, b]), Int(coords[2, b]), Int(coords[3, b])
+            ivx, ivy, ivz = Int(coords[4, b]), Int(coords[5, b]), Int(coords[6, b])
+            for sp in 1:(P^ND)
+                x, y, z = _spatial_coords_of_node(ci, cj, ck, sp, P, ξx, plo, dx, Val(ND))
+                for δ in 1:Pv, γ in 1:Pv, β in 1:Pv
+                    vx = grid.vmin[1] + grid.dv[1] * ((ivx - 1) + (Float64(ξv[β]) + 1.0) * 0.5)
+                    vy = grid.vmin[2] + grid.dv[2] * ((ivy - 1) + (Float64(ξv[γ]) + 1.0) * 0.5)
+                    vz = grid.vmin[3] + grid.dv[3] * ((ivz - 1) + (Float64(ξv[δ]) + 1.0) * 0.5)
+                    val = FT(f_fn(x, y, z, vx, vy, vz))
+                    f[β, γ, δ, sp, b] = val
+                    patch.f0[β, γ, δ, sp, b] = val
+                end
+            end
+        end
+    else
+        # Sparse seeding: activate blocks exceeding f_thresh plus a 1-block velocity halo
+        thresh = Float64(f_thresh)
+        active = Set{NTuple{6, Int}}()
+        for k in rz, j in ry, i in rx
+            xc = plo[1] + (i + 0.5) * dx[1]
+            yc = ND >= 2 ? plo[2] + (j + 0.5) * dx[2] : 0.0
+            zc = ND >= 3 ? plo[3] + (k + 0.5) * dx[3] : 0.0
+            core_v = Set{NTuple{3, Int}}()
+            for ivz in 1:nvz, ivy in 1:nvy, ivx in 1:nvx
+                vxc = grid.vmin[1] + (ivx - 0.5) * grid.dv[1]
+                vyc = grid.vmin[2] + (ivy - 0.5) * grid.dv[2]
+                vzc = grid.vmin[3] + (ivz - 0.5) * grid.dv[3]
+                if f_fn(xc, yc, zc, vxc, vyc, vzc) >= thresh
+                    push!(core_v, (ivx, ivy, ivz))
+                end
+            end
+            for (ivx, ivy, ivz) in core_v
+                push!(active, (i, j, k, ivx, ivy, ivz))
+                ivx < nvx && push!(active, (i, j, k, ivx + 1, ivy, ivz))
+                ivx > 1   && push!(active, (i, j, k, ivx - 1, ivy, ivz))
+                ivy < nvy && push!(active, (i, j, k, ivx, ivy + 1, ivz))
+                ivy > 1   && push!(active, (i, j, k, ivx, ivy - 1, ivz))
+                ivz < nvz && push!(active, (i, j, k, ivx, ivy, ivz + 1))
+                ivz > 1   && push!(active, (i, j, k, ivx, ivy, ivz - 1))
+            end
+        end
+        alist = sort!(collect(active))
+        @assert length(alist) <= patch.max_blocks "Sparse seed requires $(length(alist)) > max_blocks $(patch.max_blocks)"
+        patch.n_active = length(alist)
+        coords = patch.block_coords
+        f = patch.f
+        @inbounds for (b, t) in enumerate(alist)
+            ci, cj, ck, ivx, ivy, ivz = t
+            coords[1, b] = Int32(ci); coords[2, b] = Int32(cj); coords[3, b] = Int32(ck)
+            coords[4, b] = Int32(ivx); coords[5, b] = Int32(ivy); coords[6, b] = Int32(ivz)
+            for sp in 1:(P^ND)
+                x, y, z = _spatial_coords_of_node(ci, cj, ck, sp, P, ξx, plo, dx, Val(ND))
+                for δ in 1:Pv, γ in 1:Pv, β in 1:Pv
+                    vx = grid.vmin[1] + grid.dv[1] * ((ivx - 1) + (Float64(ξv[β]) + 1.0) * 0.5)
+                    vy = grid.vmin[2] + grid.dv[2] * ((ivy - 1) + (Float64(ξv[γ]) + 1.0) * 0.5)
+                    vz = grid.vmin[3] + grid.dv[3] * ((ivz - 1) + (Float64(ξv[δ]) + 1.0) * 0.5)
+                    val = FT(f_fn(x, y, z, vx, vy, vz))
+                    f[β, γ, δ, sp, b] = val
+                    patch.f0[β, γ, δ, sp, b] = val
+                end
+            end
+        end
+        _build_patch_neighbors!(patch, grid.periodic_v)
+    end
+    return nothing
+end
+
+@inline function _spatial_coords_of_node(ci::Int, cj::Int, ck::Int, sp::Int, P::Int, ξx, plo, dx, ::Val{1})
+    x = plo[1] + dx[1] * (ci + (Float64(ξx[sp]) + 1.0) * 0.5)
+    return (x, 0.0, 0.0)
+end
+
+@inline function _spatial_coords_of_node(ci::Int, cj::Int, ck::Int, sp::Int, P::Int, ξx, plo, dx, ::Val{2})
+    ax = (sp - 1) % P + 1
+    ay = (sp - 1) ÷ P + 1
+    x = plo[1] + dx[1] * (ci + (Float64(ξx[ax]) + 1.0) * 0.5)
+    y = plo[2] + dx[2] * (cj + (Float64(ξx[ay]) + 1.0) * 0.5)
+    return (x, y, 0.0)
+end
+
+@inline function _spatial_coords_of_node(ci::Int, cj::Int, ck::Int, sp::Int, P::Int, ξx, plo, dx, ::Val{3})
+    ax = (sp - 1) % P + 1
+    rem1 = (sp - 1) ÷ P
+    ay = rem1 % P + 1
+    az = rem1 ÷ P + 1
+    x = plo[1] + dx[1] * (ci + (Float64(ξx[ax]) + 1.0) * 0.5)
+    y = plo[2] + dx[2] * (cj + (Float64(ξx[ay]) + 1.0) * 0.5)
+    z = plo[3] + dx[3] * (ck + (Float64(ξx[az]) + 1.0) * 0.5)
+    return (x, y, z)
+end
+
+"""
+    init_maxwellian!(sim; n_fn=(x,y,z)->1.0, u_fn=(x,y,z)->(0.0,0.0,0.0),
+                     B_fn=(x,y,z)->(sim.grid.Bx0, 0.0, 0.0), vth=0.5, f_thresh=1e-7)
+
+Initialize all AMR levels of `sim` with a locally shifted Maxwellian ion distribution
+and magnetic field `B_fn(x, y, z)`, then compute consistent moments and electric field.
+"""
+function init_maxwellian!(
+        sim::Simulation{ND};
+        n_fn = (x, y, z) -> 1.0,
+        u_fn = (x, y, z) -> (0.0, 0.0, 0.0),
+        B_fn = (x, y, z) -> (sim.grid.Bx0, 0.0, 0.0),
+        vth::Real = 0.5,
+        f_thresh::Real = 1.0e-7,
+    ) where {ND}
+    grid = sim.grid
+    P = grid.P
+    nn = P^ND
+    norm_c = 1.0 / ((2π * vth^2)^1.5)
+    inv_2vth2 = 1.0 / (2.0 * vth^2)
+
+    f_fn(x, y, z, vx, vy, vz) = begin
+        nv = n_fn(x, y, z)
+        ux, uy, uz = u_fn(x, y, z)
+        nv * norm_c * exp(-((vx - ux)^2 + (vy - uy)^2 + (vz - uz)^2) * inv_2vth2)
+    end
+
+    for lev in 0:finest_level(grid)
+        L = lev + 1
+        geom = AMReX.geometry(grid, lev)
+        plo = AMReX.prob_lo_tuple(geom)
+        dx = AMReX.cell_sizes(geom)
+        ξx = sim.basis_f64.ξ
+
+        AMReX.each_fab(sim.fields.Bx[L]) do mfi, vbx, bx_arr
+            by_arr = AMReX.array4(sim.fields.By[L], mfi)
+            bz_arr = AMReX.array4(sim.fields.Bz[L], mfi)
+            rx, ry, rz = AMReX.bounds(vbx)
+            @inbounds for k in rz, j in ry, i in rx
+                for sp in 1:nn
+                    x, y, z = _spatial_coords_of_node(i, j, k, sp, P, ξx, plo, dx, Val(ND))
+                    bx, by, bz = B_fn(x, y, z)
+                    bx_arr[i, j, k, sp] = bx
+                    by_arr[i, j, k, sp] = by
+                    bz_arr[i, j, k, sp] = bz
+                end
+            end
+        end
+        AMReX.set_val!(sim.fields.psi[L], 0.0)
+
+        for patch in values(sim.phase[L].patches)
+            _seed_patch_from_fn!(patch, f_fn, sim.basis_x, sim.basis_v, grid, geom; f_thresh = f_thresh)
+        end
+
+        compute_moments!(sim.fields, sim.phase[L], sim.basis_v, grid; n_floor = sim.n_floor)
+        compute_ohm_electric_field!(
+            sim.fields, sim.basis_f64, grid, lev;
+            Te = sim.Te, gamma_e = sim.gamma_e,
+            electron_model = sim.electron_model, eta = sim.eta, n_floor = sim.n_floor,
+        )
+    end
+    _sync_amr_levels!(sim)
+    return sim
+end
+
+"""
+    init_alfven_wave_1d!(sim; dB=0.1, vth=0.5, k=nothing, f_thresh=1e-7)
+
+Initialize a forward-propagating circularly polarized Alfvén wave in 1D3V:
+`By = dB cos(kx)`, `Bz = dB sin(kx)`, `uy = -dB cos(kx)`, `uz = -dB sin(kx)`.
+"""
+function init_alfven_wave_1d!(sim::Simulation{1}; dB::Real = 0.1, vth::Real = 0.5, k = nothing, f_thresh::Real = 1.0e-7)
+    Lx = sim.grid.prob_hi[1] - sim.grid.prob_lo[1]
+    kw = k === nothing ? (2π / Lx) : Float64(k)
+    dBf = Float64(dB)
+    Bx0 = sim.grid.Bx0
+    return init_maxwellian!(
+        sim;
+        n_fn = (x, y, z) -> 1.0,
+        u_fn = (x, y, z) -> (0.0, -dBf * cos(kw * x), -dBf * sin(kw * x)),
+        B_fn = (x, y, z) -> (Bx0, dBf * cos(kw * x), dBf * sin(kw * x)),
+        vth = vth,
+        f_thresh = f_thresh,
+    )
+end
+
+"""
+    init_alfven_wave_2d!(sim; dB=0.1, vth=0.5, Bx0=1.0, k=nothing, f_thresh=1e-7)
+
+Initialize a 2D3V circularly polarized Alfvén wave propagating along `x` with guide field `Bx0`.
+"""
+function init_alfven_wave_2d!(sim::Simulation{2}; dB::Real = 0.1, vth::Real = 0.5, Bx0::Real = 1.0, k = nothing, f_thresh::Real = 1.0e-7)
+    Lx = sim.grid.prob_hi[1] - sim.grid.prob_lo[1]
+    kw = k === nothing ? (2π / Lx) : Float64(k)
+    dBf = Float64(dB)
+    Bx0f = Float64(Bx0)
+    return init_maxwellian!(
+        sim;
+        n_fn = (x, y, z) -> 1.0,
+        u_fn = (x, y, z) -> (0.0, -dBf * cos(kw * x), -dBf * sin(kw * x)),
+        B_fn = (x, y, z) -> (Bx0f, dBf * cos(kw * x), dBf * sin(kw * x)),
+        vth = vth,
+        f_thresh = f_thresh,
+    )
+end
+
+"""
+    init_alfven_wave_3d!(sim; dB=0.1, vth=0.5, Bx0=1.0, k=nothing, f_thresh=1e-7)
+
+Initialize a 3D3V circularly polarized Alfvén wave propagating along `x` with guide field `Bx0`.
+"""
+function init_alfven_wave_3d!(sim::Simulation{3}; dB::Real = 0.1, vth::Real = 0.5, Bx0::Real = 1.0, k = nothing, f_thresh::Real = 1.0e-7)
+    Lx = sim.grid.prob_hi[1] - sim.grid.prob_lo[1]
+    kw = k === nothing ? (2π / Lx) : Float64(k)
+    dBf = Float64(dB)
+    Bx0f = Float64(Bx0)
+    return init_maxwellian!(
+        sim;
+        n_fn = (x, y, z) -> 1.0,
+        u_fn = (x, y, z) -> (0.0, -dBf * cos(kw * x), -dBf * sin(kw * x)),
+        B_fn = (x, y, z) -> (Bx0f, dBf * cos(kw * x), dBf * sin(kw * x)),
+        vth = vth,
+        f_thresh = f_thresh,
+    )
+end

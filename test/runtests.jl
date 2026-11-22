@@ -1,0 +1,19 @@
+using Test
+using AMReX
+using LingXiaoXDG
+
+if !AMReX.amrex_initialized()
+    AMReX.amrex_init(false)
+end
+
+try
+    @testset "LingXiaoXDG.jl Full Test Suite" begin
+        include("test_basis_and_operators.jl")
+        include("test_1d3v_hybrid.jl")
+        include("test_2d3v_3d3v_hybrid.jl")
+        include("test_amr.jl")
+        include("test_io.jl")
+    end
+finally
+    AMReX.amrex_finalize()
+end
