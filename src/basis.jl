@@ -171,6 +171,7 @@ const _BASIS_CACHE_F32 = (
     _build_gll_basis(Val(5), Float32),
 )
 
+"Return a cached `GLLBasis{P, FT}` for `P ∈ 2:5` (or build on demand for higher `P`)."
 @inline function gll_basis(::Val{P}, ::Type{FT} = Float64) where {P, FT <: AbstractFloat}
     if FT === Float64 && 2 <= P <= 5
         return _BASIS_CACHE_F64[P - 1]

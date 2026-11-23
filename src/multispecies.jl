@@ -2,6 +2,7 @@
 # Multi-Species Kinetic Ions on AMReX MultiFabs & Per-Species PhaseSpaceLevels
 # ==============================================================================
 
+"Kinetic ion species descriptor with `name`, charge-to-mass ratio `qm`, `charge`, and `mass`."
 struct IonSpecies
     name::Symbol
     qm::Float64
@@ -9,8 +10,11 @@ struct IonSpecies
     mass::Float64
 end
 
+"Standard proton ion species (`q = 1, m = 1, q/m = 1`)."
 Proton() = IonSpecies(:proton, 1.0, 1.0, 1.0)
+"Standard alpha particle (`He²⁺`) ion species (`q = 2, m = 4, q/m = 0.5`)."
 Alpha()  = IonSpecies(:alpha, 0.5, 2.0, 4.0)
+"Standard singly ionized oxygen (`O⁺`) ion species (`q = 1, m = 16, q/m = 1/16`)."
 Oxygen() = IonSpecies(:oxygen, 1.0 / 16.0, 1.0, 16.0)
 
 """

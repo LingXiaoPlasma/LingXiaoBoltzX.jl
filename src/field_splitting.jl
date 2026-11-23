@@ -11,12 +11,14 @@ the ion Lorentz force while Faraday's Law evolves only the perturbation `B1`.
 """
 abstract type AbstractBackgroundField end
 
+"Uniform static background magnetic field `B0 = (Bx, By, Bz)`."
 struct UniformBackgroundField <: AbstractBackgroundField
     B0::SVector{3, Float64}
 end
 UniformBackgroundField(Bx::Real, By::Real, Bz::Real) =
     UniformBackgroundField(SVector{3, Float64}(Float64(Bx), Float64(By), Float64(Bz)))
 
+"3D planetary magnetic dipole background field with core softening radius `core_radius`."
 struct DipoleField <: AbstractBackgroundField
     center::SVector{3, Float64}
     moment::SVector{3, Float64}
@@ -34,6 +36,7 @@ function DipoleField(;
     )
 end
 
+"2D in-plane magnetic line-dipole background field with core softening radius `core_radius`."
 struct LineDipole2D <: AbstractBackgroundField
     center::SVector{2, Float64}
     moment::Float64
@@ -51,6 +54,11 @@ function LineDipole2D(;
     )
 end
 
+"""
+    evaluate_background_field(bg::AbstractBackgroundField, x, y=0.0, z=0.0) -> SVector{3, Float64}
+
+Evaluate the static background magnetic field `B0(x, y, z)`.
+"""
 @inline evaluate_background_field(f::UniformBackgroundField, x::Real, y::Real = 0.0, z::Real = 0.0) = f.B0
 
 @inline function evaluate_background_field(f::DipoleField, x::Real, y::Real = 0.0, z::Real = 0.0)

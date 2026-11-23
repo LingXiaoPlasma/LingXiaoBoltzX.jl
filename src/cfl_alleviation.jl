@@ -6,6 +6,7 @@
 # 1. Exact Rodrigues Rotation & Lagrange Evaluation (for :boris_strang)
 # ------------------------------------------------------------------------------
 
+"Apply exact Boris/Rodrigues velocity rotation around `B` for `qm_dt = (q/m) dt`."
 @inline function rodrigues_rotate(v::SVector{3, Float64}, B::SVector{3, Float64}, qm_dt::Float64)::SVector{3, Float64}
     bmag = norm(B)
     bmag < 1.0e-15 && return v
@@ -216,12 +217,14 @@ end
 # 2. Velocity-Shell Local Time Stepping (:lts)
 # ------------------------------------------------------------------------------
 
+"Partition of active phase-space blocks into slow-core and fast-tail velocity shells for `:lts`."
 struct VelocityShells
     r_core::Float64
     core_blocks::Dict{Int, Vector{Int}}
     tail_blocks::Dict{Int, Vector{Int}}
 end
 
+"Classify active blocks in `ps` into core (`|v| <= r_core`) and tail (`|v| > r_core`) velocity shells."
 function classify_velocity_shells(ps::PhaseSpaceLevel{ND}, grid::DGGrid{ND}; r_core::Real = 1.5)::VelocityShells where {ND}
     r2 = Float64(r_core)^2
     core = Dict{Int, Vector{Int}}()

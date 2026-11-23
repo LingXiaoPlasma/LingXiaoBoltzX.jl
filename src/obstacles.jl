@@ -2,11 +2,13 @@
 # Immersed Obstacles with AMReX iMultiFab Cut-Cell Masks & FV Switching
 # ==============================================================================
 
+"Abstract supertype for immersed space-physics obstacles."
 abstract type AbstractObstacle end
 
 const _VALID_OBS_FIELD_BC = (:conducting, :superconducting, :dielectric, :insulating)
 const _VALID_OBS_PARTICLE_BC = (:absorbing, :specular, :thermal)
 
+"Spherical immersed obstacle with configurable particle (`:absorbing`, `:specular`, `:thermal`) and field BCs."
 struct SphericalObstacle <: AbstractObstacle
     center::SVector{3, Float64}
     radius::Float64
@@ -35,6 +37,7 @@ function SphericalObstacle(;
     )
 end
 
+"Infinite-axis cylindrical immersed obstacle aligned with `axis ∈ (:x, :y, :z)`."
 struct CylindricalObstacle <: AbstractObstacle
     center::SVector{3, Float64}
     radius::Float64
@@ -66,6 +69,7 @@ function CylindricalObstacle(;
     )
 end
 
+"Tri-axial ellipsoidal immersed obstacle with semi-axes `radii = (rx, ry, rz)`."
 struct EllipsoidalObstacle <: AbstractObstacle
     center::SVector{3, Float64}
     radii::SVector{3, Float64}
@@ -95,6 +99,7 @@ function EllipsoidalObstacle(;
     )
 end
 
+"Signed distance from `(x, y, z)` to the surface of obstacle `o` (negative inside)."
 @inline function obstacle_distance(o::SphericalObstacle, x::Real, y::Real, z::Real = 0.0)::Float64
     return sqrt((x - o.center[1])^2 + (y - o.center[2])^2 + (z - o.center[3])^2) - o.radius
 end
@@ -112,9 +117,11 @@ end
     return (sqrt(nx * nx + ny * ny + nz * nz) - 1.0) * min(o.radii[1], o.radii[2], o.radii[3])
 end
 
+"Return `true` if `(x, y, z)` lies inside or on the boundary of obstacle `o`."
 @inline is_inside_obstacle(o::AbstractObstacle, x::Real, y::Real, z::Real = 0.0)::Bool =
     obstacle_distance(o, x, y, z) <= 0.0
 
+"Outward unit surface normal of obstacle `o` at `(x, y, z)`."
 @inline function obstacle_normal(o::AbstractObstacle, x::Real, y::Real, z::Real = 0.0)::SVector{3, Float64}
     eps = 1.0e-6
     gx = obstacle_distance(o, x + eps, y, z) - obstacle_distance(o, x - eps, y, z)

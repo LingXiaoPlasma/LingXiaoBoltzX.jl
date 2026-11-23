@@ -44,6 +44,7 @@ struct DomainBoundaries
     faces::NTuple{6, FaceBC}
 end
 
+"Construct a 1D `DomainBoundaries` with `left`/`right` face BC kinds and solar-wind parameters."
 function BoundaryCondition1D(;
         left::Symbol = :periodic,
         right::Symbol = :periodic,
@@ -61,6 +62,7 @@ function BoundaryCondition1D(;
     ))
 end
 
+"Construct a 2D `DomainBoundaries` from per-face `FaceBC` specifications `(x_lo, x_hi, y_lo, y_hi)`."
 function DomainBoundaries2D(;
         x_lo::FaceBC = FaceBC(:periodic),
         x_hi::FaceBC = FaceBC(:periodic),
@@ -71,6 +73,7 @@ function DomainBoundaries2D(;
     return DomainBoundaries((x_lo, x_hi, y_lo, y_hi, p, p))
 end
 
+"Construct a 3D `DomainBoundaries` from per-face `FaceBC` specifications `(x_lo, x_hi, y_lo, y_hi, z_lo, z_hi)`."
 function DomainBoundaries3D(;
         x_lo::FaceBC = FaceBC(:periodic),
         x_hi::FaceBC = FaceBC(:periodic),

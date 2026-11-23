@@ -2,14 +2,17 @@
 # 3D Magnetosphere-Ionosphere (MI) Thin-Shell Electrostatic Coupling
 # ==============================================================================
 
+"Abstract supertype for height-integrated ionospheric Pedersen/Hall conductance models."
 abstract type AbstractConductanceModel end
 
+"Spatially uniform Pedersen (`sigma_P`) and Hall (`sigma_H`) ionospheric conductance."
 struct UniformConductance <: AbstractConductanceModel
     sigma_P::Float64
     sigma_H::Float64
 end
 UniformConductance(sigma_P::Real, sigma_H::Real = 0.0) = UniformConductance(Float64(sigma_P), Float64(sigma_H))
 
+"Solar zenith-angle dependent dayside/nightside EUV ionospheric conductance model."
 struct SolarEUVConductance <: AbstractConductanceModel
     sigma_P_day::Float64
     sigma_H_day::Float64
@@ -27,6 +30,7 @@ function SolarEUVConductance(;
     return SolarEUVConductance(Float64(sigma_P_day), Float64(sigma_H_day), Float64(sigma_P_night), Float64(sigma_H_night), s / norm(s), Float64(exponent))
 end
 
+"User-defined callable ionospheric conductance model `fn(θ, φ, t) -> (Σ_P, Σ_H)`."
 struct CustomConductance{F} <: AbstractConductanceModel
     fn::F
 end

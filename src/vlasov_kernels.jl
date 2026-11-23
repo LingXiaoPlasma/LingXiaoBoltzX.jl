@@ -567,6 +567,12 @@ Integrate `n = ∫ f d³v` and `u = (1/max(n, n_floor)) ∫ v f d³v` from per-p
     return nothing
 end
 
+"""
+    compute_moments!(fields, ps, basis_v, grid; n_floor=1e-4)
+
+Integrate the 0th and 1st velocity moments `(n, ux, uy, uz)` from `ps` into `fields`
+using exact GLL quadrature weights.
+"""
 @muladd function compute_moments!(
         fields::DGHybridFields{ND},
         ps::PhaseSpaceLevel{ND, FT},
@@ -656,12 +662,6 @@ end
 # Positivity-Preserving Zhang-Shu Limiter
 # ==============================================================================
 
-"""
-    zhang_shu_limiter!(ps, basis_x, basis_v; eps_tiny=1e-12)
-
-Apply the conservative positivity-preserving Zhang-Shu linear scaling limiter
-to every active phase-space element across all local AMReX patches.
-"""
 @inline function _spatial_weight(sp::Int, wx::SVector{P, FT}, ::Val{1}) where {P, FT}
     return @inbounds wx[sp]
 end
@@ -679,6 +679,54 @@ end
     return @inbounds wx[ax] * wx[ay] * wx[az]
 end
 
+function _zhang_shu_patch!(
+        patch::PhasePatch{ND, FT},
+        wx::SVector{P, FT},
+        wv::SVector{Pv, FT},
+        eps_t::FT,
+        inv_norm::FT,
+        nn::Int,
+    ) where {ND, FT, P, Pv}
+    f = patch.f
+    Threads.@threads :static for b in 1:patch.n_active
+        @inbounds begin
+            sum_w = zero(FT)
+            f_min = f[1, 1, 1, 1, b]
+            for sp in 1:nn
+                ws = _spatial_weight(sp, wx, Val(ND))
+                for δ in 1:Pv, γ in 1:Pv
+                    wgs = wv[γ] * wv[δ] * ws
+                    for β in 1:Pv
+                        v = f[β, γ, δ, sp, b]
+                        sum_w += v * (wv[β] * wgs)
+                        f_min = min(f_min, v)
+                    end
+                end
+            end
+            f_min >= zero(FT) && continue
+
+            f_bar = sum_w * inv_norm
+            theta = if f_bar > zero(FT)
+                min(one(FT), f_bar / (f_bar - f_min + eps_t))
+            else
+                zero(FT)
+            end
+
+            for sp in 1:nn, δ in 1:Pv, γ in 1:Pv, β in 1:Pv
+                v = f[β, γ, δ, sp, b]
+                f[β, γ, δ, sp, b] = max(zero(FT), theta * (v - f_bar) + f_bar)
+            end
+        end
+    end
+    return nothing
+end
+
+"""
+    zhang_shu_limiter!(ps, basis_x, basis_v; eps_tiny=1e-12)
+
+Apply the conservative positivity-preserving Zhang-Shu linear scaling limiter
+to every active phase-space element across all local AMReX patches.
+"""
 function zhang_shu_limiter!(
         ps::PhaseSpaceLevel{ND, FT},
         basis_x::GLLBasis{P, FT},
@@ -692,34 +740,37 @@ function zhang_shu_limiter!(
     nn = P^ND
 
     for patch in values(ps.patches)
-        f = patch.f
-        Threads.@threads :static for b in 1:patch.n_active
-            @inbounds begin
-                sum_w = zero(FT)
-                f_min = f[1, 1, 1, 1, b]
-                for sp in 1:nn
-                    ws = _spatial_weight(sp, wx, Val(ND))
-                    for δ in 1:Pv, γ in 1:Pv
-                        wgs = wv[γ] * wv[δ] * ws
-                        for β in 1:Pv
-                            v = f[β, γ, δ, sp, b]
-                            sum_w += v * (wv[β] * wgs)
-                            f_min = min(f_min, v)
-                        end
-                    end
-                end
-                f_min >= zero(FT) && continue
+        _zhang_shu_patch!(patch, wx, wv, eps_t, inv_norm, nn)
+    end
+    return nothing
+end
 
-                f_bar = sum_w * inv_norm
-                theta = if f_bar > zero(FT)
-                    min(one(FT), f_bar / (f_bar - f_min + eps_t))
-                else
-                    zero(FT)
+function _subcell_patch!(
+        patch::PhasePatch{ND, FT},
+        q_v::SVector{Pv, FT},
+        wv::SVector{Pv, FT},
+        nn::Int,
+    ) where {ND, FT, Pv}
+    f = patch.f
+    Threads.@threads :static for b in 1:patch.n_active
+        @inbounds begin
+            has_neg = false
+            for sp in 1:nn, δ in 1:Pv, γ in 1:Pv, β in 1:Pv
+                if f[β, γ, δ, sp, b] < zero(FT)
+                    has_neg = true
+                    break
                 end
-
-                for sp in 1:nn, δ in 1:Pv, γ in 1:Pv, β in 1:Pv
-                    v = f[β, γ, δ, sp, b]
-                    f[β, γ, δ, sp, b] = max(zero(FT), theta * (v - f_bar) + f_bar)
+            end
+            !has_neg && continue
+            # Project out 50% of highest Legendre mode along vx (conserves cell mean)
+            for sp in 1:nn, δ in 1:Pv, γ in 1:Pv
+                c_hi = zero(FT)
+                for β in 1:Pv
+                    c_hi += wv[β] * q_v[β] * f[β, γ, δ, sp, b]
+                end
+                half_c = FT(0.5) * c_hi
+                for β in 1:Pv
+                    f[β, γ, δ, sp, b] -= half_c * q_v[β]
                 end
             end
         end
@@ -744,32 +795,102 @@ function subcell_limiter!(
     wv = basis_v.w
     nn = P^ND
     for patch in values(ps.patches)
-        f = patch.f
-        Threads.@threads :static for b in 1:patch.n_active
-            @inbounds begin
-                has_neg = false
-                for sp in 1:nn, δ in 1:Pv, γ in 1:Pv, β in 1:Pv
-                    if f[β, γ, δ, sp, b] < zero(FT)
-                        has_neg = true
-                        break
+        _subcell_patch!(patch, q_v, wv, nn)
+    end
+    return zhang_shu_limiter!(ps, basis_x, basis_v; eps_tiny = eps_tiny)
+end
+
+function _moment_preserving_patch!(
+        patch::PhasePatch{ND, FT},
+        ξv::SVector{Pv, FT},
+        wv::SVector{Pv, FT},
+        vmin::SVector{3, Float64},
+        dv::SVector{3, Float64},
+        vol_v::Float64,
+        nn::Int,
+    ) where {ND, FT, Pv}
+    patch.n_active == 0 && return nothing
+    coords = patch.block_coords; f = patch.f
+    # Check if patch has any negative values at all (fast path)
+    any_neg = false
+    @inbounds for b in 1:patch.n_active, sp in 1:nn, δ in 1:Pv, γ in 1:Pv, β in 1:Pv
+        if f[β, γ, δ, sp, b] < zero(FT)
+            any_neg = true; break
+        end
+    end
+    !any_neg && return nothing
+
+    cell_map = Dict{NTuple{3, Int32}, Vector{Int}}()
+    for b in 1:patch.n_active
+        push!(get!(cell_map, (coords[1, b], coords[2, b], coords[3, b]), Int[]), b)
+    end
+
+    for blist in values(cell_map)
+        for sp in 1:nn
+            # Record pre-limiter moments
+            m_pre = zeros(5)
+            has_neg_node = false
+            @inbounds for b in blist
+                ivx, ivy, ivz = Int(coords[4, b]), Int(coords[5, b]), Int(coords[6, b])
+                for δ in 1:Pv, γ in 1:Pv, β in 1:Pv
+                    fv = Float64(f[β, γ, δ, sp, b])
+                    fv < 0.0 && (has_neg_node = true)
+                    vx = vmin[1] + dv[1] * ((ivx - 1) + (Float64(ξv[β]) + 1.0) * 0.5)
+                    vy = vmin[2] + dv[2] * ((ivy - 1) + (Float64(ξv[γ]) + 1.0) * 0.5)
+                    vz = vmin[3] + dv[3] * ((ivz - 1) + (Float64(ξv[δ]) + 1.0) * 0.5)
+                    wt = Float64(wv[β] * wv[γ] * wv[δ]) * vol_v
+                    fw = fv * wt
+                    m_pre[1] += fw; m_pre[2] += fw * vx; m_pre[3] += fw * vy; m_pre[4] += fw * vz
+                    m_pre[5] += fw * (vx * vx + vy * vy + vz * vz)
+                end
+            end
+            !has_neg_node && continue
+            m_pre[1] <= 1.0e-12 && continue
+
+            # Clamp negative values to zero
+            @inbounds for b in blist, δ in 1:Pv, γ in 1:Pv, β in 1:Pv
+                f[β, γ, δ, sp, b] < zero(FT) && (f[β, γ, δ, sp, b] = zero(FT))
+            end
+
+            # Compute moment defect & 5x5 Gram matrix weighted by positive f
+            G = zeros(5, 5)
+            dm = copy(m_pre)
+            @inbounds for b in blist
+                ivx, ivy, ivz = Int(coords[4, b]), Int(coords[5, b]), Int(coords[6, b])
+                for δ in 1:Pv, γ in 1:Pv, β in 1:Pv
+                    fv = Float64(f[β, γ, δ, sp, b])
+                    fv <= 0.0 && continue
+                    vx = vmin[1] + dv[1] * ((ivx - 1) + (Float64(ξv[β]) + 1.0) * 0.5)
+                    vy = vmin[2] + dv[2] * ((ivy - 1) + (Float64(ξv[γ]) + 1.0) * 0.5)
+                    vz = vmin[3] + dv[3] * ((ivz - 1) + (Float64(ξv[δ]) + 1.0) * 0.5)
+                    wt = Float64(wv[β] * wv[γ] * wv[δ]) * vol_v
+                    fw = fv * wt
+                    ψ = SVector{5, Float64}(1.0, vx, vy, vz, vx * vx + vy * vy + vz * vz)
+                    for j in 1:5
+                        dm[j] -= fw * ψ[j]
+                        for i in 1:5
+                            G[i, j] += fw * ψ[i] * ψ[j]
+                        end
                     end
                 end
-                !has_neg && continue
-                # Project out 50% of highest Legendre mode along vx (conserves cell mean)
-                for sp in 1:nn, δ in 1:Pv, γ in 1:Pv
-                    c_hi = zero(FT)
-                    for β in 1:Pv
-                        c_hi += wv[β] * q_v[β] * f[β, γ, δ, sp, b]
-                    end
-                    half_c = FT(0.5) * c_hi
-                    for β in 1:Pv
-                        f[β, γ, δ, sp, b] -= half_c * q_v[β]
-                    end
+            end
+            λ = (G + 1.0e-12 * I) \ dm
+            # Apply multiplicative correction f <- f * max(0, 1 + λ·ψ)
+            @inbounds for b in blist
+                ivx, ivy, ivz = Int(coords[4, b]), Int(coords[5, b]), Int(coords[6, b])
+                for δ in 1:Pv, γ in 1:Pv, β in 1:Pv
+                    fv = Float64(f[β, γ, δ, sp, b])
+                    fv <= 0.0 && continue
+                    vx = vmin[1] + dv[1] * ((ivx - 1) + (Float64(ξv[β]) + 1.0) * 0.5)
+                    vy = vmin[2] + dv[2] * ((ivy - 1) + (Float64(ξv[γ]) + 1.0) * 0.5)
+                    vz = vmin[3] + dv[3] * ((ivz - 1) + (Float64(ξv[δ]) + 1.0) * 0.5)
+                    c = λ[1] + λ[2] * vx + λ[3] * vy + λ[4] * vz + λ[5] * (vx * vx + vy * vy + vz * vz)
+                    f[β, γ, δ, sp, b] = FT(max(0.0, fv * (1.0 + c)))
                 end
             end
         end
     end
-    return zhang_shu_limiter!(ps, basis_x, basis_v; eps_tiny = eps_tiny)
+    return nothing
 end
 
 """
@@ -792,91 +913,12 @@ function moment_preserving_limiter!(
     nn = P^ND
 
     for patch in values(ps.patches)
-        patch.n_active == 0 && continue
-        coords = patch.block_coords; f = patch.f
-        # Check if patch has any negative values at all (fast path)
-        any_neg = false
-        @inbounds for b in 1:patch.n_active, sp in 1:nn, δ in 1:Pv, γ in 1:Pv, β in 1:Pv
-            if f[β, γ, δ, sp, b] < zero(FT)
-                any_neg = true; break
-            end
-        end
-        !any_neg && continue
-
-        cell_map = Dict{NTuple{3, Int32}, Vector{Int}}()
-        for b in 1:patch.n_active
-            push!(get!(cell_map, (coords[1, b], coords[2, b], coords[3, b]), Int[]), b)
-        end
-
-        for blist in values(cell_map)
-            for sp in 1:nn
-                # Record pre-limiter moments
-                m_pre = zeros(5)
-                has_neg_node = false
-                @inbounds for b in blist
-                    ivx, ivy, ivz = Int(coords[4, b]), Int(coords[5, b]), Int(coords[6, b])
-                    for δ in 1:Pv, γ in 1:Pv, β in 1:Pv
-                        fv = Float64(f[β, γ, δ, sp, b])
-                        fv < 0.0 && (has_neg_node = true)
-                        vx = grid.vmin[1] + grid.dv[1] * ((ivx - 1) + (Float64(ξv[β]) + 1.0) * 0.5)
-                        vy = grid.vmin[2] + grid.dv[2] * ((ivy - 1) + (Float64(ξv[γ]) + 1.0) * 0.5)
-                        vz = grid.vmin[3] + grid.dv[3] * ((ivz - 1) + (Float64(ξv[δ]) + 1.0) * 0.5)
-                        wt = Float64(wv[β] * wv[γ] * wv[δ]) * vol_v
-                        fw = fv * wt
-                        m_pre[1] += fw; m_pre[2] += fw * vx; m_pre[3] += fw * vy; m_pre[4] += fw * vz
-                        m_pre[5] += fw * (vx * vx + vy * vy + vz * vz)
-                    end
-                end
-                !has_neg_node && continue
-                m_pre[1] <= 1.0e-12 && continue
-
-                # Clamp negative values to zero
-                @inbounds for b in blist, δ in 1:Pv, γ in 1:Pv, β in 1:Pv
-                    f[β, γ, δ, sp, b] < zero(FT) && (f[β, γ, δ, sp, b] = zero(FT))
-                end
-
-                # Compute moment defect & 5x5 Gram matrix weighted by positive f
-                G = zeros(5, 5)
-                dm = copy(m_pre)
-                @inbounds for b in blist
-                    ivx, ivy, ivz = Int(coords[4, b]), Int(coords[5, b]), Int(coords[6, b])
-                    for δ in 1:Pv, γ in 1:Pv, β in 1:Pv
-                        fv = Float64(f[β, γ, δ, sp, b])
-                        fv <= 0.0 && continue
-                        vx = grid.vmin[1] + grid.dv[1] * ((ivx - 1) + (Float64(ξv[β]) + 1.0) * 0.5)
-                        vy = grid.vmin[2] + grid.dv[2] * ((ivy - 1) + (Float64(ξv[γ]) + 1.0) * 0.5)
-                        vz = grid.vmin[3] + grid.dv[3] * ((ivz - 1) + (Float64(ξv[δ]) + 1.0) * 0.5)
-                        wt = Float64(wv[β] * wv[γ] * wv[δ]) * vol_v
-                        fw = fv * wt
-                        ψ = SVector{5, Float64}(1.0, vx, vy, vz, vx * vx + vy * vy + vz * vz)
-                        for j in 1:5
-                            dm[j] -= fw * ψ[j]
-                            for i in 1:5
-                                G[i, j] += fw * ψ[i] * ψ[j]
-                            end
-                        end
-                    end
-                end
-                λ = (G + 1.0e-12 * I) \ dm
-                # Apply multiplicative correction f <- f * max(0, 1 + λ·ψ)
-                @inbounds for b in blist
-                    ivx, ivy, ivz = Int(coords[4, b]), Int(coords[5, b]), Int(coords[6, b])
-                    for δ in 1:Pv, γ in 1:Pv, β in 1:Pv
-                        fv = Float64(f[β, γ, δ, sp, b])
-                        fv <= 0.0 && continue
-                        vx = grid.vmin[1] + grid.dv[1] * ((ivx - 1) + (Float64(ξv[β]) + 1.0) * 0.5)
-                        vy = grid.vmin[2] + grid.dv[2] * ((ivy - 1) + (Float64(ξv[γ]) + 1.0) * 0.5)
-                        vz = grid.vmin[3] + grid.dv[3] * ((ivz - 1) + (Float64(ξv[δ]) + 1.0) * 0.5)
-                        c = λ[1] + λ[2] * vx + λ[3] * vy + λ[4] * vz + λ[5] * (vx * vx + vy * vy + vz * vz)
-                        f[β, γ, δ, sp, b] = FT(max(0.0, fv * (1.0 + c)))
-                    end
-                end
-            end
-        end
+        _moment_preserving_patch!(patch, ξv, wv, grid.vmin, grid.dv, vol_v, nn)
     end
     return nothing
 end
 
+"Dispatch to the selected positivity limiter (`:zhang_shu`, `:subcell`, or `:moment_preserving`)."
 function apply_limiter!(
         ps::PhaseSpaceLevel{ND, FT},
         basis_x::GLLBasis{P, FT},

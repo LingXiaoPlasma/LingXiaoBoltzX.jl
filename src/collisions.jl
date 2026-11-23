@@ -2,12 +2,14 @@
 # Kinetic Collisions (BGK, Dougherty, Cross-Species Coulomb) & Ion-Neutral Sources
 # ==============================================================================
 
+"Abstract supertype for kinetic ion collision operators."
 abstract type AbstractCollisionOperator end
 
 # ------------------------------------------------------------------------------
 # 1. Fixed-Neutral BGK Collision Operator (Exact Stiff-Safe Exponential Update)
 # ------------------------------------------------------------------------------
 
+"Fixed-neutral BGK collision operator with collision rate `nu`, neutral temperature `Tn`, and bulk velocity `un`."
 struct BGKCollisionOperator <: AbstractCollisionOperator
     nu::Float64
     Tn::Float64
@@ -90,6 +92,7 @@ end
 # 2. Conservative Dougherty (Lenard-Bernstein) Self-Collision Operator
 # ------------------------------------------------------------------------------
 
+"Conservative Dougherty (Lenard–Bernstein) self-collision operator preserving discrete mass, momentum, and energy."
 Base.@kwdef struct DoughertyCollisionOperator <: AbstractCollisionOperator
     nu::Float64 = 0.01
     floor::Float64 = 1.0e-6
@@ -210,6 +213,7 @@ end
 # 3. Cross-Species Coulomb Collision Operator
 # ------------------------------------------------------------------------------
 
+"Cross-species Coulomb relaxation operator driving multi-species ions toward a common drift and temperature."
 Base.@kwdef struct CoulombCollisionOperator <: AbstractCollisionOperator
     nu_0::Float64 = 0.01
     floor::Float64 = 1.0e-6
@@ -337,6 +341,7 @@ end
 # 4. Ion-Neutral Photoionization & Charge-Exchange Sources + ExosphereProfile
 # ------------------------------------------------------------------------------
 
+"Callable radial neutral exosphere density profile supporting exponential scale height `H` and power-law falloff."
 struct ExosphereProfile
     n0::Float64
     r0::Float64
@@ -345,6 +350,7 @@ struct ExosphereProfile
     power::Float64
 end
 
+"Construct an `ExosphereProfile` with base density `n0` at `r0`, scale height `H`, `center`, and radial `power`."
 function exosphere_profile(; n0::Real = 1.0, r0::Real = 1.0, H::Real = 0.5, center::NTuple{3, Real} = (0.0, 0.0, 0.0), power::Real = 0.0)
     return ExosphereProfile(Float64(n0), Float64(r0), isinf(H) ? 0.0 : inv(Float64(H)), (Float64(center[1]), Float64(center[2]), Float64(center[3])), Float64(power))
 end
@@ -359,6 +365,7 @@ end
 @inline (p::ExosphereProfile)(x::Real, y::Real) = _eval_exo(p, hypot(Float64(x) - p.center[1], Float64(y) - p.center[2]))
 @inline (p::ExosphereProfile)(x::Real, y::Real, z::Real) = _eval_exo(p, hypot(Float64(x) - p.center[1], Float64(y) - p.center[2], Float64(z) - p.center[3]))
 
+"Ion-neutral photoionization and charge-exchange source specification with neutral temperature `Tn` and velocity `un`."
 struct IonNeutralSource{QF, CXF}
     photoionization_rate::QF
     charge_exchange_rate::CXF

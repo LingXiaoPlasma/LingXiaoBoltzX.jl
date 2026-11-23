@@ -209,6 +209,7 @@ function _refresh_ohm!(sim)
     return nothing
 end
 
+"Advance `sim` by `dt` using the 3-stage strong-stability-preserving Runge–Kutta (`:ssprk3`) hybrid stepper."
 function ssp_rk3_hybrid_step!(sim, dt::Real)
     dt_f = Float64(dt)
     grid = sim.grid
@@ -279,6 +280,7 @@ function ssp_rk3_hybrid_step!(sim, dt::Real)
     return nothing
 end
 
+"Advance `sim` by `dt` using the 2-register low-storage SSP-RK2 (`:lowstorage_rk2`) hybrid stepper."
 function ssp_rk2_lowstorage_hybrid_step!(sim, dt::Real)
     dt_f = Float64(dt)
     grid = sim.grid

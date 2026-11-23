@@ -137,8 +137,11 @@ function DGGrid{ND}(
     )
 end
 
+"Return the spatial dimension `ND ∈ {1, 2, 3}` of `DGGrid{ND}`."
 @inline ndim_spatial(::DGGrid{ND}) where {ND} = ND
+"Return the 0-based finest AMR level index of `grid`."
 @inline AMReX.finest_level(g::DGGrid)::Int = Int(AMReX.finest_level(g.amr))
+"Return the total number of AMR levels (`finest_level(g) + 1`)."
 @inline n_levels(g::DGGrid)::Int = finest_level(g) + 1
 @inline AMReX.geometry(g::DGGrid, lev::Int = 0) = AMReX.geometry(g.amr, Int32(lev))
 @inline AMReX.box_array(g::DGGrid, lev::Int = 0) = AMReX.box_array(g.amr, Int32(lev))
@@ -148,6 +151,7 @@ end
 @inline AMReX.prob_lo_tuple(g::DGGrid, lev::Int = 0) = AMReX.prob_lo_tuple(AMReX.geometry(g, lev))
 @inline AMReX.prob_hi_tuple(g::DGGrid, lev::Int = 0) = AMReX.prob_hi_tuple(AMReX.geometry(g, lev))
 
+"Return the total number of spatial DG elements on AMR level `lev`."
 @inline function total_spatial_cells(g::DGGrid{ND}, lev::Int = 0)::Int where {ND}
     dom = AMReX.domain(AMReX.geometry(g, lev))
     rx, ry, rz = AMReX.bounds(dom)

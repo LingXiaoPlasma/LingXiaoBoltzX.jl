@@ -27,6 +27,7 @@ using MuladdMacro: @muladd
 using OffsetArrays
 using Polyester: @batch
 using PolynomialBases
+using PrecompileTools: @setup_workload, @compile_workload
 using StaticArrays
 using TimerOutputs: TimerOutput, @timeit, reset_timer!, print_timer
 using WriteVTK
@@ -53,6 +54,7 @@ include("cfl_alleviation.jl")
 include("io.jl")
 include("simulation.jl")
 
+"Return `CUDA.CUDABackend()` when `CUDA.jl` is loaded (via `LingXiaoXDGCUDAExt`)."
 function cuda_backend()
     error("CUDA.jl is not loaded; run `using CUDA` to enable the LingXiaoXDGCUDAExt GPU backend.")
 end
@@ -102,5 +104,7 @@ export SimulationDiagnostics, compute_diagnostics, write_dg_plotfile,
        AbstractCallback, SummaryCallback, PlotfileCallback, CheckpointCallback
 export Simulation, step!, run_simulation!,
        init_maxwellian!, init_alfven_wave_1d!, init_alfven_wave_2d!, init_alfven_wave_3d!
+
+include("precompile.jl")
 
 end # module LingXiaoXDG

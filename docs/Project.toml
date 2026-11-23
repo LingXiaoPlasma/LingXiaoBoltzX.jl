@@ -1,0 +1,13 @@
+[deps]
+AMReX = "a8c90f12-3b4e-4d5a-9c1e-7f8a2b3c4d5e"
+CairoMakie = "13f3f980-e62b-5c42-98c6-ff1f3baf88f0"
+Documenter = "e30172f5-a6a5-5a46-863b-614d45cd2de4"
+DocumenterVitepress = "4710194d-e776-4893-9690-8d956a29c365"
+LingXiaoXDG = "b7e4c190-8d3a-4f12-9a5c-3e6b2d8f1a40"
+Printf = "de0858da-6303-5e67-8744-51eddeeeb8d7"
+Statistics = "10745b16-79ce-11e8-11f9-7d13ad32a3b2"
+TimerOutputs = "a759f4b9-e2f1-59dc-863e-4aeb61b1ea8f"
+
+[sources]
+AMReX = {path = "../../AMReX.jl"}
+LingXiaoXDG = {path = ".."}

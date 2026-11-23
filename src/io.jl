@@ -309,8 +309,10 @@ end
 # Simulation Callbacks (Summary, Plotfile, Checkpoint)
 # ==============================================================================
 
+"Abstract supertype for callbacks invoked during `run_simulation!`."
 abstract type AbstractCallback end
 
+"Callback recording `SimulationDiagnostics` into `history` every `interval` steps."
 struct SummaryCallback <: AbstractCallback
     interval::Int
     history::Vector{SimulationDiagnostics}
@@ -324,6 +326,7 @@ function (cb::SummaryCallback)(sim)
     return nothing
 end
 
+"Callback writing an AMReX plotfile (`prefix_NNNNN`) every `interval` steps."
 struct PlotfileCallback <: AbstractCallback
     prefix::String
     interval::Int
@@ -339,6 +342,7 @@ function (cb::PlotfileCallback)(sim)
     return nothing
 end
 
+"Callback writing a VisMF + JLD2 restart checkpoint (`prefix_NNNNN`) every `interval` steps."
 struct CheckpointCallback <: AbstractCallback
     prefix::String
     interval::Int

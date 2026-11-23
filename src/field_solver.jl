@@ -187,6 +187,7 @@ end
 # Current Density J = ∇ × B
 # ==============================================================================
 
+"Compute current density `J = ∇ × B` on AMR level `lev` using SBP-SAT DG derivatives."
 function compute_current_density!(
         fields::DGHybridFields{ND},
         basis::GLLBasis{P, Float64},
@@ -275,6 +276,12 @@ end
     return nothing
 end
 
+"""
+    compute_ohm_electric_field!(fields, basis, grid, lev; Te=0.0, gamma_e=5/3, electron_model=:isothermal, ...)
+
+Evaluate Generalized Ohm's Law `E = -u × B + (J × B - ∇Pe) / n + η J - η_h ∇²J`
+(with optional electron-neutral drag and `:inertial` electron screening) on AMR level `lev`.
+"""
 function compute_ohm_electric_field!(
         fields::DGHybridFields{ND},
         basis::GLLBasis{P, Float64},
@@ -434,6 +441,7 @@ function _add_upwind_dissipation_mf!(
     return nothing
 end
 
+"Evaluate the Faraday–Dedner GLM right-hand side `(∂t B, ∂t ψ)` on AMR level `lev`."
 function faraday_glm_rhs!(
         fields::DGHybridFields{ND},
         basis::GLLBasis{P, Float64},
@@ -687,6 +695,7 @@ end
     return nothing
 end
 
+"Advance `(B, ψ)` by `dt` via `n_sub` subcycled explicit SSP-RK3 Faraday–GLM substeps."
 function solve_fields_subcycled!(
         fields::DGHybridFields{ND},
         basis::GLLBasis{P, Float64},

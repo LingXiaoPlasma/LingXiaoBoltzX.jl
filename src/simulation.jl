@@ -180,6 +180,12 @@ function Simulation(;
     )
 end
 
+"""
+    step!(sim::Simulation; dt=nothing)
+
+Advance `sim` by one time step (`dt` computed from `compute_vlasov_dt(sim)` if omitted)
+using the configured `sim.stepper`, updating `sim.t` and `sim.step`.
+"""
 function step!(sim::Simulation; dt::Union{Nothing, Real} = nothing)
     dt_val = dt === nothing ? compute_vlasov_dt(sim) : Float64(dt)
     sim.dt = dt_val
