@@ -209,19 +209,178 @@ function create_phase_patch(
     return patch
 end
 
+# Direct MPICH ABI constants (matching AMReX_jll's bundled MPICH_jll)
+const _LIBMPI = AMReX.AMReX_jll.MPICH_jll.libmpi
+const _MPI_COMM_WORLD = Cint(0x44000000)
+const _MPI_DOUBLE     = Cint(0x4c00080b)
+const _MPI_FLOAT      = Cint(0x4c00040a)
+const _MPI_STATUSES_IGNORE = Ptr{Cvoid}(1)
+
+@inline _mpi_datatype(::Type{Float64}) = _MPI_DOUBLE
+@inline _mpi_datatype(::Type{Float32}) = _MPI_FLOAT
+
+struct MPISendFace{FT <: AbstractFloat}
+    src_gid::Int
+    peer_rank::Cint
+    ax::Int
+    src_side::Int         # 1 = lo face (face_a=1), 2 = hi face (face_a=P)
+    tag::Cint
+    full_face::Bool       # true => fc_to_slot[fc] == fc for all face cells
+    fc_to_slot::Vector{Int}
+    n_cells::Int
+    buf::Array{FT, 6}     # (Pv, Pv, Pv, nf, n_cells, nv_tot)
+end
+
+struct MPIRecvFace{FT <: AbstractFloat}
+    dst_gid::Int
+    peer_rank::Cint
+    ax::Int
+    dst_side::Int         # 1 = bc_lo (2*ax-1), 2 = bc_hi (2*ax)
+    tag::Cint
+    direct::Bool          # true => MPI_Irecv writes directly into dst_patch.f_bc[bc_idx]
+    dst_fc::Vector{Int}   # face-cell indices in dst_patch.f_bc[bc_idx] when !direct
+    buf::Array{FT, 6}     # empty when direct, else (Pv, Pv, Pv, nf, length(dst_fc), nv_tot)
+end
+
+struct MPIGhostPlan{FT <: AbstractFloat}
+    sends::Vector{MPISendFace{FT}}
+    recvs::Vector{MPIRecvFace{FT}}
+    reqs::Vector{Cint}
+end
+
 """
     PhaseSpaceLevel{ND, FT}
 
 Holds all local `PhasePatch`es on one AMR level (keyed by AMReX `grid_index`),
-along with a reusable velocity-chunked AMReX trace `MultiFab` (`nghost = 1`)
-that performs inter-patch, periodic, and cross-rank MPI face-trace exchanges
-using `AMReX.fill_boundary!`.
+along with a precomputed `MPIGhostPlan` for direct face-only non-blocking MPI
+exchanges (`MPI_Irecv`/`MPI_Isend`/`MPI_Waitall`) overlapped with multi-threaded
+intra-rank face copies.
 """
 mutable struct PhaseSpaceLevel{ND, FT <: AbstractFloat}
     lev::Int
     patches::Dict{Int, PhasePatch{ND, FT}}
+    patch_list::Vector{PhasePatch{ND, FT}}
     chunk_v::Int
-    trace_mf::AMReX.JlMultiFabAllocated
+    mpi_plan::Union{Nothing, MPIGhostPlan{FT}}
+end
+
+function _build_mpi_ghost_plan(
+        ::Type{FT},
+        grid::DGGrid{ND},
+        lev::Int,
+        ba::AMReX.JlBoxArray,
+        dm::AMReX.JlDistributionMapping,
+        patches::Dict{Int, PhasePatch{ND, FT}},
+    ) where {ND, FT <: AbstractFloat}
+    nprocs = Int(AMReX.parallel_nprocs())
+    nprocs <= 1 && return nothing
+
+    myproc = Int(AMReX.parallel_myproc())
+    n_boxes = Int(AMReX.size(ba))
+    P, Pv = grid.P, grid.Pv
+    nf = ND == 1 ? 1 : P^(ND - 1)
+    nv_tot = prod(grid.Nv)
+
+    geom = AMReX.geometry(grid, lev)
+    dom = AMReX.domain(geom)
+    drx, dry, drz = AMReX.bounds(dom)
+    dom_lo = (first(drx), first(dry), first(drz))
+    dom_hi = (last(drx), last(dry), last(drz))
+
+    # Cache all global box bounds and owning MPI ranks (0-based gid)
+    boxes = Vector{NTuple{3, UnitRange{Int}}}(undef, n_boxes)
+    ranks = Vector{Int}(undef, n_boxes)
+    for g in 0:(n_boxes - 1)
+        bx = AMReX.get_box(ba, Int64(g))
+        boxes[g + 1] = AMReX.bounds(bx)
+        ranks[g + 1] = Int(AMReX.get_rank(dm, Int64(g)))
+    end
+
+    sends = MPISendFace{FT}[]
+    recvs = MPIRecvFace{FT}[]
+
+    for ax in 1:ND
+        dlo = dom_lo[ax]
+        dhi = dom_hi[ax]
+        is_per = grid.is_periodic[ax]
+        for src_side in 1:2
+            dst_side = 3 - src_side
+            for sg in 0:(n_boxes - 1)
+                sr = ranks[sg + 1]
+                srx, sry, srz = boxes[sg + 1]
+                s_lo = ax == 1 ? first(srx) : (ax == 2 ? first(sry) : first(srz))
+                s_hi = ax == 1 ? last(srx)  : (ax == 2 ? last(sry)  : last(srz))
+
+                if src_side == 1
+                    (s_lo == dlo && !is_per) && continue
+                    target_ax = (s_lo == dlo && is_per) ? dhi : (s_lo - 1)
+                else
+                    (s_hi == dhi && !is_per) && continue
+                    target_ax = (s_hi == dhi && is_per) ? dlo : (s_hi + 1)
+                end
+
+                for dg in 0:(n_boxes - 1)
+                    dr = ranks[dg + 1]
+                    sr == dr && continue
+                    (sr != myproc && dr != myproc) && continue
+
+                    drx_b, dry_b, drz_b = boxes[dg + 1]
+                    if src_side == 1
+                        d_hi = ax == 1 ? last(drx_b) : (ax == 2 ? last(dry_b) : last(drz_b))
+                        d_hi == target_ax || continue
+                    else
+                        d_lo = ax == 1 ? first(drx_b) : (ax == 2 ? first(dry_b) : first(drz_b))
+                        d_lo == target_ax || continue
+                    end
+
+                    ov_x = ax == 1 ? (target_ax:target_ax) : Base.intersect(srx, drx_b)
+                    ov_y = ax == 2 ? (target_ax:target_ax) : Base.intersect(sry, dry_b)
+                    ov_z = ax == 3 ? (target_ax:target_ax) : Base.intersect(srz, drz_b)
+                    (isempty(ov_x) || isempty(ov_y) || isempty(ov_z)) && continue
+
+                    n_ov = length(ov_x) * length(ov_y) * length(ov_z)
+                    tag = Cint(((sg * max(n_boxes, 1) + dg) * 6 + (2 * (ax - 1) + src_side)) % 32760 + 1)
+
+                    if sr == myproc
+                        n_src_fc = ax == 1 ? (length(sry) * length(srz)) :
+                                   ax == 2 ? (length(srx) * length(srz)) :
+                                             (length(srx) * length(sry))
+                        fc_to_slot = zeros(Int, n_src_fc)
+                        slot = 0
+                        for k in ov_z, j in ov_y, i in ov_x
+                            slot += 1
+                            fc = ax == 1 ? _face_cell_index_x(j, k, sry, srz) :
+                                 ax == 2 ? _face_cell_index_y(i, k, srx, srz) :
+                                           _face_cell_index_z(i, j, srx, sry)
+                            fc_to_slot[fc] = slot
+                        end
+                        full = (n_ov == n_src_fc) && all(idx -> fc_to_slot[idx] == idx, 1:n_src_fc)
+                        buf = zeros(FT, Pv, Pv, Pv, nf, n_ov, nv_tot)
+                        push!(sends, MPISendFace{FT}(sg, Cint(dr), ax, src_side, tag, full, fc_to_slot, n_ov, buf))
+                    else
+                        # dr == myproc
+                        n_dst_fc = ax == 1 ? (length(dry_b) * length(drz_b)) :
+                                   ax == 2 ? (length(drx_b) * length(drz_b)) :
+                                             (length(drx_b) * length(dry_b))
+                        dst_fc = Vector{Int}(undef, n_ov)
+                        slot = 0
+                        for k in ov_z, j in ov_y, i in ov_x
+                            slot += 1
+                            dst_fc[slot] = ax == 1 ? _face_cell_index_x(j, k, dry_b, drz_b) :
+                                           ax == 2 ? _face_cell_index_y(i, k, drx_b, drz_b) :
+                                                     _face_cell_index_z(i, j, drx_b, dry_b)
+                        end
+                        direct = (n_ov == n_dst_fc) && all(idx -> dst_fc[idx] == idx, 1:n_dst_fc)
+                        buf = direct ? zeros(FT, 0, 0, 0, 0, 0, 0) : zeros(FT, Pv, Pv, Pv, nf, n_ov, nv_tot)
+                        push!(recvs, MPIRecvFace{FT}(dg, Cint(sr), ax, dst_side, tag, direct, dst_fc, buf))
+                    end
+                end
+            end
+        end
+    end
+
+    reqs = Vector{Cint}(undef, length(sends) + length(recvs))
+    return MPIGhostPlan{FT}(sends, recvs, reqs)
 end
 
 function PhaseSpaceLevel(
@@ -235,29 +394,29 @@ function PhaseSpaceLevel(
     ) where {ND, FT <: AbstractFloat}
     ba = AMReX.box_array(grid, lev)
     dm = AMReX.dist_map(grid, lev)
-    P, Pv = grid.P, grid.Pv
     nv_tot = prod(grid.Nv)
     cv = max(1, min(chunk_v, nv_tot))
 
-    # Each velocity block in the chunk carries 2 faces (lo=1, hi=P), each with Pv^3 * P^(ND-1) DOFs
-    n_face_dofs = Pv^3 * P^(ND - 1)
-    ncomp_trace = 2 * cv * n_face_dofs
-    trace_mf = AMReX.MultiFab(ba, dm, ncomp_trace, spatial_nghost(grid, 1))
-    AMReX.set_val!(trace_mf, 0.0)
-
+    myproc = Int(AMReX.parallel_myproc())
+    n_boxes = Int(AMReX.size(ba))
     patches = Dict{Int, PhasePatch{ND, FT}}()
-    AMReX.each_fab(trace_mf) do mfi, vbx, _
-        gid = Int(AMReX.index(mfi))
+    patch_list = PhasePatch{ND, FT}[]
+    for g in 0:(n_boxes - 1)
+        Int(AMReX.get_rank(dm, Int64(g))) == myproc || continue
+        vbx = AMReX.get_box(ba, Int64(g))
         rx, ry, rz = AMReX.bounds(vbx)
         ncells = length(rx) * length(ry) * length(rz)
         cap = max_blocks_per_cell > 0 ? ncells * max_blocks_per_cell : 0
-        patches[gid] = create_phase_patch(
-            FT, gid, vbx, grid;
+        p = create_phase_patch(
+            FT, g, vbx, grid;
             sparse = sparse, max_blocks = cap, low_storage = low_storage,
         )
+        patches[g] = p
+        push!(patch_list, p)
     end
 
-    return PhaseSpaceLevel{ND, FT}(lev, patches, cv, trace_mf)
+    mpi_plan = _build_mpi_ghost_plan(FT, grid, lev, ba, dm, patches)
+    return PhaseSpaceLevel{ND, FT}(lev, patches, patch_list, cv, mpi_plan)
 end
 
 # Extract face node index (1..P^ND) given spatial axis (1=x, 2=y, 3=z), face_a ∈ {1, P},
@@ -285,8 +444,8 @@ end
     exchange_vlasov_ghosts!(ps_level, geom, grid; bc_type=:outflow)
 
 Exchange exterior boundary face traces of `f` across all AMReX patches, periodic
-boundaries, and MPI ranks using `AMReX.fill_boundary!` on the velocity-chunked
-scratch `trace_mf`.
+boundaries, and MPI ranks using multi-threaded intra-rank face copies overlapped
+with direct face-only non-blocking MPI (`MPI_Irecv`/`MPI_Isend`/`MPI_Waitall`).
 """
 function exchange_vlasov_ghosts!(
         ps::PhaseSpaceLevel{ND, FT},
@@ -295,38 +454,173 @@ function exchange_vlasov_ghosts!(
         bc_type::Symbol = :outflow,
     ) where {ND, FT}
     P, Pv = grid.P, grid.Pv
-    nvx, nvy, nvz = grid.Nv
-    nv_tot = nvx * nvy * nvz
-    nf = P^(ND - 1)
+    nf = ND == 1 ? 1 : P^(ND - 1)
 
     dom = AMReX.domain(geom)
     drx, dry, drz = AMReX.bounds(dom)
     dom_lo = (first(drx), first(dry), first(drz))
     dom_hi = (last(drx), last(dry), last(drz))
 
-    # Fast zero-overhead direct PhasePatch-to-PhasePatch face copy on single MPI rank
-    if Int(AMReX.parallel_nprocs()) == 1
-        _exchange_vlasov_ghosts_local!(ps, grid, Val(ND), P, Pv, nf, dom_lo, dom_hi, bc_type)
+    plan = ps.mpi_plan
+    if plan === nothing || (isempty(plan.sends) && isempty(plan.recvs))
+        _exchange_vlasov_ghosts_local!(ps, grid, Val(ND), P, Pv, nf, dom_lo, dom_hi, bc_type, true)
         return nothing
     end
 
-    cv = ps.chunk_v
-    n_face_dofs = Pv * Pv * Pv * nf
-    hi_offset = cv * n_face_dofs
+    # Multi-rank MPI path:
+    # 1. Post non-blocking MPI_Irecv for all incoming remote faces (zero-copy into f_bc when direct)
+    # 2. Pack remote send buffers in parallel and post non-blocking MPI_Isend
+    # 3. Overlap intra-rank local + periodic + outflow face copies while MPI messages are in flight
+    # 4. MPI_Waitall + unpack any partial-face recvs
+    dtype = _mpi_datatype(FT)
+    reqs = plan.reqs
+    sends = plan.sends
+    recvs = plan.recvs
+    patches = ps.patches
+    patch_list = ps.patch_list
 
-    # Zero f_bc buffers before filling
-    for patch in values(ps.patches)
-        for buf in patch.f_bc
-            fill!(buf, zero(FT))
+    # Zero f_bc buffers on sparse patches (and non-periodic non-outflow boundaries) before receiving
+    any_sparse = any(p -> p.sparse, patch_list)
+    all_per = grid.is_periodic[1] && (ND < 2 || grid.is_periodic[2]) && (ND < 3 || grid.is_periodic[3])
+    if any_sparse || (!all_per && bc_type !== :outflow)
+        for p in patch_list
+            for buf in p.f_bc
+                fill!(buf, zero(FT))
+            end
         end
     end
 
-    for ax in 1:ND
-        _exchange_axis_traces!(
-            ps, geom, grid, Val(ND), Val(ax),
-            P, Pv, nf, n_face_dofs, hi_offset, cv, nv_tot,
-            dom_lo[ax], dom_hi[ax], grid.is_periodic[ax], bc_type,
-        )
+    GC.@preserve sends recvs reqs patch_list begin
+        req_idx = 0
+        # 1. Post all MPI_Irecv
+        for rf in recvs
+            req_idx += 1
+            dst_patch = patches[rf.dst_gid]
+            bc_idx = 2 * (rf.ax - 1) + rf.dst_side
+            rbuf = rf.direct ? dst_patch.f_bc[bc_idx] : rf.buf
+            ccall(
+                (:MPI_Irecv, _LIBMPI), Cint,
+                (Ptr{Cvoid}, Cint, Cint, Cint, Cint, Cint, Ptr{Cint}),
+                pointer(rbuf), Cint(length(rbuf)), dtype,
+                rf.peer_rank, rf.tag, _MPI_COMM_WORLD, pointer(reqs, req_idx),
+            )
+        end
+
+        # 2. Pack each send face in parallel and post MPI_Isend
+        for sf in sends
+            req_idx += 1
+            src_patch = patches[sf.src_gid]
+            if src_patch.sparse
+                fill!(sf.buf, zero(FT))
+            end
+            _pack_mpi_send_face!(sf, src_patch, Val(ND), P, Pv, nf)
+            ccall(
+                (:MPI_Isend, _LIBMPI), Cint,
+                (Ptr{Cvoid}, Cint, Cint, Cint, Cint, Cint, Ptr{Cint}),
+                pointer(sf.buf), Cint(length(sf.buf)), dtype,
+                sf.peer_rank, sf.tag, _MPI_COMM_WORLD, pointer(reqs, req_idx),
+            )
+        end
+
+        # 3. Overlap intra-rank local copies while MPI transfers are in flight
+        _exchange_vlasov_ghosts_local!(ps, grid, Val(ND), P, Pv, nf, dom_lo, dom_hi, bc_type, false)
+
+        # 4. Complete all MPI transfers
+        if req_idx > 0
+            ccall(
+                (:MPI_Waitall, _LIBMPI), Cint,
+                (Cint, Ptr{Cint}, Ptr{Cvoid}),
+                Cint(req_idx), pointer(reqs), _MPI_STATUSES_IGNORE,
+            )
+        end
+    end
+
+    # 5. Unpack any non-direct (partial face overlap) recvs
+    for rf in recvs
+        rf.direct && continue
+        dst_patch = patches[rf.dst_gid]
+        bc_idx = 2 * (rf.ax - 1) + rf.dst_side
+        _unpack_mpi_recv_face!(dst_patch.f_bc[bc_idx], rf.buf, rf.dst_fc, Pv, nf)
+    end
+    return nothing
+end
+
+function _pack_mpi_send_face!(
+        sf::MPISendFace{FT},
+        src::PhasePatch{ND, FT},
+        vnd::Val{ND},
+        P::Int,
+        Pv::Int,
+        nf::Int,
+    ) where {ND, FT}
+    ax = sf.ax
+    if ax == 1
+        _pack_mpi_send_face_ax!(sf, src, vnd, Val(1), P, Pv, nf)
+    elseif ax == 2
+        _pack_mpi_send_face_ax!(sf, src, vnd, Val(2), P, Pv, nf)
+    else
+        _pack_mpi_send_face_ax!(sf, src, vnd, Val(3), P, Pv, nf)
+    end
+    return nothing
+end
+
+function _pack_mpi_send_face_ax!(
+        sf::MPISendFace{FT},
+        src::PhasePatch{ND, FT},
+        vnd::Val{ND},
+        vax::Val{AX},
+        P::Int,
+        Pv::Int,
+        nf::Int,
+    ) where {ND, AX, FT}
+    face_idx = 2 * (AX - 1) + sf.src_side
+    face_a = sf.src_side == 1 ? 1 : P
+    blist = src.boundary_blocks[face_idx]
+    n_b = length(blist)
+    n_b == 0 && return nothing
+    coords = src.block_coords
+    f = src.f
+    Nv = src.Nv
+    rx, ry, rz = src.rx, src.ry, src.rz
+    buf = sf.buf
+    full = sf.full_face
+    fc_to_slot = sf.fc_to_slot
+
+    Threads.@threads :static for idx in 1:n_b
+        @inbounds begin
+            b = blist[idx]
+            ci = Int(coords[1, b]); cj = Int(coords[2, b]); ck = Int(coords[3, b])
+            fc = _face_cell_for_axis(vax, ci, cj, ck, rx, ry, rz)
+            slot = full ? fc : fc_to_slot[fc]
+            slot == 0 && continue
+            iv = _v_linear(coords[4, b], coords[5, b], coords[6, b], Nv)
+            for s in 1:nf
+                sp = _vol_node_from_face(vnd, vax, face_a, s, P)
+                for δ in 1:Pv, γ in 1:Pv, β in 1:Pv
+                    buf[β, γ, δ, s, slot, iv] = f[β, γ, δ, sp, b]
+                end
+            end
+        end
+    end
+    return nothing
+end
+
+function _unpack_mpi_recv_face!(
+        dst_bc::Array{FT, 6},
+        buf::Array{FT, 6},
+        dst_fc::Vector{Int},
+        Pv::Int,
+        nf::Int,
+    ) where {FT}
+    n_ov = length(dst_fc)
+    nv_tot = size(buf, 6)
+    Threads.@threads :static for iv in 1:nv_tot
+        @inbounds for slot in 1:n_ov
+            fc = dst_fc[slot]
+            for s in 1:nf, δ in 1:Pv, γ in 1:Pv, β in 1:Pv
+                dst_bc[β, γ, δ, s, fc, iv] = buf[β, γ, δ, s, slot, iv]
+            end
+        end
     end
     return nothing
 end
@@ -335,7 +629,6 @@ end
         patches::Vector{PhasePatch{ND, FT}},
         i::Int, j::Int, k::Int,
     ) where {ND, FT}
-    length(patches) == 1 && return patches[1]
     @inbounds for p in patches
         if (i in p.rx) && (j in p.ry) && (k in p.rz)
             return p
@@ -364,14 +657,17 @@ function _exchange_vlasov_ghosts_local!(
         dom_lo::NTuple{3, Int},
         dom_hi::NTuple{3, Int},
         bc_type::Symbol,
+        single_rank::Bool,
     ) where {ND, FT}
-    patch_list = collect(values(ps.patches))
-    any_sparse = any(p -> p.sparse, patch_list)
-    all_per = grid.is_periodic[1] && (ND < 2 || grid.is_periodic[2]) && (ND < 3 || grid.is_periodic[3])
-    if any_sparse || (!all_per && bc_type !== :outflow)
-        for p in patch_list
-            for buf in p.f_bc
-                fill!(buf, zero(FT))
+    patch_list = ps.patch_list
+    if single_rank
+        any_sparse = any(p -> p.sparse, patch_list)
+        all_per = grid.is_periodic[1] && (ND < 2 || grid.is_periodic[2]) && (ND < 3 || grid.is_periodic[3])
+        if any_sparse || (!all_per && bc_type !== :outflow)
+            for p in patch_list
+                for buf in p.f_bc
+                    fill!(buf, zero(FT))
+                end
             end
         end
     end
@@ -379,8 +675,81 @@ function _exchange_vlasov_ghosts_local!(
     for ax in 1:ND
         _exchange_axis_local!(
             patch_list, vnd, Val(ax), P, Pv, nf,
-            dom_lo[ax], dom_hi[ax], grid.is_periodic[ax], bc_type,
+            dom_lo[ax], dom_hi[ax], grid.is_periodic[ax], bc_type, single_rank,
         )
+    end
+    return nothing
+end
+
+function _copy_face_direct!(
+        dst_bc::Array{FT, 6},
+        f::Array{FT, 5},
+        coords::Matrix{Int32},
+        blist::Vector{Int},
+        Nv::NTuple{3, Int},
+        rx::UnitRange{Int},
+        ry::UnitRange{Int},
+        rz::UnitRange{Int},
+        vnd::Val{ND},
+        vax::Val{AX},
+        face_a::Int,
+        P::Int,
+        Pv::Int,
+        nf::Int,
+    ) where {ND, AX, FT}
+    n_b = length(blist)
+    Threads.@threads :static for idx in 1:n_b
+        @inbounds begin
+            b = blist[idx]
+            ci = Int(coords[1, b]); cj = Int(coords[2, b]); ck = Int(coords[3, b])
+            iv = _v_linear(coords[4, b], coords[5, b], coords[6, b], Nv)
+            fc = _face_cell_for_axis(vax, ci, cj, ck, rx, ry, rz)
+            for s in 1:nf
+                sp = _vol_node_from_face(vnd, vax, face_a, s, P)
+                for δ in 1:Pv, γ in 1:Pv, β in 1:Pv
+                    dst_bc[β, γ, δ, s, fc, iv] = f[β, γ, δ, sp, b]
+                end
+            end
+        end
+    end
+    return nothing
+end
+
+function _copy_face_multipatch!(
+        patch_list::Vector{PhasePatch{ND, FT}},
+        f::Array{FT, 5},
+        coords::Matrix{Int32},
+        blist::Vector{Int},
+        Nv::NTuple{3, Int},
+        target_ax::Int,
+        dst_bc_idx::Int,
+        vnd::Val{ND},
+        vax::Val{AX},
+        face_a::Int,
+        P::Int,
+        Pv::Int,
+        nf::Int,
+    ) where {ND, AX, FT}
+    n_b = length(blist)
+    Threads.@threads :static for idx in 1:n_b
+        @inbounds begin
+            b = blist[idx]
+            ci = Int(coords[1, b]); cj = Int(coords[2, b]); ck = Int(coords[3, b])
+            ti = AX == 1 ? target_ax : ci
+            tj = AX == 2 ? target_ax : cj
+            tk = AX == 3 ? target_ax : ck
+            dst = _find_local_patch(patch_list, ti, tj, tk)
+            dst === nothing && continue
+            dst_bc = dst.f_bc[dst_bc_idx]
+            iv = _v_linear(coords[4, b], coords[5, b], coords[6, b], Nv)
+            fc = _face_cell_for_axis(vax, ti, tj, tk, dst.rx, dst.ry, dst.rz)
+            for s in 1:nf
+                sp = _vol_node_from_face(vnd, vax, face_a, s, P)
+                for δ in 1:Pv, γ in 1:Pv, β in 1:Pv
+                    dst_bc[β, γ, δ, s, fc, iv] = f[β, γ, δ, sp, b]
+                end
+            end
+        end
     end
     return nothing
 end
@@ -396,10 +765,11 @@ function _exchange_axis_local!(
         dhi::Int,
         is_per::Bool,
         bc_type::Symbol,
+        single_rank::Bool,
     ) where {ND, AX, FT}
     bc_lo_idx = 2 * AX - 1
     bc_hi_idx = 2 * AX
-    single_patch = length(patch_list) == 1
+    single_patch = single_rank && (length(patch_list) == 1)
 
     for src in patch_list
         src_lo = AX == 1 ? first(src.rx) : (AX == 2 ? first(src.ry) : first(src.rz))
@@ -411,67 +781,17 @@ function _exchange_axis_local!(
         # 1. Source lo-face (face_a = 1) -> neighbor's +AX exterior trace (f_bc[bc_hi_idx]),
         #    or own outflow -AX trace if at non-periodic domain lo boundary.
         blist_lo = src.boundary_blocks[bc_lo_idx]
-        n_lo = length(blist_lo)
-        if n_lo > 0
+        if !isempty(blist_lo)
             if src_lo == dlo && !is_per
                 if bc_type === :outflow
-                    dst_bc = src.f_bc[bc_lo_idx]
-                    rx, ry, rz = src.rx, src.ry, src.rz
-                    for idx in 1:n_lo
-                        @inbounds begin
-                            b = blist_lo[idx]
-                            ci = Int(coords[1, b]); cj = Int(coords[2, b]); ck = Int(coords[3, b])
-                            iv = _v_linear(coords[4, b], coords[5, b], coords[6, b], Nv)
-                            fc = _face_cell_for_axis(vax, ci, cj, ck, rx, ry, rz)
-                            for s in 1:nf
-                                sp = _vol_node_from_face(vnd, vax, 1, s, P)
-                                for δ in 1:Pv, γ in 1:Pv, β in 1:Pv
-                                    dst_bc[β, γ, δ, s, fc, iv] = f[β, γ, δ, sp, b]
-                                end
-                            end
-                        end
-                    end
+                    _copy_face_direct!(src.f_bc[bc_lo_idx], f, coords, blist_lo, Nv, src.rx, src.ry, src.rz, vnd, vax, 1, P, Pv, nf)
                 end
             else
                 target_ax = (src_lo == dlo && is_per) ? dhi : (src_lo - 1)
                 if single_patch
-                    dst_bc = src.f_bc[bc_hi_idx]
-                    rx, ry, rz = src.rx, src.ry, src.rz
-                    for idx in 1:n_lo
-                        @inbounds begin
-                            b = blist_lo[idx]
-                            ci = Int(coords[1, b]); cj = Int(coords[2, b]); ck = Int(coords[3, b])
-                            iv = _v_linear(coords[4, b], coords[5, b], coords[6, b], Nv)
-                            fc = _face_cell_for_axis(vax, ci, cj, ck, rx, ry, rz)
-                            for s in 1:nf
-                                sp = _vol_node_from_face(vnd, vax, 1, s, P)
-                                for δ in 1:Pv, γ in 1:Pv, β in 1:Pv
-                                    dst_bc[β, γ, δ, s, fc, iv] = f[β, γ, δ, sp, b]
-                                end
-                            end
-                        end
-                    end
+                    _copy_face_direct!(src.f_bc[bc_hi_idx], f, coords, blist_lo, Nv, src.rx, src.ry, src.rz, vnd, vax, 1, P, Pv, nf)
                 else
-                    for idx in 1:n_lo
-                        @inbounds begin
-                            b = blist_lo[idx]
-                            ci = Int(coords[1, b]); cj = Int(coords[2, b]); ck = Int(coords[3, b])
-                            ti = AX == 1 ? target_ax : ci
-                            tj = AX == 2 ? target_ax : cj
-                            tk = AX == 3 ? target_ax : ck
-                            dst = _find_local_patch(patch_list, ti, tj, tk)
-                            dst === nothing && continue
-                            dst_bc = dst.f_bc[bc_hi_idx]
-                            iv = _v_linear(coords[4, b], coords[5, b], coords[6, b], Nv)
-                            fc = _face_cell_for_axis(vax, ti, tj, tk, dst.rx, dst.ry, dst.rz)
-                            for s in 1:nf
-                                sp = _vol_node_from_face(vnd, vax, 1, s, P)
-                                for δ in 1:Pv, γ in 1:Pv, β in 1:Pv
-                                    dst_bc[β, γ, δ, s, fc, iv] = f[β, γ, δ, sp, b]
-                                end
-                            end
-                        end
-                    end
+                    _copy_face_multipatch!(patch_list, f, coords, blist_lo, Nv, target_ax, bc_hi_idx, vnd, vax, 1, P, Pv, nf)
                 end
             end
         end
@@ -479,271 +799,17 @@ function _exchange_axis_local!(
         # 2. Source hi-face (face_a = P) -> neighbor's -AX exterior trace (f_bc[bc_lo_idx]),
         #    or own outflow +AX trace if at non-periodic domain hi boundary.
         blist_hi = src.boundary_blocks[bc_hi_idx]
-        n_hi = length(blist_hi)
-        if n_hi > 0
+        if !isempty(blist_hi)
             if src_hi == dhi && !is_per
                 if bc_type === :outflow
-                    dst_bc = src.f_bc[bc_hi_idx]
-                    rx, ry, rz = src.rx, src.ry, src.rz
-                    for idx in 1:n_hi
-                        @inbounds begin
-                            b = blist_hi[idx]
-                            ci = Int(coords[1, b]); cj = Int(coords[2, b]); ck = Int(coords[3, b])
-                            iv = _v_linear(coords[4, b], coords[5, b], coords[6, b], Nv)
-                            fc = _face_cell_for_axis(vax, ci, cj, ck, rx, ry, rz)
-                            for s in 1:nf
-                                sp = _vol_node_from_face(vnd, vax, P, s, P)
-                                for δ in 1:Pv, γ in 1:Pv, β in 1:Pv
-                                    dst_bc[β, γ, δ, s, fc, iv] = f[β, γ, δ, sp, b]
-                                end
-                            end
-                        end
-                    end
+                    _copy_face_direct!(src.f_bc[bc_hi_idx], f, coords, blist_hi, Nv, src.rx, src.ry, src.rz, vnd, vax, P, P, Pv, nf)
                 end
             else
                 target_ax = (src_hi == dhi && is_per) ? dlo : (src_hi + 1)
                 if single_patch
-                    dst_bc = src.f_bc[bc_lo_idx]
-                    rx, ry, rz = src.rx, src.ry, src.rz
-                    for idx in 1:n_hi
-                        @inbounds begin
-                            b = blist_hi[idx]
-                            ci = Int(coords[1, b]); cj = Int(coords[2, b]); ck = Int(coords[3, b])
-                            iv = _v_linear(coords[4, b], coords[5, b], coords[6, b], Nv)
-                            fc = _face_cell_for_axis(vax, ci, cj, ck, rx, ry, rz)
-                            for s in 1:nf
-                                sp = _vol_node_from_face(vnd, vax, P, s, P)
-                                for δ in 1:Pv, γ in 1:Pv, β in 1:Pv
-                                    dst_bc[β, γ, δ, s, fc, iv] = f[β, γ, δ, sp, b]
-                                end
-                            end
-                        end
-                    end
+                    _copy_face_direct!(src.f_bc[bc_lo_idx], f, coords, blist_hi, Nv, src.rx, src.ry, src.rz, vnd, vax, P, P, Pv, nf)
                 else
-                    for idx in 1:n_hi
-                        @inbounds begin
-                            b = blist_hi[idx]
-                            ci = Int(coords[1, b]); cj = Int(coords[2, b]); ck = Int(coords[3, b])
-                            ti = AX == 1 ? target_ax : ci
-                            tj = AX == 2 ? target_ax : cj
-                            tk = AX == 3 ? target_ax : ck
-                            dst = _find_local_patch(patch_list, ti, tj, tk)
-                            dst === nothing && continue
-                            dst_bc = dst.f_bc[bc_lo_idx]
-                            iv = _v_linear(coords[4, b], coords[5, b], coords[6, b], Nv)
-                            fc = _face_cell_for_axis(vax, ti, tj, tk, dst.rx, dst.ry, dst.rz)
-                            for s in 1:nf
-                                sp = _vol_node_from_face(vnd, vax, P, s, P)
-                                for δ in 1:Pv, γ in 1:Pv, β in 1:Pv
-                                    dst_bc[β, γ, δ, s, fc, iv] = f[β, γ, δ, sp, b]
-                                end
-                            end
-                        end
-                    end
-                end
-            end
-        end
-    end
-    return nothing
-end
-
-function _exchange_axis_traces!(
-        ps::PhaseSpaceLevel{ND, FT},
-        geom::AMReX.JlGeometry,
-        grid::DGGrid{ND},
-        vnd::Val{ND},
-        vax::Val{AX},
-        P::Int,
-        Pv::Int,
-        nf::Int,
-        n_face_dofs::Int,
-        hi_offset::Int,
-        cv::Int,
-        nv_tot::Int,
-        dlo::Int,
-        dhi::Int,
-        is_per::Bool,
-        bc_type::Symbol,
-    ) where {ND, AX, FT}
-    tmf = ps.trace_mf
-    bc_lo_idx = 2 * AX - 1  # -ax exterior trace
-    bc_hi_idx = 2 * AX      # +ax exterior trace
-    any_sparse = any(p -> p.sparse, values(ps.patches))
-
-    for v_start in 1:cv:nv_tot
-        v_end = min(nv_tot, v_start + cv - 1)
-
-        # Zero trace_mf only when sparse (dense patches overwrite every boundary slot)
-        if any_sparse
-            AMReX.set_val!(tmf, 0.0)
-        end
-
-        # 1. Pack only patch-boundary elements along axis AX using cached boundary_blocks
-        AMReX.each_fab(tmf) do mfi, vbx, arr
-            gid = Int(AMReX.index(mfi))
-            patch = ps.patches[gid]
-            coords = patch.block_coords
-            f = patch.f
-            @inbounds for b in patch.boundary_blocks[bc_lo_idx]
-                iv = _v_linear(coords[4, b], coords[5, b], coords[6, b], patch.Nv)
-                (v_start <= iv <= v_end) || continue
-                ci = Int(coords[1, b]); cj = Int(coords[2, b]); ck = Int(coords[3, b])
-                c = (iv - v_start) * n_face_dofs
-                for s in 1:nf
-                    sp = _vol_node_from_face(vnd, vax, 1, s, P)
-                    for δ in 1:Pv, γ in 1:Pv, β in 1:Pv
-                        c += 1
-                        arr[ci, cj, ck, c] = Float64(f[β, γ, δ, sp, b])
-                    end
-                end
-            end
-            @inbounds for b in patch.boundary_blocks[bc_hi_idx]
-                iv = _v_linear(coords[4, b], coords[5, b], coords[6, b], patch.Nv)
-                (v_start <= iv <= v_end) || continue
-                ci = Int(coords[1, b]); cj = Int(coords[2, b]); ck = Int(coords[3, b])
-                c = hi_offset + (iv - v_start) * n_face_dofs
-                for s in 1:nf
-                    sp = _vol_node_from_face(vnd, vax, P, s, P)
-                    for δ in 1:Pv, γ in 1:Pv, β in 1:Pv
-                        c += 1
-                        arr[ci, cj, ck, c] = Float64(f[β, γ, δ, sp, b])
-                    end
-                end
-            end
-        end
-
-        # 2. AMReX C++ MPI + periodic + multi-patch halo exchange
-        AMReX.fill_boundary!(tmf, geom)
-
-        # 3. Unpack ghost cells into each patch's f_bc_lo and f_bc_hi
-        AMReX.each_fab(tmf) do mfi, vbx, arr
-            gid = Int(AMReX.index(mfi))
-            patch = ps.patches[gid]
-            rx, ry, rz = patch.rx, patch.ry, patch.rz
-            bc_lo = patch.f_bc[bc_lo_idx]
-            bc_hi = patch.f_bc[bc_hi_idx]
-
-            @inbounds if AX == 1
-                ilo, ihi = first(rx), last(rx)
-                need_lo_phys = !is_per && ilo == dlo
-                need_hi_phys = !is_per && ihi == dhi
-                for k in rz, j in ry
-                    fc = _face_cell_index_x(j, k, ry, rz)
-                    for iv in v_start:v_end
-                        base = (iv - v_start) * n_face_dofs
-                        # -x exterior trace comes from ghost cell ilo - 1's hi-face (or physical BC)
-                        if need_lo_phys
-                            if bc_type === :outflow
-                                c = base
-                                for s in 1:nf, δ in 1:Pv, γ in 1:Pv, β in 1:Pv
-                                    c += 1
-                                    bc_lo[β, γ, δ, s, fc, iv] = FT(arr[ilo, j, k, c])
-                                end
-                            end
-                        else
-                            c = hi_offset + base
-                            for s in 1:nf, δ in 1:Pv, γ in 1:Pv, β in 1:Pv
-                                c += 1
-                                bc_lo[β, γ, δ, s, fc, iv] = FT(arr[ilo - 1, j, k, c])
-                            end
-                        end
-                        # +x exterior trace comes from ghost cell ihi + 1's lo-face (or physical BC)
-                        if need_hi_phys
-                            if bc_type === :outflow
-                                c = hi_offset + base
-                                for s in 1:nf, δ in 1:Pv, γ in 1:Pv, β in 1:Pv
-                                    c += 1
-                                    bc_hi[β, γ, δ, s, fc, iv] = FT(arr[ihi, j, k, c])
-                                end
-                            end
-                        else
-                            c = base
-                            for s in 1:nf, δ in 1:Pv, γ in 1:Pv, β in 1:Pv
-                                c += 1
-                                bc_hi[β, γ, δ, s, fc, iv] = FT(arr[ihi + 1, j, k, c])
-                            end
-                        end
-                    end
-                end
-            elseif AX == 2
-                jlo, jhi = first(ry), last(ry)
-                need_lo_phys = !is_per && jlo == dlo
-                need_hi_phys = !is_per && jhi == dhi
-                for k in rz, i in rx
-                    fc = _face_cell_index_y(i, k, rx, rz)
-                    for iv in v_start:v_end
-                        base = (iv - v_start) * n_face_dofs
-                        if need_lo_phys
-                            if bc_type === :outflow
-                                c = base
-                                for s in 1:nf, δ in 1:Pv, γ in 1:Pv, β in 1:Pv
-                                    c += 1
-                                    bc_lo[β, γ, δ, s, fc, iv] = FT(arr[i, jlo, k, c])
-                                end
-                            end
-                        else
-                            c = hi_offset + base
-                            for s in 1:nf, δ in 1:Pv, γ in 1:Pv, β in 1:Pv
-                                c += 1
-                                bc_lo[β, γ, δ, s, fc, iv] = FT(arr[i, jlo - 1, k, c])
-                            end
-                        end
-                        if need_hi_phys
-                            if bc_type === :outflow
-                                c = hi_offset + base
-                                for s in 1:nf, δ in 1:Pv, γ in 1:Pv, β in 1:Pv
-                                    c += 1
-                                    bc_hi[β, γ, δ, s, fc, iv] = FT(arr[i, jhi, k, c])
-                                end
-                            end
-                        else
-                            c = base
-                            for s in 1:nf, δ in 1:Pv, γ in 1:Pv, β in 1:Pv
-                                c += 1
-                                bc_hi[β, γ, δ, s, fc, iv] = FT(arr[i, jhi + 1, k, c])
-                            end
-                        end
-                    end
-                end
-            else # AX == 3
-                klo, khi = first(rz), last(rz)
-                need_lo_phys = !is_per && klo == dlo
-                need_hi_phys = !is_per && khi == dhi
-                for j in ry, i in rx
-                    fc = _face_cell_index_z(i, j, rx, ry)
-                    for iv in v_start:v_end
-                        base = (iv - v_start) * n_face_dofs
-                        if need_lo_phys
-                            if bc_type === :outflow
-                                c = base
-                                for s in 1:nf, δ in 1:Pv, γ in 1:Pv, β in 1:Pv
-                                    c += 1
-                                    bc_lo[β, γ, δ, s, fc, iv] = FT(arr[i, j, klo, c])
-                                end
-                            end
-                        else
-                            c = hi_offset + base
-                            for s in 1:nf, δ in 1:Pv, γ in 1:Pv, β in 1:Pv
-                                c += 1
-                                bc_lo[β, γ, δ, s, fc, iv] = FT(arr[i, j, klo - 1, c])
-                            end
-                        end
-                        if need_hi_phys
-                            if bc_type === :outflow
-                                c = hi_offset + base
-                                for s in 1:nf, δ in 1:Pv, γ in 1:Pv, β in 1:Pv
-                                    c += 1
-                                    bc_hi[β, γ, δ, s, fc, iv] = FT(arr[i, j, khi, c])
-                                end
-                            end
-                        else
-                            c = base
-                            for s in 1:nf, δ in 1:Pv, γ in 1:Pv, β in 1:Pv
-                                c += 1
-                                bc_hi[β, γ, δ, s, fc, iv] = FT(arr[i, j, khi + 1, c])
-                            end
-                        end
-                    end
+                    _copy_face_multipatch!(patch_list, f, coords, blist_hi, Nv, target_ax, bc_lo_idx, vnd, vax, P, P, Pv, nf)
                 end
             end
         end

@@ -441,6 +441,26 @@ function _add_upwind_dissipation_mf!(
     return nothing
 end
 
+@muladd function _rpsi_fab_loop_2d!(
+        rp_arr, d1a, d2a, pa, rx, ry, rz,
+        nn::Int, ch2::Float64, damp::Float64,
+    )
+    @inbounds for c in 1:nn, k in rz, j in ry, i in rx
+        rp_arr[i, j, k, c] = -ch2 * (d1a[i, j, k, c] + d2a[i, j, k, c]) - damp * pa[i, j, k, c]
+    end
+    return nothing
+end
+
+@muladd function _rpsi_fab_loop_3d!(
+        rp_arr, d1a, d2a, d3a, pa, rx, ry, rz,
+        nn::Int, ch2::Float64, damp::Float64,
+    )
+    @inbounds for c in 1:nn, k in rz, j in ry, i in rx
+        rp_arr[i, j, k, c] = -ch2 * (d1a[i, j, k, c] + d2a[i, j, k, c] + d3a[i, j, k, c]) - damp * pa[i, j, k, c]
+    end
+    return nothing
+end
+
 "Evaluate the Faraday–Dedner GLM right-hand side `(∂t B, ∂t ψ)` on AMR level `lev`."
 function faraday_glm_rhs!(
         fields::DGHybridFields{ND},
@@ -495,9 +515,7 @@ function faraday_glm_rhs!(
                 d2a = AMReX.array4(d2, mfi)
                 pa  = AMReX.array4(psi, mfi)
                 rx, ry, rz = AMReX.bounds(vbx)
-                @inbounds for c in 1:nn, k in rz, j in ry, i in rx
-                    rp_arr[i, j, k, c] = -ch2 * (d1a[i, j, k, c] + d2a[i, j, k, c]) - damp * pa[i, j, k, c]
-                end
+                _rpsi_fab_loop_2d!(rp_arr, d1a, d2a, pa, rx, ry, rz, nn, ch2, damp)
             end
         else
             AMReX.set_val!(rPsi, 0.0)
@@ -538,9 +556,7 @@ function faraday_glm_rhs!(
                 d3a = AMReX.array4(d3, mfi)
                 pa  = AMReX.array4(psi, mfi)
                 rx, ry, rz = AMReX.bounds(vbx)
-                @inbounds for c in 1:nn, k in rz, j in ry, i in rx
-                    rp_arr[i, j, k, c] = -ch2 * (d1a[i, j, k, c] + d2a[i, j, k, c] + d3a[i, j, k, c]) - damp * pa[i, j, k, c]
-                end
+                _rpsi_fab_loop_3d!(rp_arr, d1a, d2a, d3a, pa, rx, ry, rz, nn, ch2, damp)
             end
         else
             AMReX.set_val!(rPsi, 0.0)
