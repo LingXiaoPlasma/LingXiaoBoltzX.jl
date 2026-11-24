@@ -99,6 +99,24 @@ try
         da2_1 = compute_diagnostics(sim_amr2; lev = 0)
         @test isfinite(da2_1.mass) && abs(da2_1.mass - da2_0.mass) / da2_0.mass < 1.0e-2
 
+        # 2-Rank Berger-Colella Temporal Subcycling (1D3V) with exact mass conservation
+        sim_sub = Simulation(;
+            dim = 1, N_cells = (8,), x_bounds = ((0.0, 10.0),),
+            Nv = (4, 4, 4), v_bounds = ((-2.5, 2.5), (-2.5, 2.5), (-2.5, 2.5)),
+            P = 3, Pv = 3, FT = Float64, max_grid_size = 4,
+            max_level = 1, periodic_v = true, Bx0 = 1.0,
+            n_subcycles = 2, use_limiter = false, amr_subcycle = true,
+            refine_boxes = [(2.5, 0.0, 0.0, 7.5, 1.0, 1.0)],
+        )
+        init_alfven_wave_1d!(sim_sub; dB = 0.2, vth = 0.6)
+        ms0 = compute_diagnostics(sim_sub; lev = 0).mass
+        dt_s = min(0.015, compute_subcycle_dt(sim_sub))
+        for _ in 1:3
+            step!(sim_sub; dt = dt_s)
+        end
+        ms1 = compute_diagnostics(sim_sub; lev = 0).mass
+        @test abs(ms1 - ms0) / ms0 < 1.0e-12
+
         if myproc == 0
             println("MPI_1D3V_RESULT ", d1.mass, " ", d1.kinetic_energy, " ", d1.magnetic_energy)
             println("MPI_2D3V_RESULT ", d2_1.mass, " ", d2_1.kinetic_energy, " ", d2_1.magnetic_energy)

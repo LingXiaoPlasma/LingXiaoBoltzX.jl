@@ -53,6 +53,7 @@ mutable struct Simulation{ND, FT <: AbstractFloat, P, Pv}
     f_spawn::Float64
     f_prune::Float64
     chunk_v::Int
+    amr_subcycle::Bool
     timer::TimerOutput
 end
 
@@ -111,6 +112,7 @@ function Simulation(;
         f_spawn::Real = 1.0e-7,
         f_prune::Real = 1.0e-9,
         chunk_v::Int = 8,
+        amr_subcycle::Bool = false,
         refine_boxes::Vector{NTuple{6, Float64}} = NTuple{6, Float64}[],
     )
     stepper in (:ssprk3, :lowstorage_rk2, :poisson_rk2, :quasineutral, :imex_ark2, :lts, :boris_strang) ||
@@ -176,21 +178,25 @@ function Simulation(;
         Float64(eta), Float64(eta_h), upwind_fields, Float64(n_floor), Float64(n_bg),
         poisson_method, bc_type, bcs, obstacle, obs_masks, collisions, ion_source,
         ionosphere, ms_state, sparse, adapt_sparse, Float64(f_spawn), Float64(f_prune),
-        chunk_v, TimerOutput(),
+        chunk_v, amr_subcycle, TimerOutput(),
     )
 end
 
 """
     step!(sim::Simulation; dt=nothing)
 
-Advance `sim` by one time step (`dt` computed from `compute_vlasov_dt(sim)` if omitted)
-using the configured `sim.stepper`, updating `sim.t` and `sim.step`.
+Advance `sim` by one time step (`dt` computed from `compute_vlasov_dt(sim)` or
+`compute_subcycle_dt(sim)` when `sim.amr_subcycle` is enabled) using the configured
+`sim.stepper`, updating `sim.t` and `sim.step`.
 """
 function step!(sim::Simulation; dt::Union{Nothing, Real} = nothing)
-    dt_val = dt === nothing ? compute_vlasov_dt(sim) : Float64(dt)
+    use_subcycle = sim.amr_subcycle && n_levels(sim.grid) > 1 && sim.stepper === :ssprk3
+    dt_val = dt === nothing ? (use_subcycle ? compute_subcycle_dt(sim) : compute_vlasov_dt(sim)) : Float64(dt)
     sim.dt = dt_val
 
-    if sim.stepper === :ssprk3
+    if use_subcycle
+        subcycle_amr_step!(sim, dt_val)
+    elseif sim.stepper === :ssprk3
         ssp_rk3_hybrid_step!(sim, dt_val)
     elseif sim.stepper === :lowstorage_rk2
         ssp_rk2_lowstorage_hybrid_step!(sim, dt_val)
@@ -233,7 +239,8 @@ function run_simulation!(
     t_target = Float64(t_end)
     n = 0
     while sim.t < t_target - 1.0e-12 && n < max_steps
-        dt_step = dt === nothing ? compute_vlasov_dt(sim) : Float64(dt)
+        use_subcycle = sim.amr_subcycle && n_levels(sim.grid) > 1 && sim.stepper === :ssprk3
+        dt_step = dt === nothing ? (use_subcycle ? compute_subcycle_dt(sim) : compute_vlasov_dt(sim)) : Float64(dt)
         dt_step = min(dt_step, t_target - sim.t)
         step!(sim; dt = dt_step)
         n += 1

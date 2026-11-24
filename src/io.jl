@@ -355,3 +355,29 @@ function (cb::CheckpointCallback)(sim)
     end
     return nothing
 end
+
+"""
+    RegridCallback(tag_fn; interval=10, pass_sim=true)
+
+`AbstractCallback` for `run_simulation!` that invokes `regrid_simulation!` every
+`interval` steps when `sim.grid.max_level >= 1`. When `pass_sim = true` (default),
+`tag_fn` is called as `tag_fn(sim, lev, tags, time)`; otherwise as `tag_fn(lev, tags, time)`.
+"""
+struct RegridCallback{F} <: AbstractCallback
+    tag_fn::F
+    interval::Int
+    pass_sim::Bool
+end
+RegridCallback(tag_fn::F; interval::Int = 10, pass_sim::Bool = true) where {F} =
+    RegridCallback{F}(tag_fn, interval, pass_sim)
+
+function (cb::RegridCallback)(sim)
+    if sim.grid.max_level >= 1 && cb.interval > 0 && sim.step % cb.interval == 0
+        if cb.pass_sim
+            regrid_simulation!(sim, (lev, tags, t) -> cb.tag_fn(sim, lev, tags, t))
+        else
+            regrid_simulation!(sim, cb.tag_fn)
+        end
+    end
+    return nothing
+end

@@ -181,4 +181,87 @@ using LingXiaoXDG
         m1_2d = compute_diagnostics(sim_c2; lev = 0).mass
         @test abs(m1_2d - m0_2d) / m0_2d < 1.0e-12
     end
+
+    @testset "Berger-Colella Temporal Subcycling (1D3V & 2D3V) & Conservation" begin
+        # 1D3V subcycling: coarse dt > fine dt, exact stage-weighted flux conservation
+        sim_s1 = Simulation(;
+            dim = 1, N_cells = (8,), x_bounds = ((0.0, 10.0),),
+            Nv = (4, 4, 4), v_bounds = ((-2.5, 2.5), (-2.5, 2.5), (-2.5, 2.5)),
+            P = 3, Pv = 3, FT = Float64, max_grid_size = 4,
+            max_level = 1, periodic_v = true, Bx0 = 1.0,
+            n_subcycles = 2, use_limiter = false, amr_subcycle = true,
+            refine_boxes = [(2.5, 0.0, 0.0, 7.5, 1.0, 1.0)],
+        )
+        init_alfven_wave_1d!(sim_s1; dB = 0.2, vth = 0.6)
+        dt_global = compute_vlasov_dt(sim_s1)
+        dt_sub = compute_subcycle_dt(sim_s1)
+        @test dt_sub >= dt_global
+
+        m0_s1 = compute_diagnostics(sim_s1; lev = 0).mass
+        for _ in 1:4
+            step!(sim_s1; dt = min(0.015, dt_sub))
+        end
+        m1_s1 = compute_diagnostics(sim_s1; lev = 0).mass
+        @test isfinite(m1_s1)
+        @test abs(m1_s1 - m0_s1) / m0_s1 < 1.0e-12
+
+        # 2D3V subcycling with density + B gradient across coarse-fine interface
+        sim_s2 = Simulation(;
+            dim = 2, N_cells = (8, 4), x_bounds = ((0.0, 10.0), (0.0, 5.0)),
+            Nv = (4, 4, 4), v_bounds = ((-2.5, 2.5), (-2.5, 2.5), (-2.5, 2.5)),
+            P = 2, Pv = 2, FT = Float64, max_grid_size = (4, 2, 1),
+            max_level = 1, periodic_v = true, ch = 1.0, cp = 0.2,
+            n_subcycles = 2, use_limiter = false, amr_subcycle = true,
+            refine_boxes = [(2.5, 0.0, 0.0, 7.5, 2.5, 1.0)],
+        )
+        init_maxwellian!(
+            sim_s2;
+            n_fn = (x, y, z) -> 1.0 + 0.3 * sin(2π * x / 10.0) * cos(2π * y / 5.0),
+            u_fn = (x, y, z) -> (0.2, -0.15, 0.0),
+            B_fn = (x, y, z) -> (1.0, 0.1 * cos(2π * x / 10.0), 0.1 * sin(2π * y / 5.0)),
+            vth = 0.6,
+        )
+        m0_s2 = compute_diagnostics(sim_s2; lev = 0).mass
+        for _ in 1:2
+            step!(sim_s2; dt = min(0.015, compute_subcycle_dt(sim_s2)))
+        end
+        m1_s2 = compute_diagnostics(sim_s2; lev = 0).mass
+        @test abs(m1_s2 - m0_s2) / m0_s2 < 1.0e-12
+    end
+
+    @testset "Physics-Driven Refinement Taggers & RegridCallback" begin
+        # Localized Harris-like current sheet + density bump at x = 5.0
+        sim_t = Simulation(;
+            dim = 1, N_cells = (16,), x_bounds = ((0.0, 10.0),),
+            Nv = (4, 4, 4), v_bounds = ((-2.5, 2.5), (-2.5, 2.5), (-2.5, 2.5)),
+            P = 3, Pv = 3, FT = Float64, max_grid_size = 8,
+            max_level = 1, Bx0 = 1.0, n_subcycles = 2, use_limiter = true,
+        )
+        init_maxwellian!(
+            sim_t;
+            n_fn = (x, y, z) -> 1.0 + 0.8 * exp(-((x - 5.0) / 0.8)^2),
+            B_fn = (x, y, z) -> (1.0, tanh((x - 5.0) / 0.6), 0.0),
+            vth = 0.5,
+        )
+        @test n_levels(sim_t.grid) == 1
+
+        # 1. Tag by current |J| = |∇ × B|
+        regrid_simulation!(sim_t, (lev, tags, t) -> tag_by_current!(sim_t, lev, tags; threshold = 0.5, relative = true))
+        @test n_levels(sim_t.grid) == 2
+
+        # 2. Tag by normalized density gradient |∇n|/n
+        regrid_simulation!(sim_t, (lev, tags, t) -> tag_by_density_gradient!(sim_t, lev, tags; threshold = 0.5, relative = true))
+        @test n_levels(sim_t.grid) == 2
+
+        # 3. Tag by Persson-Peraire DG modal energy sensor
+        regrid_simulation!(sim_t, (lev, tags, t) -> tag_by_modal_sensor!(sim_t, lev, tags; field = :n, threshold = 1.0e-5))
+        @test n_levels(sim_t.grid) == 2
+
+        # 4. Scheduled RegridCallback inside run_simulation!
+        cb = RegridCallback((s, lev, tags, t) -> tag_by_current!(s, lev, tags; threshold = 0.5, relative = true); interval = 2)
+        dt_t = min(0.005, compute_vlasov_dt(sim_t))
+        run_simulation!(sim_t; t_end = 2.0 * dt_t, dt = dt_t, callbacks = [cb])
+        @test sim_t.step == 2
+        @test n_levels(sim_t.grid) == 2
+    end
 end

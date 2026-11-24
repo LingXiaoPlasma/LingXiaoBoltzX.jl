@@ -1931,3 +1931,914 @@ function regrid_simulation!(sim, tag_fn::Function)
     _sync_amr_levels!(sim)
     return sim
 end
+
+# ==============================================================================
+# Berger–Colella Recursive Temporal Subcycling Across AMR Levels
+# ==============================================================================
+
+"""
+    compute_level_vlasov_dt(sim, lev; c_cfl=sim.cfl) -> Float64
+
+Compute the explicit CFL time step for a single AMR level `lev` (MPI-global).
+"""
+function compute_level_vlasov_dt(sim, lev::Int; c_cfl::Real = sim.cfl)::Float64
+    grid = sim.grid
+    ND = ndim_spatial(grid)
+    p = max(grid.P, grid.Pv) - 1
+    v_abs_max = max(
+        abs(grid.vmin[1]), abs(grid.vmax[1]),
+        abs(grid.vmin[2]), abs(grid.vmax[2]),
+        abs(grid.vmin[3]), abs(grid.vmax[3]),
+    )
+    inv_dx = AMReX.inv_cell_sizes(grid, lev)
+    L = lev + 1
+    nn = sim.fields.n_nodes
+    loc_emax = 0.0
+    loc_bmax = 0.0
+    for mf in (sim.fields.Ex[L], sim.fields.Ey[L], sim.fields.Ez[L])
+        for c in 0:(nn - 1)
+            loc_emax = max(loc_emax, Float64(AMReX.norm0(mf, Int32(c), Int32(0))))
+        end
+    end
+    for mf in (sim.fields.Bx[L], sim.fields.By[L], sim.fields.Bz[L])
+        for c in 0:(nn - 1)
+            loc_bmax = max(loc_bmax, Float64(AMReX.norm0(mf, Int32(c), Int32(0))))
+        end
+    end
+    emax = Float64(AMReX.parallel_reduce_max_real(loc_emax))
+    bmax = Float64(AMReX.parallel_reduce_max_real(loc_bmax))
+    a_max = abs(grid.qm) * (emax + v_abs_max * bmax)
+
+    rate_x = 0.0
+    for d in 1:ND
+        rate_x += v_abs_max * inv_dx[d]
+    end
+    rate_v = a_max * (grid.dv_inv[1] + grid.dv_inv[2] + grid.dv_inv[3])
+    denom = max(rate_x + rate_v, 1.0e-12)
+    return (Float64(c_cfl) / (2 * p + 1)) / denom
+end
+
+"""
+    compute_subcycle_dt(sim; c_cfl=sim.cfl) -> Float64
+
+Compute the coarse (level-0) time step for Berger–Colella temporal subcycling:
+`Δt_0 = min_{lev} (r^lev * Δt_CFL(lev))`, so every refined level `lev` automatically
+satisfies its CFL bound when subcycled with `Δt_lev = Δt_0 / r^lev`.
+"""
+function compute_subcycle_dt(sim; c_cfl::Real = sim.cfl)::Float64
+    grid = sim.grid
+    dt0 = compute_level_vlasov_dt(sim, 0; c_cfl = c_cfl)
+    ratio_prod = 1
+    for lev in 1:finest_level(grid)
+        ratio_prod *= AMReX.ref_ratio_tuple(grid.amr, lev - 1)[1]
+        dt_lev = compute_level_vlasov_dt(sim, lev; c_cfl = c_cfl)
+        dt0 = min(dt0, ratio_prod * dt_lev)
+    end
+    return dt0
+end
+
+# Snapshot / time-interpolate MultiFab fields for coarse-fine temporal interpolation
+function _snapshot_field_level(sim, lev::Int)
+    L = lev + 1
+    nn = sim.fields.n_nodes
+    vecs = _all_synced_field_vecs(sim.fields)
+    snaps = Vector{AMReX.JlMultiFabAllocated}(undef, length(vecs))
+    for (idx, fv) in enumerate(vecs)
+        mf_copy = allocate_field_mf(sim.grid, lev, nn, 1; init_val = 0.0)
+        AMReX.copy!(mf_copy, fv[L], 0, 0, nn, 1)
+        snaps[idx] = mf_copy
+    end
+    return snaps
+end
+
+function _snapshot_vlasov_level(ps::PhaseSpaceLevel{ND, FT}) where {ND, FT}
+    snap = Dict{Int, Array{FT, 5}}()
+    for (g, p) in ps.patches
+        snap[g] = copy(p.f)
+    end
+    return snap
+end
+
+function _fill_mortar_fields_time_interp!(
+        sim, lev_fine::Int,
+        old_crse_fields::Vector{AMReX.JlMultiFabAllocated},
+        theta::Float64,
+    )
+    grid = sim.grid
+    lev_c = lev_fine - 1
+    Lc = lev_fine
+    Lf = lev_fine + 1
+    nn = sim.fields.n_nodes
+    vecs = _all_synced_field_vecs(sim.fields)
+    mf_interp = allocate_field_mf(grid, lev_c, nn, 1; init_val = 0.0)
+    w_old = 1.0 - theta
+    w_new = theta
+    for (idx, fv) in enumerate(vecs)
+        AMReX.lincomb!(mf_interp, w_old, old_crse_fields[idx], 0, w_new, fv[Lc], 0, 0, nn, 0)
+        fill_coarse_fine_mortar_fields!(fv[Lf], mf_interp, sim.basis_f64, grid, lev_fine)
+    end
+    return nothing
+end
+
+function _fill_mortar_vlasov_time_interp!(
+        ps_fine::PhaseSpaceLevel{ND, FT},
+        ps_coarse::PhaseSpaceLevel{ND, FT},
+        old_crse_f::Dict{Int, Array{FT, 5}},
+        theta::Float64,
+        basis_x::GLLBasis{P, FT},
+        grid::DGGrid{ND},
+    ) where {ND, FT, P}
+    # Temporarily blend ps_coarse.f <- (1-θ) f_old + θ f_new, fill fine mortar f_bc, then restore f_new
+    saved = Dict{Int, Array{FT, 5}}()
+    w_old = FT(1.0 - theta)
+    w_new = FT(theta)
+    for (g, pc) in ps_coarse.patches
+        saved[g] = copy(pc.f)
+        fold = old_crse_f[g]
+        fcur = pc.f
+        @inbounds for i in eachindex(fcur)
+            fcur[i] = w_old * fold[i] + w_new * fcur[i]
+        end
+    end
+    fill_coarse_fine_mortar_vlasov!(ps_fine, ps_coarse, basis_x, grid)
+    for (g, pc) in ps_coarse.patches
+        copyto!(pc.f, saved[g])
+    end
+    return nothing
+end
+
+# Accumulate time-integrated Vlasov numerical flux mismatch (fine - coarse) on uncovered coarse faces
+# Keyed by (cg, ax, side) -> (unique_c, flux_diff::Array{FT, 6})
+mutable struct SubcycleVlasovFluxReg{FT <: AbstractFloat}
+    # Stored on coarse owning rank: (cg, ax, side) => (unique_c, accum_diff)
+    # where accum_diff accumulates: +w_f * F_mortar_fine - w_c * F_orig_coarse
+    entries::Dict{Tuple{Int, Int, Int}, Tuple{Vector{NTuple{3, Int}}, Array{FT, 6}}}
+end
+SubcycleVlasovFluxReg{FT}() where {FT} = SubcycleVlasovFluxReg{FT}(Dict{Tuple{Int, Int, Int}, Tuple{Vector{NTuple{3, Int}}, Array{FT, 6}}}())
+
+function _accumulate_subcycle_vlasov_flux!(
+        reg::SubcycleVlasovFluxReg{FT},
+        ps_coarse::PhaseSpaceLevel{ND, FT},
+        ps_fine::PhaseSpaceLevel{ND, FT},
+        basis_x::GLLBasis{P, FT},
+        basis_v::GLLBasis{Pv, FT},
+        grid::DGGrid{ND},
+        weight::Real;
+        is_fine::Bool,
+        src_field::Symbol = :f,
+    ) where {ND, FT, P, Pv}
+    wt = FT(weight)
+    nf = ND == 1 ? 1 : P^(ND - 1)
+    n_ch = 2^(ND - 1)
+    Nv = grid.Nv
+    nvx, nvy, nvz = Nv
+    nv_tot = prod(Nv)
+    vmin = SVector{3, FT}(grid.vmin)
+    dv   = SVector{3, FT}(grid.dv)
+    ξv   = basis_v.ξ
+    myproc = Int(AMReX.parallel_myproc())
+
+    geom_f = AMReX.geometry(grid, ps_fine.lev)
+    geom_c = AMReX.geometry(grid, ps_coarse.lev)
+    dom_f = AMReX.domain(geom_f)
+    dom_c = AMReX.domain(geom_c)
+    drx_f, dry_f, drz_f = AMReX.bounds(dom_f)
+    drx_c, dry_c, drz_c = AMReX.bounds(dom_c)
+    dlo_f = (first(drx_f), first(dry_f), first(drz_f))
+    dhi_f = (last(drx_f),  last(dry_f),  last(drz_f))
+    dn_f  = (length(drx_f), length(dry_f), length(drz_f))
+    dlo_c = (first(drx_c), first(dry_c), first(drz_c))
+    dn_c  = (length(drx_c), length(dry_c), length(drz_c))
+
+    ba_f = AMReX.box_array(grid, ps_fine.lev)
+    dm_f = AMReX.dist_map(grid, ps_fine.lev)
+    ba_c = AMReX.box_array(grid, ps_coarse.lev)
+    dm_c = AMReX.dist_map(grid, ps_coarse.lev)
+    nf_boxes = Int(AMReX.size(ba_f))
+    nc_boxes = Int(AMReX.size(ba_c))
+
+    cboxes = [AMReX.bounds(AMReX.get_box(ba_c, Int64(cg))) for cg in 0:(nc_boxes - 1)]
+    cranks = [Int(AMReX.get_rank(dm_c, Int64(cg))) for cg in 0:(nc_boxes - 1)]
+
+    fmaps = Dict{Int, Union{Nothing, Dict{NTuple{4, Int32}, Int}}}()
+    if is_fine
+        for (g, pf) in ps_fine.patches
+            fmaps[g] = pf.sparse ? _build_sparse_block_map(pf) : nothing
+        end
+    end
+    cmaps = Dict{Int, Union{Nothing, Dict{NTuple{4, Int32}, Int}}}()
+    if !is_fine
+        for (g, pc) in ps_coarse.patches
+            cmaps[g] = pc.sparse ? _build_sparse_block_map(pc) : nothing
+        end
+    end
+
+    @inline wrap_idx(idx, lo, n, per) = per ? (mod(idx - lo, n) + lo) : idx
+    function find_coarse_gid(ic::Int, jc::Int, kc::Int)::Int
+        @inbounds for cg in 0:(nc_boxes - 1)
+            crx, cry, crz = cboxes[cg + 1]
+            if (ic in crx) && (jc in cry) && (kc in crz)
+                return cg
+            end
+        end
+        return -1
+    end
+
+    f_ch_work = is_fine ? ntuple(_ -> zeros(FT, Pv, Pv, Pv, nf), n_ch) : nothing
+    send_bufs = Tuple{Int, Cint, Array{FT, 6}}[]
+    recv_items = Tuple{Int, Int, Int, Cint, Vector{NTuple{3, Int}}, Array{FT, 6}}[]
+
+    for fg in 0:(nf_boxes - 1)
+        fr = Int(AMReX.get_rank(dm_f, Int64(fg)))
+        frx, fry, frz = AMReX.bounds(AMReX.get_box(ba_f, Int64(fg)))
+        for ax in 1:ND
+            per_ax = grid.is_periodic[ax]
+            vax = ax == 1 ? Val(1) : (ax == 2 ? Val(2) : Val(3))
+            for side in 1:2
+                bc_idx = 2 * (ax - 1) + side
+                fine_face_a = side == 1 ? 1 : P
+                f_own_ax = side == 1 ?
+                    (ax == 1 ? first(frx) : ax == 2 ? first(fry) : first(frz)) :
+                    (ax == 1 ? last(frx)  : ax == 2 ? last(fry)  : last(frz))
+                f_adj = side == 1 ? (f_own_ax - 1) : (f_own_ax + 1)
+                (!per_ax && (f_adj < dlo_f[ax] || f_adj > dhi_f[ax])) && continue
+                f_adj_w = wrap_idx(f_adj, dlo_f[ax], dn_f[ax], per_ax)
+
+                by_cg = Dict{Int, Dict{NTuple{3, Int}, Vector{NTuple{6, Int}}}}()
+                if ax == 1
+                    for k in frz, j in fry
+                        AMReX.contains_cell(ba_f, Int32(f_adj_w), Int32(j), Int32(k)) && continue
+                        ic = wrap_idx(fld(f_adj, 2), dlo_c[1], dn_c[1], grid.is_periodic[1])
+                        jc = ND >= 2 ? wrap_idx(fld(j, 2), dlo_c[2], dn_c[2], grid.is_periodic[2]) : j
+                        kc = ND >= 3 ? wrap_idx(fld(k, 2), dlo_c[3], dn_c[3], grid.is_periodic[3]) : k
+                        cg = find_coarse_gid(ic, jc, kc)
+                        cg < 0 && continue
+                        cr = cranks[cg + 1]
+                        (is_fine ? (fr != myproc && cr != myproc) : (cr != myproc)) && continue
+                        fc = _face_cell_index_x(j, k, fry, frz)
+                        ch_id = 1 + (ND >= 2 ? mod(j, 2) : 0) + 2 * (ND >= 3 ? mod(k, 2) : 0)
+                        cdict = get!(by_cg, cg, Dict{NTuple{3, Int}, Vector{NTuple{6, Int}}}())
+                        push!(get!(cdict, (ic, jc, kc), NTuple{6, Int}[]), (f_own_ax, j, k, fc, ch_id, 0))
+                    end
+                elseif ax == 2
+                    for k in frz, i in frx
+                        AMReX.contains_cell(ba_f, Int32(i), Int32(f_adj_w), Int32(k)) && continue
+                        ic = wrap_idx(fld(i, 2), dlo_c[1], dn_c[1], grid.is_periodic[1])
+                        jc = wrap_idx(fld(f_adj, 2), dlo_c[2], dn_c[2], grid.is_periodic[2])
+                        kc = ND >= 3 ? wrap_idx(fld(k, 2), dlo_c[3], dn_c[3], grid.is_periodic[3]) : k
+                        cg = find_coarse_gid(ic, jc, kc)
+                        cg < 0 && continue
+                        cr = cranks[cg + 1]
+                        (is_fine ? (fr != myproc && cr != myproc) : (cr != myproc)) && continue
+                        fc = _face_cell_index_y(i, k, frx, frz)
+                        ch_id = 1 + mod(i, 2) + 2 * (ND >= 3 ? mod(k, 2) : 0)
+                        cdict = get!(by_cg, cg, Dict{NTuple{3, Int}, Vector{NTuple{6, Int}}}())
+                        push!(get!(cdict, (ic, jc, kc), NTuple{6, Int}[]), (i, f_own_ax, k, fc, ch_id, 0))
+                    end
+                else
+                    for j in fry, i in frx
+                        AMReX.contains_cell(ba_f, Int32(i), Int32(j), Int32(f_adj_w)) && continue
+                        ic = wrap_idx(fld(i, 2), dlo_c[1], dn_c[1], grid.is_periodic[1])
+                        jc = wrap_idx(fld(j, 2), dlo_c[2], dn_c[2], grid.is_periodic[2])
+                        kc = wrap_idx(fld(f_adj, 2), dlo_c[3], dn_c[3], grid.is_periodic[3])
+                        cg = find_coarse_gid(ic, jc, kc)
+                        cg < 0 && continue
+                        cr = cranks[cg + 1]
+                        (is_fine ? (fr != myproc && cr != myproc) : (cr != myproc)) && continue
+                        fc = _face_cell_index_z(i, j, frx, fry)
+                        ch_id = 1 + mod(i, 2) + 2 * mod(j, 2)
+                        cdict = get!(by_cg, cg, Dict{NTuple{3, Int}, Vector{NTuple{6, Int}}}())
+                        push!(get!(cdict, (ic, jc, kc), NTuple{6, Int}[]), (i, j, f_own_ax, fc, ch_id, 0))
+                    end
+                end
+
+                for (cg, cdict) in by_cg
+                    cr = cranks[cg + 1]
+                    unique_c = sort!(collect(keys(cdict)))
+                    n_uc = length(unique_c)
+                    n_uc == 0 && continue
+
+                    if !is_fine
+                        # Coarse side: subtract wt * F_orig on owning coarse rank
+                        pc = ps_coarse.patches[cg]
+                        cmap = cmaps[cg]
+                        fsrc_c = getfield(pc, src_field)
+                        coarse_face_a = side == 1 ? P : 1
+                        nbr_face_a    = side == 1 ? 1 : P
+                        nbr_idx       = side == 1 ? (2 * ax - 1) : (2 * ax)
+                        bc_c_idx      = side == 1 ? (2 * ax) : (2 * ax - 1)
+                        bc_c          = pc.f_bc[bc_c_idx]
+                        rx, ry, rz = pc.rx, pc.ry, pc.rz
+
+                        key = (cg, ax, side)
+                        if !haskey(reg.entries, key)
+                            reg.entries[key] = (unique_c, zeros(FT, Pv, Pv, Pv, nf, n_uc, nv_tot))
+                        end
+                        _, accum = reg.entries[key]
+                        @inbounds for (slot, (ic, jc, kc)) in enumerate(unique_c)
+                            fc_c = _face_cell_for_axis(vax, ic, jc, kc, rx, ry, rz)
+                            for ivz in 1:nvz, ivy in 1:nvy, ivx in 1:nvx
+                                iv = _v_linear(ivx, ivy, ivz, Nv)
+                                bc = _lookup_block(pc, cmap, ic, jc, kc, iv)
+                                bc == 0 && continue
+                                n_c = Int(pc.neighbors[nbr_idx, bc])
+                                for s in 1:nf
+                                    sp_own = _vol_node_from_face(Val(ND), vax, coarse_face_a, s, P)
+                                    sp_nbr = _vol_node_from_face(Val(ND), vax, nbr_face_a, s, P)
+                                    for δ in 1:Pv, γ in 1:Pv, β in 1:Pv
+                                        v_ax = _vel_coord_axis(vax, β, γ, δ, ivx, ivy, ivz, vmin, dv, ξv)
+                                        f_own = fsrc_c[β, γ, δ, sp_own, bc]
+                                        f_nbr = n_c == 0 ? bc_c[β, γ, δ, s, fc_c, iv] : fsrc_c[β, γ, δ, sp_nbr, n_c]
+                                        f_orig = side == 1 ? _upwind_scalar(v_ax, f_own, f_nbr) : _upwind_scalar(v_ax, f_nbr, f_own)
+                                        accum[β, γ, δ, s, slot, iv] -= wt * f_orig
+                                    end
+                                end
+                            end
+                        end
+                    else
+                        # Fine side: compute wt * R(F_fine) on fr, add into coarse register on cr
+                        mortar_buf = nothing
+                        if fr == myproc
+                            pf = ps_fine.patches[fg]
+                            fmap = fmaps[fg]
+                            fsrc_f = getfield(pf, src_field)
+                            bc_f = pf.f_bc[bc_idx]
+                            mortar_buf = zeros(FT, Pv, Pv, Pv, nf, n_uc, nv_tot)
+                            @inbounds for (slot, ckey) in enumerate(unique_c)
+                                ch_list = cdict[ckey]
+                                length(ch_list) == n_ch || continue
+                                for ivz in 1:nvz, ivy in 1:nvy, ivx in 1:nvx
+                                    iv = _v_linear(ivx, ivy, ivz, Nv)
+                                    for (fi, fj, fk, fc, ch_id, _) in ch_list
+                                        bf = _lookup_block(pf, fmap, fi, fj, fk, iv)
+                                        fbuf = f_ch_work[ch_id]
+                                        if bf == 0
+                                            fill!(fbuf, zero(FT))
+                                            continue
+                                        end
+                                        for s in 1:nf
+                                            sp_f = _vol_node_from_face(Val(ND), vax, fine_face_a, s, P)
+                                            for δ in 1:Pv, γ in 1:Pv, β in 1:Pv
+                                                v_ax = _vel_coord_axis(vax, β, γ, δ, ivx, ivy, ivz, vmin, dv, ξv)
+                                                f_in = fsrc_f[β, γ, δ, sp_f, bf]
+                                                f_ex = bc_f[β, γ, δ, s, fc, iv]
+                                                fbuf[β, γ, δ, s] = side == 1 ?
+                                                    _upwind_scalar(v_ax, f_ex, f_in) :
+                                                    _upwind_scalar(v_ax, f_in, f_ex)
+                                            end
+                                        end
+                                    end
+                                    _face_flux_restrict!(mortar_buf, slot, iv, f_ch_work, basis_x, Pv, Val(ND))
+                                end
+                            end
+                            mortar_buf .*= wt
+                        end
+                        if fr == myproc && cr == myproc
+                            key = (cg, ax, side)
+                            if !haskey(reg.entries, key)
+                                reg.entries[key] = (unique_c, zeros(FT, Pv, Pv, Pv, nf, n_uc, nv_tot))
+                            end
+                            _, accum = reg.entries[key]
+                            accum .+= mortar_buf
+                        else
+                            tag = Cint((((fg * max(nc_boxes, 1) + cg) * 6 + bc_idx)) % 32760 + 1)
+                            if fr == myproc
+                                push!(send_bufs, (cr, tag, mortar_buf))
+                            else
+                                rbuf = Array{FT, 6}(undef, Pv, Pv, Pv, nf, n_uc, nv_tot)
+                                push!(recv_items, (cg, ax, side, tag, unique_c, rbuf))
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    if !isempty(send_bufs) || !isempty(recv_items)
+        dtype = _mpi_datatype(FT)
+        reqs = Vector{Cint}(undef, length(send_bufs) + length(recv_items))
+        GC.@preserve send_bufs recv_items reqs begin
+            ridx = 0
+            for (_, _, _, tag, _, rbuf) in recv_items
+                ridx += 1
+                ccall(
+                    (:MPI_Irecv, _LIBMPI), Cint,
+                    (Ptr{Cvoid}, Cint, Cint, Cint, Cint, Cint, Ptr{Cint}),
+                    pointer(rbuf), Cint(length(rbuf)), dtype,
+                    Cint(-2), tag, _MPI_COMM_WORLD, pointer(reqs, ridx),
+                )
+            end
+            for (cr, tag, sbuf) in send_bufs
+                ridx += 1
+                ccall(
+                    (:MPI_Isend, _LIBMPI), Cint,
+                    (Ptr{Cvoid}, Cint, Cint, Cint, Cint, Cint, Ptr{Cint}),
+                    pointer(sbuf), Cint(length(sbuf)), dtype,
+                    Cint(cr), tag, _MPI_COMM_WORLD, pointer(reqs, ridx),
+                )
+            end
+            ccall(
+                (:MPI_Waitall, _LIBMPI), Cint,
+                (Cint, Ptr{Cint}, Ptr{Cvoid}),
+                Cint(ridx), pointer(reqs), _MPI_STATUSES_IGNORE,
+            )
+        end
+        for (cg, ax, side, _, unique_c, rbuf) in recv_items
+            key = (cg, ax, side)
+            if !haskey(reg.entries, key)
+                reg.entries[key] = (unique_c, zeros(FT, size(rbuf)))
+            end
+            _, accum = reg.entries[key]
+            accum .+= rbuf
+        end
+    end
+    return nothing
+end
+
+function _apply_subcycle_vlasov_reflux!(
+        reg::SubcycleVlasovFluxReg{FT},
+        ps_coarse::PhaseSpaceLevel{ND, FT},
+        basis_x::GLLBasis{P, FT},
+        grid::DGGrid{ND},
+    ) where {ND, FT, P}
+    Pv = grid.Pv
+    nf = ND == 1 ? 1 : P^(ND - 1)
+    nv_tot = prod(grid.Nv)
+    inv_dx_c = AMReX.inv_cell_sizes(AMReX.geometry(grid, ps_coarse.lev))
+    cmaps = Dict{Int, Union{Nothing, Dict{NTuple{4, Int32}, Int}}}()
+    for (g, pc) in ps_coarse.patches
+        cmaps[g] = pc.sparse ? _build_sparse_block_map(pc) : nothing
+    end
+
+    for ((cg, ax, side), (unique_c, accum_diff)) in reg.entries
+        pc = ps_coarse.patches[cg]
+        cmap = cmaps[cg]
+        vax = ax == 1 ? Val(1) : (ax == 2 ? Val(2) : Val(3))
+        coarse_face_a = side == 1 ? P : 1
+        w_inv_face = basis_x.w_inv[coarse_face_a]
+        scale = (side == 1 ? -one(FT) : one(FT)) * FT(2.0 * inv_dx_c[ax]) * w_inv_face
+        @inbounds for (slot, (ic, jc, kc)) in enumerate(unique_c), iv in 1:nv_tot
+            bc = _lookup_block(pc, cmap, ic, jc, kc, iv)
+            bc == 0 && continue
+            for s in 1:nf
+                sp_own = _vol_node_from_face(Val(ND), vax, coarse_face_a, s, P)
+                for δ in 1:Pv, γ in 1:Pv, β in 1:Pv
+                    pc.f[β, γ, δ, sp_own, bc] += scale * accum_diff[β, γ, δ, s, slot, iv]
+                end
+            end
+        end
+    end
+    return nothing
+end
+
+function _advance_single_level_hybrid!(
+        sim, lev::Int, t_lev::Float64, dt_lev::Float64;
+        parent_old_fields = nothing,
+        parent_old_vlasov = nothing,
+        t_parent::Float64 = 0.0,
+        dt_parent::Float64 = 1.0,
+        crse_flux_regs = nothing,
+        parent_flux_regs = nothing,
+    )
+    grid = sim.grid
+    L = lev + 1
+    geom = AMReX.geometry(grid, lev)
+    ms = sim.multispecies
+    n_sp = ms === nothing ? 1 : length(ms.species)
+    n_sub = sim.n_subcycles > 0 ? sim.n_subcycles : compute_faraday_nsub(sim, dt_lev)
+    n_half = max(1, cld(n_sub, 2))
+    kw = (;
+        Te = sim.Te, gamma_e = sim.gamma_e, electron_model = sim.electron_model,
+        electron_mass = sim.electron_mass, nu_en = sim.nu_en, un = sim.un,
+        eta = sim.eta, eta_h = sim.eta_h, upwind_fields = sim.upwind_fields,
+        n_floor = sim.n_floor,
+    )
+    post_ohm = (sim.obstacle !== nothing && sim.obstacle_masks !== nothing) ?
+        (l -> apply_obstacle_fields!(sim.fields, sim.obstacle, sim.obstacle_masks[l + 1], sim.basis_f64, grid, l)) :
+        nothing
+
+    # Helper to refresh time-interpolated coarse–fine field ghosts when lev > 0
+    function refresh_cf_fields!(t_eval::Float64)
+        if lev > 0 && parent_old_fields !== nothing
+            theta = clamp((t_eval - t_parent) / dt_parent, 0.0, 1.0)
+            _fill_mortar_fields_time_interp!(sim, lev, parent_old_fields, theta)
+        end
+    end
+
+    # 1. First Faraday half-step on level `lev`
+    refresh_cf_fields!(t_lev)
+    if sim.field_solver === :implicit_midpoint
+        solve_fields_implicit_midpoint!(sim.fields, sim.basis_f64, grid, 0.5 * dt_lev, lev; kw...)
+        post_ohm !== nothing && post_ohm(lev)
+    else
+        solve_fields_subcycled!(sim.fields, sim.basis_f64, grid, 0.5 * dt_lev, lev; n_sub = n_half, post_ohm_fn = post_ohm, kw...)
+    end
+    if sim.electron_model === :pe
+        advance_electron_pressure_pe!(sim.fields, sim.basis_f64, grid, 0.5 * dt_lev, lev; gamma_e = sim.gamma_e, n_floor = sim.n_floor)
+    elseif sim.electron_model === :cgl
+        advance_electron_pressure_cgl!(sim.fields, sim.basis_f64, grid, 0.5 * dt_lev, lev; n_floor = sim.n_floor, isotropization_rate = sim.cgl_isotropization_rate)
+    end
+    refresh_cf_fields!(t_lev + 0.5 * dt_lev)
+
+    # Save f0 = f^n on level `lev`
+    for s in 1:n_sp
+        ps = ms === nothing ? sim.phase[L] : ms.phases[s][L]
+        _copy_patch_field!(ps, :f0, :f)
+    end
+
+    # 2. 3-stage SSP-RK3 Vlasov step on level `lev`
+    # Exact Shu-Osher conservation weights: (1/6, 1/6, 2/3) * dt_lev
+    stages = (
+        (0.0,       1.0,       dt_lev,             t_lev,                dt_lev / 6.0),
+        (0.75,      0.25,      0.25 * dt_lev,      t_lev + dt_lev,       dt_lev / 6.0),
+        (1.0 / 3.0, 2.0 / 3.0, (2.0 / 3.0) * dt_lev, t_lev + 0.5 * dt_lev, (2.0 / 3.0) * dt_lev),
+    )
+    for (cb, cs, cdt, t_stage, w_cons) in stages
+        for s in 1:n_sp
+            pl = ms === nothing ? sim.phase : ms.phases[s]
+            ps = pl[L]
+            exchange_vlasov_ghosts!(ps, geom, grid; bc_type = sim.bc_type)
+            if sim.bcs !== nothing
+                apply_domain_boundaries_vlasov!(ps, geom, sim.basis_v, grid, sim.bcs)
+            end
+            if lev > 0 && parent_old_vlasov !== nothing
+                theta = clamp((t_stage - t_parent) / dt_parent, 0.0, 1.0)
+                _fill_mortar_vlasov_time_interp!(ps, pl[lev], parent_old_vlasov[s], theta, sim.basis_x, grid)
+            end
+
+            # Accumulate coarse-side or fine-side stage fluxes for subcycle conservation
+            if crse_flux_regs !== nothing
+                _accumulate_subcycle_vlasov_flux!(
+                    crse_flux_regs[s], ps, pl[L + 1], sim.basis_x, sim.basis_v, grid, w_cons;
+                    is_fine = false, src_field = :f,
+                )
+            end
+            if parent_flux_regs !== nothing
+                _accumulate_subcycle_vlasov_flux!(
+                    parent_flux_regs[s], pl[lev], ps, sim.basis_x, sim.basis_v, grid, w_cons;
+                    is_fine = true, src_field = :f,
+                )
+            end
+
+            qm_s = ms === nothing ? nothing : ms.species[s].qm
+            ct_imf = sim.obstacle_masks === nothing ? nothing : sim.obstacle_masks[L]
+            vlasov_stage_update!(
+                ps, sim.fields, sim.basis_x, sim.basis_v, grid,
+                cb, cs, cdt; dest_field = :rhs, src_field = :f, base_field = :f0,
+                qm_override = qm_s, cell_type_imf = ct_imf,
+            )
+            _copy_patch_field!(ps, :f, :rhs)
+            if sim.use_limiter
+                apply_limiter!(ps, sim.basis_x, sim.basis_v, grid; mode = sim.limiter_mode)
+            end
+        end
+
+        if ms !== nothing
+            compute_multispecies_moments!(sim.fields, ms, sim.basis_v, grid, lev; n_floor = sim.n_floor)
+        else
+            compute_moments!(sim.fields, sim.phase[L], sim.basis_v, grid; n_floor = sim.n_floor)
+        end
+        refresh_cf_fields!(t_stage)
+        compute_ohm_electric_field!(
+            sim.fields, sim.basis_f64, grid, lev;
+            Te = sim.Te, gamma_e = sim.gamma_e, electron_model = sim.electron_model,
+            electron_mass = sim.electron_mass, nu_en = sim.nu_en, un = sim.un,
+            eta = sim.eta, n_floor = sim.n_floor,
+        )
+    end
+
+    # 3. Second Faraday half-step on level `lev`
+    refresh_cf_fields!(t_lev + 0.5 * dt_lev)
+    if sim.field_solver === :implicit_midpoint
+        solve_fields_implicit_midpoint!(sim.fields, sim.basis_f64, grid, 0.5 * dt_lev, lev; kw...)
+        post_ohm !== nothing && post_ohm(lev)
+    else
+        solve_fields_subcycled!(sim.fields, sim.basis_f64, grid, 0.5 * dt_lev, lev; n_sub = n_half, post_ohm_fn = post_ohm, kw...)
+    end
+    if sim.electron_model === :pe
+        advance_electron_pressure_pe!(sim.fields, sim.basis_f64, grid, 0.5 * dt_lev, lev; gamma_e = sim.gamma_e, n_floor = sim.n_floor)
+    elseif sim.electron_model === :cgl
+        advance_electron_pressure_cgl!(sim.fields, sim.basis_f64, grid, 0.5 * dt_lev, lev; n_floor = sim.n_floor, isotropization_rate = sim.cgl_isotropization_rate)
+    end
+    if sim.bcs !== nothing
+        apply_domain_boundaries_fields!(sim.fields, grid, sim.bcs, lev)
+    end
+    return nothing
+end
+
+function _advance_amr_level_recursive!(
+        sim, lev::Int, t::Float64, dt_lev::Float64;
+        parent_old_fields = nothing,
+        parent_old_vlasov = nothing,
+        t_parent::Float64 = 0.0,
+        dt_parent::Float64 = 1.0,
+        parent_flux_regs = nothing,
+    )
+    grid = sim.grid
+    lmax = finest_level(grid)
+    FT = eltype(sim.basis_x.ξ)
+    ms = sim.multispecies
+    n_sp = ms === nothing ? 1 : length(ms.species)
+    has_finer = lev < lmax
+
+    old_fields = has_finer ? _snapshot_field_level(sim, lev) : nothing
+    old_vlasov = has_finer ? [
+        _snapshot_vlasov_level(ms === nothing ? sim.phase[lev + 1] : ms.phases[s][lev + 1])
+        for s in 1:n_sp
+    ] : nothing
+    crse_flux_regs = has_finer ? [SubcycleVlasovFluxReg{FT}() for _ in 1:n_sp] : nothing
+
+    # Advance current level `lev` by `dt_lev`
+    _advance_single_level_hybrid!(
+        sim, lev, t, dt_lev;
+        parent_old_fields = parent_old_fields,
+        parent_old_vlasov = parent_old_vlasov,
+        t_parent = t_parent,
+        dt_parent = dt_parent,
+        crse_flux_regs = crse_flux_regs,
+        parent_flux_regs = parent_flux_regs,
+    )
+
+    if has_finer
+        r_sub = AMReX.ref_ratio_tuple(grid.amr, lev)[1]
+        dt_fine = dt_lev / r_sub
+        for k in 0:(r_sub - 1)
+            _advance_amr_level_recursive!(
+                sim, lev + 1, t + k * dt_fine, dt_fine;
+                parent_old_fields = old_fields,
+                parent_old_vlasov = old_vlasov,
+                t_parent = t,
+                dt_parent = dt_lev,
+                parent_flux_regs = crse_flux_regs,
+            )
+        end
+
+        # Synchronize level `lev + 1` -> `lev`: conservative reflux + L² restriction
+        phase_lists = ms !== nothing ? ms.phases : (sim.phase,)
+        for s in 1:n_sp
+            _apply_subcycle_vlasov_reflux!(crse_flux_regs[s], phase_lists[s][lev + 1], sim.basis_x, grid)
+            average_down_dg_vlasov!(phase_lists[s][lev + 1], phase_lists[s][lev + 2], sim.basis_x, grid)
+        end
+        for fv in _all_synced_field_vecs(sim.fields)
+            average_down_dg_fields!(fv[lev + 1], fv[lev + 2], sim.basis_f64, grid, lev)
+        end
+        if ms !== nothing
+            compute_multispecies_moments!(sim.fields, ms, sim.basis_v, grid, lev; n_floor = sim.n_floor)
+        else
+            compute_moments!(sim.fields, sim.phase[lev + 1], sim.basis_v, grid; n_floor = sim.n_floor)
+        end
+        compute_ohm_electric_field!(
+            sim.fields, sim.basis_f64, grid, lev;
+            Te = sim.Te, gamma_e = sim.gamma_e, electron_model = sim.electron_model,
+            electron_mass = sim.electron_mass, nu_en = sim.nu_en, un = sim.un,
+            eta = sim.eta, n_floor = sim.n_floor,
+        )
+        for fv in _all_synced_field_vecs(sim.fields)
+            fill_coarse_fine_mortar_fields!(fv[lev + 2], fv[lev + 1], sim.basis_f64, grid, lev + 1)
+        end
+    end
+    return nothing
+end
+
+"""
+    subcycle_amr_step!(sim, dt_coarse)
+
+Advance `sim` by coarse time step `dt_coarse` using recursive Berger–Colella
+temporal subcycling across all AMR levels (`r` fine steps of `dt_lev / r` per
+coarse step), with linear time interpolation of coarse–fine mortars and exact
+conservative stage-weighted DG Vlasov refluxing at level synchronization.
+"""
+function subcycle_amr_step!(sim, dt_coarse::Real)
+    dt0 = Float64(dt_coarse)
+    if n_levels(sim.grid) <= 1
+        return ssp_rk3_hybrid_step!(sim, dt0)
+    end
+    _advance_amr_level_recursive!(sim, 0, sim.t, dt0)
+    _apply_physics_hooks_after_vlasov!(sim, dt0)
+    _sync_amr_levels!(sim)
+    return nothing
+end
+
+# ==============================================================================
+# Physics-Driven Refinement Taggers & Dynamic Regrid Callback
+# ==============================================================================
+
+"""
+    tag_by_current!(sim, lev, tags; threshold, relative=false)
+
+Tag level-`lev` cells for AMR refinement where the maximum nodal current density
+magnitude `|J| = |∇ × B|` meets or exceeds `threshold` (or `threshold * max_global(|J|)`
+when `relative = true`, MPI-safe).
+"""
+function tag_by_current!(
+        sim, lev::Int, tags::AMReX.JlTagBoxArray;
+        threshold::Real, relative::Bool = false,
+    )
+    grid = sim.grid
+    L = lev + 1
+    nn = sim.fields.n_nodes
+    compute_current_density!(sim.fields, sim.basis_f64, grid, lev)
+    Jx, Jy, Jz = sim.fields.Jx[L], sim.fields.Jy[L], sim.fields.Jz[L]
+
+    thresh = Float64(threshold)
+    if relative
+        loc_max = 0.0
+        AMReX.each_fab(Jx) do mfi, vbx, jx
+            jy = AMReX.array4(Jy, mfi); jz = AMReX.array4(Jz, mfi)
+            rx, ry, rz = AMReX.bounds(vbx)
+            @inbounds for k in rz, j in ry, i in rx, c in 1:nn
+                jmag = sqrt(jx[i, j, k, c]^2 + jy[i, j, k, c]^2 + jz[i, j, k, c]^2)
+                loc_max = max(loc_max, jmag)
+            end
+        end
+        glob_max = Float64(AMReX.parallel_reduce_max_real(loc_max))
+        thresh *= glob_max
+    end
+
+    AMReX.each_fab(tags) do mfi, vbx, tarr
+        jx = AMReX.array4(Jx, mfi); jy = AMReX.array4(Jy, mfi); jz = AMReX.array4(Jz, mfi)
+        rx, ry, rz = AMReX.bounds(vbx)
+        @inbounds for k in rz, j in ry, i in rx
+            jmax = 0.0
+            for c in 1:nn
+                jmag = sqrt(jx[i, j, k, c]^2 + jy[i, j, k, c]^2 + jz[i, j, k, c]^2)
+                jmax = max(jmax, jmag)
+            end
+            if jmax >= thresh && thresh > 0.0
+                tarr[i, j, k, 1] = Int8(AMReX.TagSet)
+            end
+        end
+    end
+    return nothing
+end
+
+"""
+    tag_by_density_gradient!(sim, lev, tags; threshold, relative=false)
+
+Tag level-`lev` cells for AMR refinement where the normalized density gradient
+`|∇n| / max(n, n_floor)` meets or exceeds `threshold` (or `threshold * max_global`
+when `relative = true`, MPI-safe).
+"""
+function tag_by_density_gradient!(
+        sim, lev::Int, tags::AMReX.JlTagBoxArray;
+        threshold::Real, relative::Bool = false,
+    )
+    grid = sim.grid
+    ND = ndim_spatial(grid)
+    L = lev + 1
+    nn = sim.fields.n_nodes
+    geom = AMReX.geometry(grid, lev)
+    per = grid.is_periodic
+    n_mf = sim.fields.n[L]
+    d1, d2, d3 = sim.fields.d1[L], sim.fields.d2[L], sim.fields.d3[L]
+    nf = sim.n_floor
+
+    fill_field_ghosts!(n_mf, geom, grid.P, Val(ND); is_periodic = per)
+    spatial_derivative_mf!(d1, n_mf, sim.basis_f64, geom, Val(ND), Val(1); is_periodic = per, fill_ghosts = false)
+    if ND >= 2
+        spatial_derivative_mf!(d2, n_mf, sim.basis_f64, geom, Val(ND), Val(2); is_periodic = per, fill_ghosts = false)
+    else
+        AMReX.set_val!(d2, 0.0)
+    end
+    if ND >= 3
+        spatial_derivative_mf!(d3, n_mf, sim.basis_f64, geom, Val(ND), Val(3); is_periodic = per, fill_ghosts = false)
+    else
+        AMReX.set_val!(d3, 0.0)
+    end
+
+    thresh = Float64(threshold)
+    if relative
+        loc_max = 0.0
+        AMReX.each_fab(n_mf) do mfi, vbx, na
+            gx = AMReX.array4(d1, mfi); gy = AMReX.array4(d2, mfi); gz = AMReX.array4(d3, mfi)
+            rx, ry, rz = AMReX.bounds(vbx)
+            @inbounds for k in rz, j in ry, i in rx, c in 1:nn
+                gn = sqrt(gx[i, j, k, c]^2 + gy[i, j, k, c]^2 + gz[i, j, k, c]^2) / max(na[i, j, k, c], nf)
+                loc_max = max(loc_max, gn)
+            end
+        end
+        glob_max = Float64(AMReX.parallel_reduce_max_real(loc_max))
+        thresh *= glob_max
+    end
+
+    AMReX.each_fab(tags) do mfi, vbx, tarr
+        na = AMReX.array4(n_mf, mfi)
+        gx = AMReX.array4(d1, mfi); gy = AMReX.array4(d2, mfi); gz = AMReX.array4(d3, mfi)
+        rx, ry, rz = AMReX.bounds(vbx)
+        @inbounds for k in rz, j in ry, i in rx
+            gmax = 0.0
+            for c in 1:nn
+                gn = sqrt(gx[i, j, k, c]^2 + gy[i, j, k, c]^2 + gz[i, j, k, c]^2) / max(na[i, j, k, c], nf)
+                gmax = max(gmax, gn)
+            end
+            if gmax >= thresh && thresh > 0.0
+                tarr[i, j, k, 1] = Int8(AMReX.TagSet)
+            end
+        end
+    end
+    return nothing
+end
+
+# 1D highest-degree orthonormal Legendre mode evaluated at P GLL nodes
+function _highest_legendre_mode(ξ::SVector{P, Float64}) where {P}
+    p_deg = P - 1
+    vals = Vector{Float64}(undef, P)
+    for i in 1:P
+        x = ξ[i]
+        if p_deg == 0
+            vals[i] = 1.0
+        elseif p_deg == 1
+            vals[i] = x
+        else
+            pm2 = 1.0
+            pm1 = x
+            pk = x
+            for k in 2:p_deg
+                pk = ((2k - 1) * x * pm1 - (k - 1) * pm2) / k
+                pm2 = pm1
+                pm1 = pk
+            end
+            vals[i] = pk
+        end
+    end
+    # Normalize in discrete GLL L² inner product
+    return vals
+end
+
+"""
+    tag_by_modal_sensor!(sim, lev, tags; field=:n, threshold=1e-2)
+
+Persson–Peraire DG spectral modal-decay sensor: computes the fraction of element
+`L²` energy residing in the highest polynomial mode `(P - 1)` of `field`
+(e.g. `:n`, `:By`, `:Bz`, `:Bx`, `:Pe`) and tags cells where `η_e >= threshold`.
+"""
+function tag_by_modal_sensor!(
+        sim, lev::Int, tags::AMReX.JlTagBoxArray;
+        field::Symbol = :n, threshold::Real = 1.0e-2,
+    )
+    grid = sim.grid
+    ND = ndim_spatial(grid)
+    P = grid.P
+    L = lev + 1
+    mf = getfield(sim.fields, field)[L]
+    basis = sim.basis_f64
+    w = basis.w
+    phi_hi = _highest_legendre_mode(basis.ξ)
+    norm_hi = sum(w[a] * phi_hi[a]^2 for a in 1:P)
+    inv_norm_hi = 1.0 / max(norm_hi, 1.0e-30)
+    thresh = Float64(threshold)
+
+    AMReX.each_fab(tags) do mfi, vbx, tarr
+        arr = AMReX.array4(mf, mfi)
+        rx, ry, rz = AMReX.bounds(vbx)
+        @inbounds for k in rz, j in ry, i in rx
+            e_tot = 0.0
+            e_hi = 0.0
+            if ND == 1
+                c_hi = 0.0
+                for ax in 1:P
+                    u = arr[i, j, k, ax]
+                    e_tot += w[ax] * u^2
+                    c_hi += w[ax] * u * phi_hi[ax]
+                end
+                e_hi = (c_hi^2) * inv_norm_hi
+            elseif ND == 2
+                # Highest-mode energy along x (integrated over y) + along y (integrated over x)
+                for ay in 1:P
+                    cx = 0.0
+                    for ax in 1:P
+                        u = arr[i, j, k, node_index_2d(ax, ay, P)]
+                        e_tot += w[ax] * w[ay] * u^2
+                        cx += w[ax] * u * phi_hi[ax]
+                    end
+                    e_hi += w[ay] * (cx^2) * inv_norm_hi
+                end
+                for ax in 1:P
+                    cy = 0.0
+                    for ay in 1:P
+                        u = arr[i, j, k, node_index_2d(ax, ay, P)]
+                        cy += w[ay] * u * phi_hi[ay]
+                    end
+                    e_hi += w[ax] * (cy^2) * inv_norm_hi
+                end
+                e_hi *= 0.5
+            else
+                for az in 1:P, ay in 1:P
+                    cx = 0.0
+                    for ax in 1:P
+                        u = arr[i, j, k, node_index_3d(ax, ay, az, P)]
+                        e_tot += w[ax] * w[ay] * w[az] * u^2
+                        cx += w[ax] * u * phi_hi[ax]
+                    end
+                    e_hi += w[ay] * w[az] * (cx^2) * inv_norm_hi
+                end
+            end
+            eta = e_hi / (e_tot + 1.0e-30)
+            if eta >= thresh
+                tarr[i, j, k, 1] = Int8(AMReX.TagSet)
+            end
+        end
+    end
+    return nothing
+end
