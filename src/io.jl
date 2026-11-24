@@ -25,27 +25,93 @@ end
 Compute global MPI-reduced total mass, momentum, kinetic energy, magnetic energy,
 electric energy, and extrema of `f` on AMR level `lev`.
 """
+function _diag_phase_patch(
+        patch::PhasePatch{ND, FT},
+        w_sp::SVector{NN, Float64},
+        wv::SVector{Pv, Float64},
+        ξv::SVector{Pv, Float64},
+        vmin::SVector{3, Float64},
+        dv::SVector{3, Float64},
+        vol_x::Float64,
+        vol_v::Float64,
+        ::Val{Pv},
+    ) where {ND, FT, NN, Pv}
+    coords = patch.block_coords
+    f = patch.f
+    loc_mass = 0.0
+    loc_px = 0.0; loc_py = 0.0; loc_pz = 0.0
+    loc_ke = 0.0
+    loc_fmin = Inf
+    loc_fmax = -Inf
+    n_act = patch.n_active
+    @inbounds for b in 1:n_act
+        ivx = Int(coords[4, b]); ivy = Int(coords[5, b]); ivz = Int(coords[6, b])
+        vx = ntuple(β -> vmin[1] + dv[1] * ((ivx - 1) + (ξv[β] + 1.0) * 0.5), Val(Pv))
+        vy = ntuple(γ -> vmin[2] + dv[2] * ((ivy - 1) + (ξv[γ] + 1.0) * 0.5), Val(Pv))
+        vz = ntuple(δ -> vmin[3] + dv[3] * ((ivz - 1) + (ξv[δ] + 1.0) * 0.5), Val(Pv))
+
+        for sp in 1:NN
+            ws = w_sp[sp] * vol_x * vol_v
+            for δ in 1:Pv
+                vz_d = vz[δ]
+                vz2 = vz_d * vz_d
+                w_d = wv[δ] * ws
+                for γ in 1:Pv
+                    vy_g = vy[γ]
+                    vyz2 = vy_g * vy_g + vz2
+                    w_gd = wv[γ] * w_d
+                    for β in 1:Pv
+                        fv = Float64(f[β, γ, δ, sp, b])
+                        loc_fmin = ifelse(fv < loc_fmin, fv, loc_fmin)
+                        loc_fmax = ifelse(fv > loc_fmax, fv, loc_fmax)
+                        wt = fv * wv[β] * w_gd
+                        vx_b = vx[β]
+                        loc_mass += wt
+                        loc_px += wt * vx_b
+                        loc_py += wt * vy_g
+                        loc_pz += wt * vz_d
+                        loc_ke += 0.5 * wt * (vx_b * vx_b + vyz2)
+                    end
+                end
+            end
+        end
+    end
+    return loc_mass, loc_px, loc_py, loc_pz, loc_ke, loc_fmin, loc_fmax
+end
+
 function compute_diagnostics(sim; lev::Int = 0)::SimulationDiagnostics
-    grid = sim.grid
-    ND = ndim_spatial(grid)
-    P, Pv = grid.P, grid.Pv
+    return _compute_diagnostics_typed(sim, sim.grid, sim.basis_f64, sim.basis_v, lev)
+end
+
+function _compute_diagnostics_typed(
+        sim,
+        grid::DGGrid{ND},
+        basis_f64::GLLBasis{P, Float64},
+        basis_v::GLLBasis{Pv, FT},
+        lev::Int,
+    )::SimulationDiagnostics where {ND, P, Pv, FT}
     L = lev + 1
     dx = AMReX.cell_sizes(grid, lev)
     vol_x = prod(d -> dx[d] * 0.5, 1:ND)
     vol_v = Float64(grid.dv[1] * grid.dv[2] * grid.dv[3]) * 0.125
 
-    wx = SVector{P, Float64}(sim.basis_f64.ξ .* 0.0 .+ sim.basis_f64.w)
-    wv = SVector{Pv, Float64}(sim.basis_v.w)
-    ξv = SVector{Pv, Float64}(sim.basis_v.ξ)
-    nn = P^ND
+    wx = basis_f64.w
+    wv = SVector{Pv, Float64}(basis_v.w)
+    ξv = SVector{Pv, Float64}(basis_v.ξ)
+    NN = P^ND
 
-    w_sp = Vector{Float64}(undef, nn)
-    if ND == 1
-        for ax in 1:P; w_sp[ax] = wx[ax]; end
+    w_sp = if ND == 1
+        SVector{NN, Float64}(wx)
     elseif ND == 2
-        for ay in 1:P, ax in 1:P; w_sp[node_index_2d(ax, ay, P)] = wx[ax] * wx[ay]; end
+        SVector{NN, Float64}(ntuple(s -> wx[(s - 1) % P + 1] * wx[(s - 1) ÷ P + 1], Val(NN)))
     else
-        for az in 1:P, ay in 1:P, ax in 1:P; w_sp[node_index_3d(ax, ay, az, P)] = wx[ax] * wx[ay] * wx[az]; end
+        SVector{NN, Float64}(ntuple(s -> begin
+            ax = (s - 1) % P + 1
+            rem = (s - 1) ÷ P
+            ay = rem % P + 1
+            az = rem ÷ P + 1
+            wx[ax] * wx[ay] * wx[az]
+        end, Val(NN)))
     end
 
     loc_mass = 0.0
@@ -56,29 +122,14 @@ function compute_diagnostics(sim; lev::Int = 0)::SimulationDiagnostics
 
     ps = sim.phase[L]
     for patch in values(ps.patches)
-        coords = patch.block_coords
-        f = patch.f
-        @inbounds for b in 1:patch.n_active
-            ivx = Int(coords[4, b]); ivy = Int(coords[5, b]); ivz = Int(coords[6, b])
-            vx = SVector{Pv, Float64}(ntuple(β -> grid.vmin[1] + grid.dv[1] * ((ivx - 1) + (ξv[β] + 1.0) * 0.5), Val(Pv)))
-            vy = SVector{Pv, Float64}(ntuple(γ -> grid.vmin[2] + grid.dv[2] * ((ivy - 1) + (ξv[γ] + 1.0) * 0.5), Val(Pv)))
-            vz = SVector{Pv, Float64}(ntuple(δ -> grid.vmin[3] + grid.dv[3] * ((ivz - 1) + (ξv[δ] + 1.0) * 0.5), Val(Pv)))
-
-            for sp in 1:nn
-                ws = w_sp[sp] * vol_x * vol_v
-                for δ in 1:Pv, γ in 1:Pv, β in 1:Pv
-                    fv = Float64(f[β, γ, δ, sp, b])
-                    loc_fmin = min(loc_fmin, fv)
-                    loc_fmax = max(loc_fmax, fv)
-                    wt = fv * wv[β] * wv[γ] * wv[δ] * ws
-                    loc_mass += wt
-                    loc_px += wt * vx[β]
-                    loc_py += wt * vy[γ]
-                    loc_pz += wt * vz[δ]
-                    loc_ke += 0.5 * wt * (vx[β]^2 + vy[γ]^2 + vz[δ]^2)
-                end
-            end
-        end
+        pm, ppx, ppy, ppz, pke, pfmin, pfmax = _diag_phase_patch(
+            patch, w_sp, wv, ξv, grid.vmin, grid.dv, vol_x, vol_v, Val(Pv),
+        )
+        loc_mass += pm
+        loc_px += ppx; loc_py += ppy; loc_pz += ppz
+        loc_ke += pke
+        loc_fmin = min(loc_fmin, pfmin)
+        loc_fmax = max(loc_fmax, pfmax)
     end
 
     loc_me = 0.0
@@ -91,7 +142,7 @@ function compute_diagnostics(sim; lev::Int = 0)::SimulationDiagnostics
         ez_arr = AMReX.array4(sim.fields.Ez[L], mfi)
         rx, ry, rz = AMReX.bounds(vbx)
         @inbounds for k in rz, j in ry, i in rx
-            for sp in 1:nn
+            for sp in 1:NN
                 wt = 0.5 * w_sp[sp] * vol_x
                 loc_me += wt * (bx_arr[i, j, k, sp]^2 + by_arr[i, j, k, sp]^2 + bz_arr[i, j, k, sp]^2)
                 loc_ee += wt * (ex_arr[i, j, k, sp]^2 + ey_arr[i, j, k, sp]^2 + ez_arr[i, j, k, sp]^2)
