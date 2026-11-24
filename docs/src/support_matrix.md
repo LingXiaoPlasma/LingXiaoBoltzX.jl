@@ -37,7 +37,7 @@ Cell markers:
 | Electrostatic `:poisson_rk2` (1D DG / AMReX `MLPoisson`) | ✓ | ✓ | ✓ | `test_closures_and_fields.jl`, `test_physics_decks.jl` |
 | Collisional `:quasineutral` solver | ✓ | ✓ | ✓ | `test_closures_and_fields.jl` |
 | Block-sparse velocity space (`sparse = true`, `adapt_sparse = true`) | ✓ | ✓ | ✓ | `test_1d3v_hybrid.jl`, `test_2d3v_3d3v_hybrid.jl` |
-| Multi-level Spatial AMR (`max_level ≥ 1`, `regrid_simulation!`) | ✓ | ✓ | exp | `test_amr.jl` |
+| Multi-level Spatial AMR (`max_level ≥ 1`, mortars, refluxing, `amr_subcycle`, `regrid_simulation!`) | ✓ | ✓ | ✓ | `test_amr.jl`, `test_mpi_parity.jl` |
 | Domain BCs (`:periodic`, `:outflow`, `:inflow`, `:reflecting`, `:conducting_wall`) | ✓ | ✓ | ✓ | `test_additional_physics.jl` |
 | Immersed AMReX `iMultiFab` obstacles (`Spherical`, `Cylindrical`, `Ellipsoidal`) | ✓ | ✓ | ✓ | `test_additional_physics.jl` |
 | Collisions (`BGK`, `Dougherty`, `Coulomb`) & `IonNeutralSource` | ✓ | ✓ | ✓ | `test_additional_physics.jl` |
