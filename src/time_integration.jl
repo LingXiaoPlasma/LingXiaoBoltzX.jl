@@ -149,18 +149,37 @@ function _sync_amr_levels!(sim)
     grid = sim.grid
     nlev = n_levels(grid)
     nlev <= 1 && return nothing
+    synced_vecs = _all_synced_field_vecs(sim.fields)
+    phase_lists = sim.multispecies !== nothing ? sim.multispecies.phases : (sim.phase,)
     for lev in (nlev - 1):-1:1
-        for fv in (sim.fields.Bx, sim.fields.By, sim.fields.Bz, sim.fields.psi,
-                   sim.fields.Ex, sim.fields.Ey, sim.fields.Ez,
-                   sim.fields.n, sim.fields.ux, sim.fields.uy, sim.fields.uz, sim.fields.Pe)
+        for fv in synced_vecs
             average_down_dg_fields!(fv[lev], fv[lev + 1], sim.basis_f64, grid, lev - 1)
         end
-        average_down_dg_vlasov!(sim.phase[lev], sim.phase[lev + 1], sim.basis_x, grid)
+        for pl in phase_lists
+            average_down_dg_vlasov!(pl[lev], pl[lev + 1], sim.basis_x, grid)
+        end
     end
     for lev in 1:(nlev - 1)
-        for fv in (sim.fields.Bx, sim.fields.By, sim.fields.Bz, sim.fields.psi,
-                   sim.fields.Ex, sim.fields.Ey, sim.fields.Ez,
-                   sim.fields.n, sim.fields.ux, sim.fields.uy, sim.fields.uz, sim.fields.Pe)
+        for fv in synced_vecs
+            fill_coarse_fine_mortar_fields!(fv[lev + 1], fv[lev], sim.basis_f64, grid, lev)
+        end
+    end
+    return nothing
+end
+
+function _sync_amr_em_fields!(sim)
+    grid = sim.grid
+    nlev = n_levels(grid)
+    nlev <= 1 && return nothing
+    em_vecs = (sim.fields.Bx, sim.fields.By, sim.fields.Bz, sim.fields.psi,
+               sim.fields.Ex, sim.fields.Ey, sim.fields.Ez)
+    for lev in (nlev - 1):-1:1
+        for fv in em_vecs
+            average_down_dg_fields!(fv[lev], fv[lev + 1], sim.basis_f64, grid, lev - 1)
+        end
+    end
+    for lev in 1:(nlev - 1)
+        for fv in em_vecs
             fill_coarse_fine_mortar_fields!(fv[lev + 1], fv[lev], sim.basis_f64, grid, lev)
         end
     end
@@ -179,17 +198,36 @@ function _advance_fields_half!(sim, dt_half::Float64, n_half::Int)
     post_ohm = (sim.obstacle !== nothing && sim.obstacle_masks !== nothing) ?
         (l -> apply_obstacle_fields!(sim.fields, sim.obstacle, sim.obstacle_masks[l + 1], sim.basis_f64, grid, l)) :
         nothing
-    for lev in 0:(nlev - 1)
-        if sim.field_solver === :implicit_midpoint
-            solve_fields_implicit_midpoint!(sim.fields, sim.basis_f64, grid, dt_half, lev; kw...)
-            post_ohm !== nothing && post_ohm(lev)
-        else
-            solve_fields_subcycled!(sim.fields, sim.basis_f64, grid, dt_half, lev; n_sub = n_half, post_ohm_fn = post_ohm, kw...)
+
+    if nlev > 1 && sim.field_solver !== :implicit_midpoint && n_half > 1
+        # Couple coarse & fine levels between each Faraday substep so mortar ghosts stay fresh
+        dt_sub = dt_half / n_half
+        for _ in 1:n_half
+            for lev in 0:(nlev - 1)
+                solve_fields_subcycled!(sim.fields, sim.basis_f64, grid, dt_sub, lev; n_sub = 1, post_ohm_fn = post_ohm, kw...)
+            end
+            _sync_amr_em_fields!(sim)
         end
-        if sim.electron_model === :pe
-            advance_electron_pressure_pe!(sim.fields, sim.basis_f64, grid, dt_half, lev; gamma_e = sim.gamma_e, n_floor = sim.n_floor)
-        elseif sim.electron_model === :cgl
-            advance_electron_pressure_cgl!(sim.fields, sim.basis_f64, grid, dt_half, lev; n_floor = sim.n_floor, isotropization_rate = sim.cgl_isotropization_rate)
+        for lev in 0:(nlev - 1)
+            if sim.electron_model === :pe
+                advance_electron_pressure_pe!(sim.fields, sim.basis_f64, grid, dt_half, lev; gamma_e = sim.gamma_e, n_floor = sim.n_floor)
+            elseif sim.electron_model === :cgl
+                advance_electron_pressure_cgl!(sim.fields, sim.basis_f64, grid, dt_half, lev; n_floor = sim.n_floor, isotropization_rate = sim.cgl_isotropization_rate)
+            end
+        end
+    else
+        for lev in 0:(nlev - 1)
+            if sim.field_solver === :implicit_midpoint
+                solve_fields_implicit_midpoint!(sim.fields, sim.basis_f64, grid, dt_half, lev; kw...)
+                post_ohm !== nothing && post_ohm(lev)
+            else
+                solve_fields_subcycled!(sim.fields, sim.basis_f64, grid, dt_half, lev; n_sub = n_half, post_ohm_fn = post_ohm, kw...)
+            end
+            if sim.electron_model === :pe
+                advance_electron_pressure_pe!(sim.fields, sim.basis_f64, grid, dt_half, lev; gamma_e = sim.gamma_e, n_floor = sim.n_floor)
+            elseif sim.electron_model === :cgl
+                advance_electron_pressure_cgl!(sim.fields, sim.basis_f64, grid, dt_half, lev; n_floor = sim.n_floor, isotropization_rate = sim.cgl_isotropization_rate)
+            end
         end
     end
     return nothing
@@ -233,18 +271,31 @@ function ssp_rk3_hybrid_step!(sim, dt::Real)
     for (cb, cs, cdt) in ((0.0, 1.0, dt_f), (0.75, 0.25, 0.25 * dt_f), (1.0 / 3.0, 2.0 / 3.0, (2.0 / 3.0) * dt_f))
         @timeit sim.timer "Vlasov Ghost Exchange" _exchange_all_vlasov_ghosts!(sim)
         @timeit sim.timer "Vlasov Stage Update" begin
-            for s in 1:n_sp, lev in 0:(nlev - 1)
-                ps = ms === nothing ? sim.phase[lev + 1] : ms.phases[s][lev + 1]
+            for s in 1:n_sp
+                pl = ms === nothing ? sim.phase : ms.phases[s]
                 qm_s = ms === nothing ? nothing : ms.species[s].qm
-                ct_imf = sim.obstacle_masks === nothing ? nothing : sim.obstacle_masks[lev + 1]
-                vlasov_stage_update!(
-                    ps, sim.fields, sim.basis_x, sim.basis_v, grid,
-                    cb, cs, cdt; dest_field = :rhs, src_field = :f, base_field = :f0,
-                    qm_override = qm_s, cell_type_imf = ct_imf,
-                )
-                _copy_patch_field!(ps, :f, :rhs)
-                if sim.use_limiter
-                    apply_limiter!(ps, sim.basis_x, sim.basis_v, grid; mode = sim.limiter_mode)
+                for lev in 0:(nlev - 1)
+                    ps = pl[lev + 1]
+                    ct_imf = sim.obstacle_masks === nothing ? nothing : sim.obstacle_masks[lev + 1]
+                    vlasov_stage_update!(
+                        ps, sim.fields, sim.basis_x, sim.basis_v, grid,
+                        cb, cs, cdt; dest_field = :rhs, src_field = :f, base_field = :f0,
+                        qm_override = qm_s, cell_type_imf = ct_imf,
+                    )
+                end
+                # Conservative DG mortar refluxing on uncovered coarse elements before swapping rhs -> f
+                for lev in (nlev - 1):-1:1
+                    reflux_coarse_fine_vlasov!(
+                        pl[lev], pl[lev + 1], sim.basis_x, sim.basis_v, grid, cdt;
+                        dest_field = :rhs, src_field = :f,
+                    )
+                end
+                for lev in 0:(nlev - 1)
+                    ps = pl[lev + 1]
+                    _copy_patch_field!(ps, :f, :rhs)
+                    if sim.use_limiter
+                        apply_limiter!(ps, sim.basis_x, sim.basis_v, grid; mode = sim.limiter_mode)
+                    end
                 end
             end
         end
@@ -299,6 +350,12 @@ function ssp_rk2_lowstorage_hybrid_step!(sim, dt::Real)
                 0.0, 1.0, dt_f; dest_field = :f0, src_field = :f, base_field = :f,
             )
         end
+        for lev in (nlev - 1):-1:1
+            reflux_coarse_fine_vlasov!(
+                sim.phase[lev], sim.phase[lev + 1], sim.basis_x, sim.basis_v, grid, dt_f;
+                dest_field = :f0, src_field = :f,
+            )
+        end
     end
     for lev in 0:(nlev - 1)
         for patch in values(sim.phase[lev + 1].patches)
@@ -318,6 +375,12 @@ function ssp_rk2_lowstorage_hybrid_step!(sim, dt::Real)
             vlasov_stage_update!(
                 sim.phase[lev + 1], sim.fields, sim.basis_x, sim.basis_v, grid,
                 0.5, 0.5, 0.5 * dt_f; dest_field = :f0, src_field = :f, base_field = :f0,
+            )
+        end
+        for lev in (nlev - 1):-1:1
+            reflux_coarse_fine_vlasov!(
+                sim.phase[lev], sim.phase[lev + 1], sim.basis_x, sim.basis_v, grid, 0.5 * dt_f;
+                dest_field = :f0, src_field = :f,
             )
         end
     end

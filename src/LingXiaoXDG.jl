@@ -94,9 +94,11 @@ export vlasov_stage_update!, compute_moments!, zhang_shu_limiter!,
 export VelocityShells, classify_velocity_shells, rodrigues_rotate,
        boris_rotation_step!, boris_strang_hybrid_step!, lts_hybrid_step!, imex_ark2_hybrid_step!
 export prolongate_dg_1d!, restrict_dg_1d!, prolongate_dg_2d!, restrict_dg_2d!,
+       prolongate_dg_3d!, restrict_dg_3d!, prolongate_dg_child!,
+       prolongate_dg_fields!, prolongate_vlasov_from_coarse!,
        average_down_dg_fields!, average_down_dg_vlasov!,
        fill_coarse_fine_mortar_fields!, fill_coarse_fine_mortar_vlasov!,
-       regrid_simulation!
+       reflux_coarse_fine_vlasov!, regrid_simulation!
 export compute_vlasov_dt, ssp_rk3_hybrid_step!, ssp_rk2_lowstorage_hybrid_step!,
        electrostatic_rk2_step!
 export SimulationDiagnostics, compute_diagnostics, write_dg_plotfile,

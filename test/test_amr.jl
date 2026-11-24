@@ -14,6 +14,20 @@ using LingXiaoXDG
         @test uc_rec ≈ uc atol = 1.0e-13
     end
 
+    @testset "3D GLL Prolongation & Restriction Conservation" begin
+        P = 3
+        b = gll_basis(P, Float64)
+        uc = zeros(P^3)
+        for az in 1:P, ay in 1:P, ax in 1:P
+            uc[node_index_3d(ax, ay, az, P)] = 1.5 + 0.4 * b.ξ[ax] - 0.3 * b.ξ[ay]^2 + 0.2 * b.ξ[ax] * b.ξ[az]
+        end
+        children = ntuple(_ -> zeros(P^3), Val(8))
+        prolongate_dg_3d!(children, uc, b)
+        uc_rec = zeros(P^3)
+        restrict_dg_3d!(uc_rec, children, b)
+        @test uc_rec ≈ uc atol = 1.0e-13
+    end
+
     @testset "1D3V 2-Level AmrCore Hybrid Wave & Dynamic Regrid" begin
         L = 10.0
         sim = Simulation(;
@@ -36,7 +50,17 @@ using LingXiaoXDG
         @test isfinite(d1.mass) && isfinite(d1.magnetic_energy)
         @test abs(d1.mass - d0.mass) / d0.mass < 1.0e-3
 
-        # Dynamic regrid via AMReX.on_error_est! shifting refined region
+        # Inject fine-scale sub-coarse perturbation in an overlapping cell to verify
+        # fine-preserving regridding keeps it intact when that cell stays refined
+        sentinel_val = 0.424242
+        AMReX.each_fab(sim.fields.By[2]) do _, vbx, arr
+            rx, ry, rz = AMReX.bounds(vbx)
+            if 4 in rx
+                arr[4, first(ry), first(rz), 1] = sentinel_val
+            end
+        end
+
+        # Dynamic regrid via AMReX.on_error_est! shifting refined region (overlapping coarse cell i=2 -> fine i=4,5)
         regrid_simulation!(sim, (lev, tags, time) -> begin
             AMReX.each_fab(tags) do _, vbx, tarr
                 rx, ry, rz = AMReX.bounds(vbx)
@@ -46,10 +70,115 @@ using LingXiaoXDG
             end
         end)
         @test n_levels(sim.grid) == 2
+        found_sentinel = false
+        AMReX.each_fab(sim.fields.By[2]) do _, vbx, arr
+            rx, ry, rz = AMReX.bounds(vbx)
+            if 4 in rx
+                @test arr[4, first(ry), first(rz), 1] ≈ sentinel_val atol = 1.0e-14
+                found_sentinel = true
+            end
+        end
+        @test found_sentinel
+
         d_post = compute_diagnostics(sim; lev = 0)
         @test abs(d_post.mass - d1.mass) / d1.mass < 1.0e-10
         step!(sim; dt = dt)
         d2 = compute_diagnostics(sim; lev = 0)
         @test abs(d2.mass - d_post.mass) / d_post.mass < 1.0e-3
+    end
+
+    @testset "2D3V 2-Level AmrCore Hybrid Wave & Dynamic Regrid" begin
+        sim2 = Simulation(;
+            dim = 2, N_cells = (8, 4), x_bounds = ((0.0, 10.0), (0.0, 5.0)),
+            Nv = (4, 4, 4), v_bounds = ((-2.5, 2.5), (-2.5, 2.5), (-2.5, 2.5)),
+            P = 2, Pv = 2, FT = Float64, max_grid_size = (4, 4, 1),
+            max_level = 1, ch = 1.0, cp = 0.2, n_subcycles = 2, use_limiter = true,
+            refine_boxes = [(2.5, 0.0, 0.0, 7.5, 5.0, 1.0)],
+        )
+        @test n_levels(sim2.grid) == 2
+        init_alfven_wave_2d!(sim2; dB = 0.1, vth = 0.5, Bx0 = 1.0)
+        d0 = compute_diagnostics(sim2; lev = 0)
+        dt = min(0.01, compute_vlasov_dt(sim2))
+        for _ in 1:2
+            step!(sim2; dt = dt)
+        end
+        d1 = compute_diagnostics(sim2; lev = 0)
+        @test isfinite(d1.mass) && isfinite(d1.magnetic_energy)
+        @test abs(d1.mass - d0.mass) / d0.mass < 1.0e-2
+
+        regrid_simulation!(sim2, (lev, tags, time) -> begin
+            AMReX.each_fab(tags) do _, vbx, tarr
+                rx, ry, rz = AMReX.bounds(vbx)
+                for k in rz, j in ry, i in rx
+                    tarr[i, j, k, 1] = (i <= 3) ? Int8(AMReX.TagSet) : Int8(AMReX.TagClear)
+                end
+            end
+        end)
+        @test n_levels(sim2.grid) == 2
+        d_post = compute_diagnostics(sim2; lev = 0)
+        @test abs(d_post.mass - d1.mass) / d1.mass < 1.0e-10
+    end
+
+    @testset "3D3V 2-Level AmrCore Prolongation, Restriction & Step" begin
+        sim3 = Simulation(;
+            dim = 3, N_cells = (4, 4, 4),
+            x_bounds = ((0.0, 4.0), (0.0, 4.0), (0.0, 4.0)),
+            Nv = (2, 2, 2), v_bounds = ((-2.0, 2.0), (-2.0, 2.0), (-2.0, 2.0)),
+            P = 2, Pv = 2, FT = Float64, max_grid_size = (4, 4, 4),
+            max_level = 1, ch = 1.0, cp = 0.2, n_subcycles = 2, use_limiter = true,
+            refine_boxes = [(0.0, 0.0, 0.0, 2.0, 2.0, 2.0)],
+        )
+        @test n_levels(sim3.grid) == 2
+        init_alfven_wave_3d!(sim3; dB = 0.05, vth = 0.5, Bx0 = 1.0)
+        d0 = compute_diagnostics(sim3; lev = 0)
+        dt = min(0.005, compute_vlasov_dt(sim3))
+        step!(sim3; dt = dt)
+        d1 = compute_diagnostics(sim3; lev = 0)
+        @test isfinite(d1.mass) && isfinite(d1.magnetic_energy)
+        @test abs(d1.mass - d0.mass) / d0.mass < 1.0e-2
+    end
+
+    @testset "Machine-Precision Conservative DG Mortar Refluxing (1D3V & 2D3V)" begin
+        # 1D3V: periodic in x and v, no limiter -> refluxing must conserve composite mass to machine precision
+        sim_c1 = Simulation(;
+            dim = 1, N_cells = (8,), x_bounds = ((0.0, 10.0),),
+            Nv = (4, 4, 4), v_bounds = ((-2.5, 2.5), (-2.5, 2.5), (-2.5, 2.5)),
+            P = 3, Pv = 3, FT = Float64, max_grid_size = 4,
+            max_level = 1, periodic_v = true, Bx0 = 1.0,
+            n_subcycles = 2, use_limiter = false,
+            refine_boxes = [(2.5, 0.0, 0.0, 7.5, 1.0, 1.0)],
+        )
+        init_alfven_wave_1d!(sim_c1; dB = 0.25, vth = 0.6)
+        m0_1d = compute_diagnostics(sim_c1; lev = 0).mass
+        dt1 = min(0.01, compute_vlasov_dt(sim_c1))
+        for _ in 1:5
+            step!(sim_c1; dt = dt1)
+        end
+        m1_1d = compute_diagnostics(sim_c1; lev = 0).mass
+        @test abs(m1_1d - m0_1d) / m0_1d < 1.0e-12
+
+        # 2D3V: periodic in (x, y) and v, sharp density variation across coarse-fine interface
+        sim_c2 = Simulation(;
+            dim = 2, N_cells = (8, 4), x_bounds = ((0.0, 10.0), (0.0, 5.0)),
+            Nv = (4, 4, 4), v_bounds = ((-2.5, 2.5), (-2.5, 2.5), (-2.5, 2.5)),
+            P = 3, Pv = 2, FT = Float64, max_grid_size = (4, 2, 1),
+            max_level = 1, periodic_v = true, ch = 1.0, cp = 0.2,
+            n_subcycles = 2, use_limiter = false,
+            refine_boxes = [(2.5, 0.0, 0.0, 7.5, 2.5, 1.0)],
+        )
+        init_maxwellian!(
+            sim_c2;
+            n_fn = (x, y, z) -> 1.0 + 0.4 * sin(2π * x / 10.0) * cos(2π * y / 5.0),
+            u_fn = (x, y, z) -> (0.3, -0.2, 0.1),
+            B_fn = (x, y, z) -> (1.0, 0.1 * cos(2π * x / 10.0), 0.1 * sin(2π * y / 5.0)),
+            vth = 0.6,
+        )
+        m0_2d = compute_diagnostics(sim_c2; lev = 0).mass
+        dt2 = min(0.01, compute_vlasov_dt(sim_c2))
+        for _ in 1:3
+            step!(sim_c2; dt = dt2)
+        end
+        m1_2d = compute_diagnostics(sim_c2; lev = 0).mass
+        @test abs(m1_2d - m0_2d) / m0_2d < 1.0e-12
     end
 end
