@@ -1,6 +1,6 @@
 # Spatial AMR (`AmrCore`, Mortars, Refluxing & Subcycling)
 
-A defining capability of `LingXiaoXDG.jl` over pure-Julia `LingXiaoDG.jl` is **MPI-parallel, block-structured 2:1 spatial Adaptive Mesh Refinement (AMR)** in **1D3V, 2D3V, and 3D3V** powered by `AMReX.AmrCore`, paired with:
+A defining capability of `LingXiaoBoltzX.jl` over pure-Julia `LingXiaoBoltz.jl` is **MPI-parallel, block-structured 2:1 spatial Adaptive Mesh Refinement (AMR)** in **1D3V, 2D3V, and 3D3V** powered by `AMReX.AmrCore`, paired with:
 
 - Exact high-order GLL prolongation and conservative $L^2$ restriction (1D/2D/3D)
 - MPI-safe coarse–fine mortar coupling (`AMReX.coarsened_multifab` + `AMReX.parallel_copy!` for fields; non-blocking MPI face transfers for Vlasov)
@@ -51,7 +51,7 @@ This guarantees both **exact polynomial reproduction** up to degree $P-1$ and **
 
 ## 3. Coarse–Fine Synchronization & Conservative DG Mortar Refluxing
 
-During each RK stage, `LingXiaoXDG.jl` couples levels via:
+During each RK stage, `LingXiaoBoltzX.jl` couples levels via:
 
 1. **`fill_coarse_fine_mortar_fields!`**: Prolongates coarse-level field traces into fine-level guard cells adjacent to the coarse–fine boundary (refreshed between Faraday substeps as well).
 2. **`fill_coarse_fine_mortar_vlasov!`**: Prolongates coarse-level phase-space face traces (point trace in 1D, 1D Lagrange in 2D, 2D tensor-product Lagrange in 3D) into fine-level `patch.f_bc` buffers across arbitrary MPI decompositions.

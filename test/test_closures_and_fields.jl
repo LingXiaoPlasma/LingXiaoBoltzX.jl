@@ -2,7 +2,7 @@ using Test
 using LinearAlgebra
 using StaticArrays
 using AMReX
-using LingXiaoXDG
+using LingXiaoBoltzX
 
 @testset "Milestone 1: Electron Closures, Field Splitting, Implicit Midpoint & Poisson/QN" begin
     @testset "Electron Mobility Tensor Identity" begin

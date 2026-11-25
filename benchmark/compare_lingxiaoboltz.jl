@@ -1,11 +1,11 @@
-# Head-to-head performance & parity benchmark: LingXiaoXDG.jl (AMReX) vs LingXiaoDG.jl (pure Julia)
-# Run from LingXiaoDG-amrex:
-#   julia --project=. benchmark/compare_lingxiaodg.jl
+# Head-to-head performance & parity benchmark: LingXiaoBoltzX.jl (AMReX) vs LingXiaoBoltz.jl (pure Julia)
+# Run from LingXiaoBoltz-amrex:
+#   julia --project=. benchmark/compare_lingxiaoboltz.jl
 
 using Printf
 using TimerOutputs
 using AMReX
-using LingXiaoXDG
+using LingXiaoBoltzX
 
 if !AMReX.amrex_initialized()
     AMReX.amrex_init(false)
@@ -57,7 +57,7 @@ function bench_xdg_2d(; Nx = 8, Ny = 8, Nv = (4, 4, 4), P = 3, n_steps = 5, max_
 end
 
 try
-    println("=== LingXiaoXDG.jl (AMReX.jl) Benchmark (Threads = $(Threads.nthreads())) ===")
+    println("=== LingXiaoBoltzX.jl (AMReX.jl) Benchmark (Threads = $(Threads.nthreads())) ===")
     r1_1p = bench_xdg_1d(; max_grid_size = 16)
     @printf("1D3V (16x6^3, P=4, 1-patch):  %8.2f ms/step | %8.1f KiB/step | E_mag=%.6f\n",
             r1_1p.ms_per_step, r1_1p.alloc_kb_per_step, r1_1p.diag.magnetic_energy)

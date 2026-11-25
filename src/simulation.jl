@@ -5,7 +5,7 @@
 """
     Simulation{ND, FT, P, Pv}
 
-User-facing simulation container for `LingXiaoXDG`, bundling the AMReX-backed
+User-facing simulation container for `LingXiaoBoltzX`, bundling the AMReX-backed
 `DGGrid`, `GLLBasis`, `DGHybridFields`, per-level `PhaseSpaceLevel`s, time-stepping
 parameters, and `TimerOutput`.
 """

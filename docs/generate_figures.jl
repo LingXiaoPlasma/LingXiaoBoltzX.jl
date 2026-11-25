@@ -1,12 +1,12 @@
-# Automated figure generation pipeline for LingXiaoXDG.jl documentation
-# Executes the ported LingXiaoDG.jl verification demos + AMReX spatial AMR demo
+# Automated figure generation pipeline for LingXiaoBoltzX.jl documentation
+# Executes the ported LingXiaoBoltz.jl verification demos + AMReX spatial AMR demo
 # and renders publication-quality figures with CairoMakie.
 #
-# Run from LingXiaoXDG.jl/:
+# Run from LingXiaoBoltzX.jl/:
 #   julia --threads=auto --project=docs docs/generate_figures.jl
 
 using AMReX
-using LingXiaoXDG
+using LingXiaoBoltzX
 using CairoMakie
 
 include(joinpath(@__DIR__, "plotting.jl"))
@@ -20,7 +20,7 @@ _OWN_AMREX && AMReX.amrex_init(false)
 
 try
     println("="^75)
-    println("LingXiaoXDG.jl Documentation Figure Generation Pipeline")
+    println("LingXiaoBoltzX.jl Documentation Figure Generation Pipeline")
     println("Target output directory: ", FIGS_DIR)
     println("="^75)
 
@@ -68,7 +68,7 @@ try
     plot_demo_amr_regrid(res_amr, joinpath(FIGS_DIR, "fig_demo_amr_regrid.png"))
     println("  ✓ fig_demo_amr_regrid.png")
 
-    println("\nAll 7 LingXiaoXDG.jl verification figures generated successfully!")
+    println("\nAll 7 LingXiaoBoltzX.jl verification figures generated successfully!")
 finally
     GC.gc()
     if _OWN_AMREX && AMReX.amrex_initialized()

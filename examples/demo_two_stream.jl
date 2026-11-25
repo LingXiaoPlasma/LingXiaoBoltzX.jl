@@ -1,5 +1,5 @@
-# LingXiaoXDG.jl Demonstration 4: Counter-Streaming Beam (Two-Stream) Instability
-# Ported from LingXiaoDG.jl/examples/demo_two_stream.jl
+# LingXiaoBoltzX.jl Demonstration 4: Counter-Streaming Beam (Two-Stream) Instability
+# Ported from LingXiaoBoltz.jl/examples/demo_two_stream.jl
 #
 # Physics: Electrostatic two-stream instability producing exponential electric field
 # energy growth, nonlinear saturation, and a phase-space BGK vortex hole in f(x, vx).
@@ -7,7 +7,7 @@
 include(joinpath(@__DIR__, "example_utils.jl"))
 
 using AMReX
-using LingXiaoXDG
+using LingXiaoBoltzX
 
 function setup_two_stream(;
         Nx::Integer = 24,

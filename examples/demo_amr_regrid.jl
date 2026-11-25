@@ -1,11 +1,11 @@
-# LingXiaoXDG.jl Demonstration 7: 2-Level Spatial AMR & Dynamic Regrid
+# LingXiaoBoltzX.jl Demonstration 7: 2-Level Spatial AMR & Dynamic Regrid
 # Exclusive AMReX.jl capability: 2:1 spatial AmrCore refinement with exact GLL
 # prolongation, conservative L² restriction, coarse–fine mortars, and dynamic regrid.
 
 include(joinpath(@__DIR__, "example_utils.jl"))
 
 using AMReX
-using LingXiaoXDG
+using LingXiaoBoltzX
 
 function run_demo_amr_regrid(; t_end::Real = 0.2, dt::Real = 0.0025)
     L = 10.0

@@ -1,6 +1,6 @@
 using Test
 using AMReX
-using LingXiaoXDG
+using LingXiaoBoltzX
 
 # Helper: extract fundamental Fourier mode k = 2π/L of a 1D MultiFab field
 function _mode1_complex(mf::AMReX.JlMultiFab, basis::GLLBasis{P, Float64}, grid::DGGrid{1}) where {P}
@@ -131,7 +131,7 @@ end
     end
 
     @testset "5. PCAI (Proton Cyclotron Anisotropy Instability) Growth Deck" begin
-        # FLEKS / LingXiaoDG PCAI parameters: kd = 2π/10.5, β_∥ = 1.0 (vth_∥ = 1/√2), T_⊥/T_∥ = 3.0
+        # FLEKS / LingXiaoBoltz PCAI parameters: kd = 2π/10.5, β_∥ = 1.0 (vth_∥ = 1/√2), T_⊥/T_∥ = 3.0
         L = 10.5; k = 2π / L; amp = 1.0e-3
         vth_par = sqrt(0.5); vth_perp = sqrt(1.5)
         sim = Simulation(;
@@ -155,7 +155,7 @@ end
         norm_bi = 1.0 / ((2π)^1.5 * vth_par * vth_perp^2)
         f_bi(x, y, z, vx, vy, vz) = norm_bi * exp(-vx^2 / (2 * vth_par^2) - (vy^2 + vz^2) / (2 * vth_perp^2))
         for p in values(sim.phase[1].patches)
-            LingXiaoXDG._seed_patch_from_fn!(p, f_bi, sim.basis_x, sim.basis_v, sim.grid, geom)
+            LingXiaoBoltzX._seed_patch_from_fn!(p, f_bi, sim.basis_x, sim.basis_v, sim.grid, geom)
         end
         compute_moments!(sim.fields, sim.phase[1], sim.basis_v, sim.grid)
         compute_ohm_electric_field!(sim.fields, sim.basis_f64, sim.grid, 0)

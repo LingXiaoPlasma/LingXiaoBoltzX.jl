@@ -1,5 +1,5 @@
 """
-    LingXiaoXDG
+    LingXiaoBoltzX
 
 High-order nodal Gauss-Lobatto-Legendre (GLL) Discontinuous Galerkin (DG) hybrid
 kinetic-ion / fluid-electron Vlasov-Maxwell solver built on top of `AMReX.jl`.
@@ -15,7 +15,7 @@ Architecture:
   `Float32`/`Float64` precision), exchanging boundary face traces across patches and
   MPI ranks via a velocity-chunked AMReX trace `MultiFab`.
 """
-module LingXiaoXDG
+module LingXiaoBoltzX
 
 using AMReX
 using FastGaussQuadrature
@@ -54,9 +54,9 @@ include("cfl_alleviation.jl")
 include("io.jl")
 include("simulation.jl")
 
-"Return `CUDA.CUDABackend()` when `CUDA.jl` is loaded (via `LingXiaoXDGCUDAExt`)."
+"Return `CUDA.CUDABackend()` when `CUDA.jl` is loaded (via `LingXiaoBoltzXCUDAExt`)."
 function cuda_backend()
-    error("CUDA.jl is not loaded; run `using CUDA` to enable the LingXiaoXDGCUDAExt GPU backend.")
+    error("CUDA.jl is not loaded; run `using CUDA` to enable the LingXiaoBoltzXCUDAExt GPU backend.")
 end
 
 export GLLBasis, gll_basis
@@ -111,4 +111,4 @@ export Simulation, step!, run_simulation!,
 
 include("precompile.jl")
 
-end # module LingXiaoXDG
+end # module LingXiaoBoltzX

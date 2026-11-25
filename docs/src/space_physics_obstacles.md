@@ -1,6 +1,6 @@
 # Space Physics, Obstacles, Multi-Species & MI Coupling
 
-`LingXiaoXDG.jl` includes the space-physics building blocks needed for planetary magnetospheres, lunar wakes, and ionospheric electrodynamics on AMReX meshes.
+`LingXiaoBoltzX.jl` includes the space-physics building blocks needed for planetary magnetospheres, lunar wakes, and ionospheric electrodynamics on AMReX meshes.
 
 ---
 

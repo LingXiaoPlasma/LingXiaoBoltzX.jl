@@ -1,34 +1,34 @@
-# Getting Started with LingXiaoXDG.jl
+# Getting Started with LingXiaoBoltzX.jl
 
-This guide covers installing `LingXiaoXDG.jl` alongside `AMReX.jl`, managing the AMReX runtime lifecycle, running your first hybrid Vlasov simulation, and inspecting outputs.
+This guide covers installing `LingXiaoBoltzX.jl` alongside `AMReX.jl`, managing the AMReX runtime lifecycle, running your first hybrid Vlasov simulation, and inspecting outputs.
 
 ---
 
 ## Installation
 
-`LingXiaoXDG.jl` depends on `AMReX.jl` (which wraps the `AMReX_jll` C++ library via `CxxWrap.jl`). In a local workspace containing both `AMReX.jl` and `LingXiaoXDG.jl`:
+`LingXiaoBoltzX.jl` depends on `AMReX.jl` (which wraps the `AMReX_jll` C++ library via `CxxWrap.jl`). In a local workspace containing both `AMReX.jl` and `LingXiaoBoltzX.jl`:
 
 ```julia
 using Pkg
 Pkg.develop(path = "/path/to/AMReX.jl")
-Pkg.develop(path = "/path/to/LingXiaoXDG.jl")
+Pkg.develop(path = "/path/to/LingXiaoBoltzX.jl")
 ```
 
 To verify the installation, run the unit test suite:
 
 ```bash
-julia --project=LingXiaoXDG.jl -e 'using Pkg; Pkg.test()'
+julia --project=LingXiaoBoltzX.jl -e 'using Pkg; Pkg.test()'
 ```
 
 ---
 
 ## AMReX Runtime Lifecycle
 
-Because `LingXiaoXDG.jl` stores spatial grids and macroscopic fields in AMReX `AmrCore` and `MultiFab` objects, AMReX must be initialized before creating a `Simulation` and finalized cleanly before exiting:
+Because `LingXiaoBoltzX.jl` stores spatial grids and macroscopic fields in AMReX `AmrCore` and `MultiFab` objects, AMReX must be initialized before creating a `Simulation` and finalized cleanly before exiting:
 
 ```julia
 using AMReX
-using LingXiaoXDG
+using LingXiaoBoltzX
 
 !AMReX.amrex_initialized() && AMReX.amrex_init(false)
 try
@@ -46,7 +46,7 @@ end
 
 ## Basic Simulation Workflow
 
-Running a simulation in `LingXiaoXDG.jl` follows four steps:
+Running a simulation in `LingXiaoBoltzX.jl` follows four steps:
 
 ### 1. Configure `Simulation`
 
@@ -116,7 +116,7 @@ save_checkpoint("chk_00050", sim)                    # VisMF + JLD2 exact restar
 
 ## Normalization (`HybridUnits`)
 
-`LingXiaoXDG.jl` evolves the equations in Alfvénic ion-scale units ($d_i = 1$, $\Omega_{ci}^{-1} = 1$, $v_A = 1$). Use `HybridUnits` to convert between SI and normalized units:
+`LingXiaoBoltzX.jl` evolves the equations in Alfvénic ion-scale units ($d_i = 1$, $\Omega_{ci}^{-1} = 1$, $v_A = 1$). Use `HybridUnits` to convert between SI and normalized units:
 
 ```julia
 u = HybridUnits(; B0 = 5e-9, n0 = 5e6) # 5 nT, 5 cm⁻³ solar wind

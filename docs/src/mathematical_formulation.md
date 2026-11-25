@@ -1,6 +1,6 @@
 # Mathematical Formulation & AMReX Architecture
 
-`LingXiaoXDG.jl` solves the coupled hybrid kinetic-ion / fluid-electron Vlasov–Maxwell system (as well as electrostatic Vlasov–Poisson and collisional quasineutral regimes) using high-order nodal Gauss–Lobatto–Legendre (GLL) Discontinuous Galerkin (DG) elements built on `AMReX.jl`.
+`LingXiaoBoltzX.jl` solves the coupled hybrid kinetic-ion / fluid-electron Vlasov–Maxwell system (as well as electrostatic Vlasov–Poisson and collisional quasineutral regimes) using high-order nodal Gauss–Lobatto–Legendre (GLL) Discontinuous Galerkin (DG) elements built on `AMReX.jl`.
 
 ---
 
@@ -47,7 +47,7 @@ Every AMReX spatial cell $(i, j, k)$ represents **one DG spectral element** cont
 
 ## 3. Hybrid AMReX + Julia Data Layout
 
-`LingXiaoXDG.jl` combines AMReX's C++ block-structured mesh engine with Julia's zero-overhead multidimensional arrays:
+`LingXiaoBoltzX.jl` combines AMReX's C++ block-structured mesh engine with Julia's zero-overhead multidimensional arrays:
 
 ```
 DGGrid{ND} (wraps AMReX.AmrCore, SPACEDIM = 3)

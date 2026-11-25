@@ -1,7 +1,7 @@
 using Documenter
 using DocumenterVitepress
 using AMReX
-using LingXiaoXDG
+using LingXiaoBoltzX
 
 !AMReX.amrex_initialized() && AMReX.amrex_init(false)
 
@@ -15,16 +15,16 @@ if !isdir(figures_dir) || isempty(readdir(figures_dir))
     @warn "docs/src/assets/figures is empty; run `julia --project=docs docs/generate_figures.jl` to generate figures."
 end
 
-DocMeta.setdocmeta!(LingXiaoXDG, :DocTestSetup, :(using AMReX, LingXiaoXDG); recursive = true)
+DocMeta.setdocmeta!(LingXiaoBoltzX, :DocTestSetup, :(using AMReX, LingXiaoBoltzX); recursive = true)
 
 try
     makedocs(;
-        modules = [LingXiaoXDG],
+        modules = [LingXiaoBoltzX],
         authors = "Hongyang Zhou <hyzhou@umich.edu> and contributors",
-        repo = Remotes.GitHub("henry2004y", "LingXiaoXDG.jl"),
-        sitename = "LingXiaoXDG.jl",
+        repo = Remotes.GitHub("henry2004y", "LingXiaoBoltzX.jl"),
+        sitename = "LingXiaoBoltzX.jl",
         format = DocumenterVitepress.MarkdownVitepress(
-            repo = "github.com/henry2004y/LingXiaoXDG.jl",
+            repo = "github.com/henry2004y/LingXiaoBoltzX.jl",
             devbranch = "main",
             devurl = "dev",
             build_vitepress = get(ENV, "BUILD_VITEPRESS", "true") == "true",
@@ -63,7 +63,7 @@ try
     )
 
     DocumenterVitepress.deploydocs(;
-        repo = "github.com/henry2004y/LingXiaoXDG.jl",
+        repo = "github.com/henry2004y/LingXiaoBoltzX.jl",
         target = joinpath(@__DIR__, "build"),
         branch = "gh-pages",
         devbranch = "main",

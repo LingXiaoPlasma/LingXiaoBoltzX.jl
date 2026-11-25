@@ -1,5 +1,5 @@
-# CairoMakie plotting recipes for LingXiaoXDG.jl documentation figures
-# Ported from LingXiaoDG.jl/docs/plotting.jl & plotting_decks.jl
+# CairoMakie plotting recipes for LingXiaoBoltzX.jl documentation figures
+# Ported from LingXiaoBoltz.jl/docs/plotting.jl & plotting_decks.jl
 
 module PlottingRecipes
 
@@ -84,7 +84,7 @@ function plot_demo_landau_damping(res, output_png::String)
 
     ax1 = Axis(fig[1, 1], title = L"(a) Landau Damping $|E_x(t)|$",
         xlabel = L"Time $t / \omega_{p}^{-1}$", ylabel = L"|E_x(t)|", yscale = log10)
-    lines!(ax1, res.times, max.(res.E_history, 1.0e-10), color = SET2[3], linewidth = 2.6, label = "LingXiaoXDG")
+    lines!(ax1, res.times, max.(res.E_history, 1.0e-10), color = SET2[3], linewidth = 2.6, label = "LingXiaoBoltzX")
     theory_line = [res.E_history[1] * exp(-res.gamma_theory * t) for t in res.times]
     lines!(ax1, res.times, theory_line, color = SET2[2], linestyle = :dash, linewidth = 2.2, label = L"Theory ($\gamma_L = %$(res.gamma_theory)$)")
     axislegend(ax1, position = :rt, backgroundcolor = (:white, 0.75))
@@ -151,7 +151,7 @@ function plot_demo_iaw(res, output_png::String)
         xlabelsize = 17, ylabelsize = 17)
     ylims!(ax2, 1.5e-5, 3.0e-2)
     lines!(ax2, res.times, max.(res.l2, 1.0e-6), color = SET2[3], linewidth = 2.2,
-        label = L"LingXiaoXDG $\|\delta n / n_0\|_2$")
+        label = L"LingXiaoBoltzX $\|\delta n / n_0\|_2$")
     if !isempty(res.peak_times)
         scatter!(ax2, res.peak_times, res.peak_l2, color = SET2[3], markersize = 8,
             label = L"envelope peaks ($\omega_r \approx %$(round(res.omega_fit, digits = 3))$)")
@@ -196,7 +196,7 @@ function plot_demo_pcai(res, output_png::String)
 
     ax2 = Axis(fig[1, 3], title = L"(b) Ion velocity $|\delta U_i|$",
         xlabel = L"t \; [\Omega_{ci}^{-1}]", ylabel = L"|\delta U_i| / v_A", yscale = log10)
-    lines!(ax2, res.t, max.(res.dU, 1.0e-8), color = SET2[3], linewidth = 2.4, label = "LingXiaoXDG")
+    lines!(ax2, res.t, max.(res.dU, 1.0e-8), color = SET2[3], linewidth = 2.4, label = "LingXiaoBoltzX")
     _linear_overlay!(ax2, res.t, res.dU, res.gamma_ref; label = L"linear theory: $\gamma = %$(res.gamma_ref)$")
     axislegend(ax2, position = :rb, backgroundcolor = (:white, 0.78))
 
@@ -209,7 +209,7 @@ function plot_demo_pcai(res, output_png::String)
 
     ax4 = Axis(fig[2, 3], title = L"(d) Transverse magnetic field $|\delta B_\perp|$",
         xlabel = L"t \; [\Omega_{ci}^{-1}]", ylabel = L"|\delta B_\perp| / B_0", yscale = log10)
-    lines!(ax4, res.t, max.(res.dB, 1.0e-8), color = SET2[1], linewidth = 2.4, label = "LingXiaoXDG")
+    lines!(ax4, res.t, max.(res.dB, 1.0e-8), color = SET2[1], linewidth = 2.4, label = "LingXiaoBoltzX")
     _linear_overlay!(ax4, res.t, res.dB, res.gamma_ref; label = L"linear theory: $\gamma = %$(res.gamma_ref)$")
     axislegend(ax4, position = :rb, backgroundcolor = (:white, 0.78))
 

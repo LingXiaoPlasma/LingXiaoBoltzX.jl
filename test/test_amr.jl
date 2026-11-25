@@ -1,6 +1,6 @@
 using Test
 using AMReX
-using LingXiaoXDG
+using LingXiaoBoltzX
 
 @testset "2-Level Spatial AMR (Exact GLL Prolongation, Restriction & Mortars)" begin
     @testset "2D GLL Prolongation & Restriction Conservation" begin

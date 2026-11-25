@@ -93,7 +93,7 @@ end
                                patch, basis_x, basis_v, inv_dx, grid; backend=CPU())
 
 Portable `KernelAbstractions.jl` 1D3V Vlasov DG stage update usable on both `CPU()`
-and GPU backends (via `LingXiaoXDGCUDAExt`).
+and GPU backends (via `LingXiaoBoltzXCUDAExt`).
 """
 function ka_vlasov_stage_update_1d!(
         dest, f, f_base, c_base::Real, c_src::Real, c_dt::Real,

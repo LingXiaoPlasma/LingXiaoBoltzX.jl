@@ -1,5 +1,5 @@
-# LingXiaoXDG.jl Demonstration 5: Ion Acoustic Wave (Unmagnetized Hybrid)
-# Ported from LingXiaoDG.jl/examples/demo_iaw.jl (FLEKS / Hybrid-VPIC deck)
+# LingXiaoBoltzX.jl Demonstration 5: Ion Acoustic Wave (Unmagnetized Hybrid)
+# Ported from LingXiaoBoltz.jl/examples/demo_iaw.jl (FLEKS / Hybrid-VPIC deck)
 #
 # Physics: Standing ion acoustic wave (B = 0, Te = 1, Ti = 1/3, kd = 2π/16,
 # c_s / v_thi = √3 ≈ 1.732) damped by collisionless ion Landau damping.
@@ -8,7 +8,7 @@
 include(joinpath(@__DIR__, "example_utils.jl"))
 
 using AMReX
-using LingXiaoXDG
+using LingXiaoBoltzX
 
 function setup_iaw_demo(;
         Nx::Integer = 16,

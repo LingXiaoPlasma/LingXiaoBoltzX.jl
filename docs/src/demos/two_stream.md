@@ -9,7 +9,7 @@ Two symmetric counter-streaming beams ($v_0 = \pm 1.3$, $v_{\text{th}} = 0.35$, 
 The full runnable script is located at `examples/demo_two_stream.jl`:
 
 ```bash
-julia --threads=auto --project=LingXiaoXDG.jl examples/demo_two_stream.jl
+julia --threads=auto --project=LingXiaoBoltzX.jl examples/demo_two_stream.jl
 ```
 
 ```julia

@@ -1,6 +1,6 @@
 # Visualization, Checkpoints & I/O
 
-`LingXiaoXDG.jl` leverages AMReX's native I/O ecosystem alongside `JLD2.jl` and `WriteVTK.jl` for visualization, diagnostics, and bit-exact restart checkpoints.
+`LingXiaoBoltzX.jl` leverages AMReX's native I/O ecosystem alongside `JLD2.jl` and `WriteVTK.jl` for visualization, diagnostics, and bit-exact restart checkpoints.
 
 ---
 

@@ -1,6 +1,6 @@
 # Electron Closures, Collisions & Ion-Neutral Sources
 
-`LingXiaoXDG.jl` provides five fluid-electron pressure/inertia closures, collisional electron-neutral drag, three kinetic ion collision operators, and radial neutral exosphere / photoionization / charge-exchange sources.
+`LingXiaoBoltzX.jl` provides five fluid-electron pressure/inertia closures, collisional electron-neutral drag, three kinetic ion collision operators, and radial neutral exosphere / photoionization / charge-exchange sources.
 
 ---
 

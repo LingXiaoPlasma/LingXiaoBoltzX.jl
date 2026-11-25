@@ -1,5 +1,5 @@
-# LingXiaoXDG.jl Demonstration 6: Proton Cyclotron Anisotropy Instability (PCAI)
-# Ported from LingXiaoDG.jl/examples/demo_pcai.jl (FLEKS `tests/pcai` deck)
+# LingXiaoBoltzX.jl Demonstration 6: Proton Cyclotron Anisotropy Instability (PCAI)
+# Ported from LingXiaoBoltz.jl/examples/demo_pcai.jl (FLEKS `tests/pcai` deck)
 #
 # Physics: Bi-Maxwellian proton plasma (β∥ = 1, T⊥/T∥ = 3, kd = 2π/10.5) in
 # guide field B0 x̂. Left-hand electromagnetic ion-cyclotron mode grows at
@@ -8,7 +8,7 @@
 include(joinpath(@__DIR__, "example_utils.jl"))
 
 using AMReX
-using LingXiaoXDG
+using LingXiaoBoltzX
 
 function setup_pcai_demo(;
         Nx::Integer = 8,

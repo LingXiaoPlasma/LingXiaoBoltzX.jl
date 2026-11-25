@@ -1,5 +1,5 @@
-# LingXiaoXDG.jl Demonstration 3: Collisionless Kinetic Landau Damping
-# Ported from LingXiaoDG.jl/examples/demo_landau_damping.jl
+# LingXiaoBoltzX.jl Demonstration 3: Collisionless Kinetic Landau Damping
+# Ported from LingXiaoBoltz.jl/examples/demo_landau_damping.jl
 #
 # Physics: Electrostatic Langmuir wave damping in the 1D1V/1D3V Vlasov–Poisson system.
 # Reference: ω_r ≈ 1.4156, γ_L ≈ -0.1533 for k = 0.5, v_th = 1.0.
@@ -7,7 +7,7 @@
 include(joinpath(@__DIR__, "example_utils.jl"))
 
 using AMReX
-using LingXiaoXDG
+using LingXiaoBoltzX
 
 function setup_landau_damping(;
         Nx::Integer = 24,

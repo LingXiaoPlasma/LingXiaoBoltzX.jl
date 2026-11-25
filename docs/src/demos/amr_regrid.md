@@ -1,6 +1,6 @@
 # Demo: 2-Level Spatial AMR & Dynamic Regrid
 
-This demonstration highlights `LingXiaoXDG.jl`'s multi-level 2:1 spatial Adaptive Mesh Refinement (AMR) built on `AMReX.AmrCore`:
+This demonstration highlights `LingXiaoBoltzX.jl`'s multi-level 2:1 spatial Adaptive Mesh Refinement (AMR) built on `AMReX.AmrCore`:
 1. Initializing a 2-level hierarchy (`max_level = 1`) with exact GLL prolongation and conservative $L^2$ restriction.
 2. Advancing a 1D3V hybrid Alfvén wave with automatic coarse–fine mortar coupling and averaging-down.
 3. Dynamically regridding mid-run via `regrid_simulation!` with zero mass jump across the regrid event.
@@ -12,7 +12,7 @@ This demonstration highlights `LingXiaoXDG.jl`'s multi-level 2:1 spatial Adaptiv
 The full runnable script is located at `examples/demo_amr_regrid.jl`:
 
 ```bash
-julia --threads=auto --project=LingXiaoXDG.jl examples/demo_amr_regrid.jl
+julia --threads=auto --project=LingXiaoBoltzX.jl examples/demo_amr_regrid.jl
 ```
 
 ```julia

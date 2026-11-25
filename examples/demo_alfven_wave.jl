@@ -1,5 +1,5 @@
-# LingXiaoXDG.jl Demonstration 2: Circularly Polarized Alfvén Wave Propagation
-# Ported from LingXiaoDG.jl/examples/demo_alfven_wave.jl
+# LingXiaoBoltzX.jl Demonstration 2: Circularly Polarized Alfvén Wave Propagation
+# Ported from LingXiaoBoltz.jl/examples/demo_alfven_wave.jl
 #
 # Physics: Finite-amplitude circularly polarized transverse Alfvén wave propagating
 # along a uniform guide field Bx = B0 in 1D3V phase space on a multi-patch AMReX grid.
@@ -7,7 +7,7 @@
 include(joinpath(@__DIR__, "example_utils.jl"))
 
 using AMReX
-using LingXiaoXDG
+using LingXiaoBoltzX
 
 function setup_alfven_wave(;
         Nx::Integer = 16,

@@ -9,7 +9,7 @@ This benchmark reproduces the FLEKS / Hybrid-VPIC unmagnetized ($B = 0$) standin
 The full runnable script is located at `examples/demo_iaw.jl`:
 
 ```bash
-julia --threads=auto --project=LingXiaoXDG.jl examples/demo_iaw.jl
+julia --threads=auto --project=LingXiaoBoltzX.jl examples/demo_iaw.jl
 ```
 
 ```julia

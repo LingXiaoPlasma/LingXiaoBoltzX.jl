@@ -1,4 +1,4 @@
-name = "LingXiaoXDG"
+name = "LingXiaoBoltzX"
 uuid = "b7e4c190-8d3a-4f12-9a5c-3e6b2d8f1a40"
 version = "0.1.0"
 authors = ["Hongyang Zhou <hyzhou@umich.edu>"]
@@ -20,13 +20,13 @@ TimerOutputs = "a759f4b9-e2f1-59dc-863e-4aeb61b1ea8f"
 WriteVTK = "64499a7a-5c06-52f2-abe2-ccb03c286192"
 
 [sources]
-AMReX = {path = "/home/hyzhou/simulation/amrex-pic-julia/AMReX.jl"}
+AMReX = {path = "../AMReX.jl"}
 
 [weakdeps]
 CUDA = "052768ef-5323-5732-b1bb-66c8b64840ba"
 
 [extensions]
-LingXiaoXDGCUDAExt = "CUDA"
+LingXiaoBoltzXCUDAExt = "CUDA"
 
 [compat]
 AMReX = "0.1"

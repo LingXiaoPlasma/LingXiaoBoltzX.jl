@@ -1,6 +1,6 @@
 using Test
 using AMReX
-using LingXiaoXDG
+using LingXiaoBoltzX
 
 @testset "Native AMReX Plotfile I/O" begin
     sim = Simulation(;

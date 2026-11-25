@@ -1,7 +1,7 @@
 using Test
 using AMReX
 using KernelAbstractions
-using LingXiaoXDG
+using LingXiaoBoltzX
 
 @testset "Milestone 4: Normalization, VisMF+JLD2 Checkpoint, VDF Export, Callbacks & KA GPU Kernel" begin
     @testset "HybridUnits Normalization" begin

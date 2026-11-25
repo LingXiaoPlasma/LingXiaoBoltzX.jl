@@ -1,6 +1,6 @@
 using Test
 using AMReX
-using LingXiaoXDG
+using LingXiaoBoltzX
 
 @testset "2D3V and 3D3V Multi-Patch Hybrid Vlasov-Maxwell" begin
     @testset "2D3V Alfvén Wave: 1-Patch vs 4-Patch Invariance" begin

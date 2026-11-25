@@ -1,6 +1,6 @@
 using Test
 using AMReX
-using LingXiaoXDG
+using LingXiaoBoltzX
 
 @testset "Milestone 2: Boundaries, Obstacles, Collisions, Sources, MultiSpecies & MI Coupling" begin
     @testset "Non-Periodic Boundaries (Inflow + Outflow + Conducting Wall)" begin
@@ -89,10 +89,10 @@ using LingXiaoXDG
         f1(x, y, z, vx, vy, vz) = 0.8 * exp(-((vx - 0.3)^2 + vy^2 + vz^2) / 0.5) / (π * 0.5)^1.5
         f2(x, y, z, vx, vy, vz) = 0.1 * exp(-((vx + 0.3)^2 + vy^2 + vz^2) / 0.5) / (π * 0.5)^1.5
         for p in values(sim_ms.multispecies.phases[1][1].patches)
-            LingXiaoXDG._seed_patch_from_fn!(p, f1, sim_ms.basis_x, sim_ms.basis_v, sim_ms.grid, geom)
+            LingXiaoBoltzX._seed_patch_from_fn!(p, f1, sim_ms.basis_x, sim_ms.basis_v, sim_ms.grid, geom)
         end
         for p in values(sim_ms.multispecies.phases[2][1].patches)
-            LingXiaoXDG._seed_patch_from_fn!(p, f2, sim_ms.basis_x, sim_ms.basis_v, sim_ms.grid, geom)
+            LingXiaoBoltzX._seed_patch_from_fn!(p, f2, sim_ms.basis_x, sim_ms.basis_v, sim_ms.grid, geom)
         end
         compute_multispecies_moments!(sim_ms.fields, sim_ms.multispecies, sim_ms.basis_v, sim_ms.grid, 0)
         compute_ohm_electric_field!(sim_ms.fields, sim_ms.basis_f64, sim_ms.grid, 0)

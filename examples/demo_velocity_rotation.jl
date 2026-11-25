@@ -1,5 +1,5 @@
-# LingXiaoXDG.jl Demonstration 1: Velocity Space Rotation & Gyration
-# Ported from LingXiaoDG.jl/examples/demo_velocity_rotation.jl
+# LingXiaoBoltzX.jl Demonstration 1: Velocity Space Rotation & Gyration
+# Ported from LingXiaoBoltz.jl/examples/demo_velocity_rotation.jl
 #
 # Physics: An off-center Maxwellian ion beam in (vx, vy) gyrates under a uniform
 # perpendicular magnetic field B = (0, 0, B0) at cyclotron frequency Ω = q B0 / m.
@@ -7,7 +7,7 @@
 include(joinpath(@__DIR__, "example_utils.jl"))
 
 using AMReX
-using LingXiaoXDG
+using LingXiaoBoltzX
 using TimerOutputs
 
 function _vlasov_only_ssprk3_step!(sim::Simulation, dt::Float64)

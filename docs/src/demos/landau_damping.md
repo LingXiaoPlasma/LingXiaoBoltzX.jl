@@ -9,7 +9,7 @@ Linear Landau damping in the 1D1V/1D3V electrostatic Vlasov–Poisson system (`s
 The full runnable script is located at `examples/demo_landau_damping.jl`:
 
 ```bash
-julia --threads=auto --project=LingXiaoXDG.jl examples/demo_landau_damping.jl
+julia --threads=auto --project=LingXiaoBoltzX.jl examples/demo_landau_damping.jl
 ```
 
 ```julia

@@ -9,7 +9,7 @@ This demonstration verifies the velocity-space Lorentz operator $(\mathbf{v} \ti
 The full runnable script is located at `examples/demo_velocity_rotation.jl`:
 
 ```bash
-julia --threads=auto --project=LingXiaoXDG.jl examples/demo_velocity_rotation.jl
+julia --threads=auto --project=LingXiaoBoltzX.jl examples/demo_velocity_rotation.jl
 ```
 
 ```julia

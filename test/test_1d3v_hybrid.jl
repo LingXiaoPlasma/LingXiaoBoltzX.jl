@@ -1,6 +1,6 @@
 using Test
 using AMReX
-using LingXiaoXDG
+using LingXiaoBoltzX
 
 @testset "1D3V Hybrid Vlasov-Maxwell (Alfvén Wave, Multi-Patch & Sparse Parity)" begin
     L = 10.0
@@ -27,7 +27,7 @@ using LingXiaoXDG
 
     d0 = compute_diagnostics(sim_1p)
 
-    # Evolve for t = 1.0 (50 steps of dt = 0.02, matching LingXiaoDG.jl/test/test_alfven_wave.jl)
+    # Evolve for t = 1.0 (50 steps of dt = 0.02, matching LingXiaoBoltz.jl/test/test_alfven_wave.jl)
     for _ in 1:50
         step!(sim_1p; dt = 0.02)
         step!(sim_mp; dt = 0.02)

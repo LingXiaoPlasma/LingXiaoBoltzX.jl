@@ -1,13 +1,13 @@
 using Test
 using AMReX
-using LingXiaoXDG
+using LingXiaoBoltzX
 
 if !AMReX.amrex_initialized()
     AMReX.amrex_init(false)
 end
 
 try
-    @testset "LingXiaoXDG.jl Full Test Suite" begin
+    @testset "LingXiaoBoltzX.jl Full Test Suite" begin
         include("test_basis_and_operators.jl")
         include("test_closures_and_fields.jl")
         include("test_additional_physics.jl")

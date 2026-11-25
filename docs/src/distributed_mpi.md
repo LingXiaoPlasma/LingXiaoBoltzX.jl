@@ -1,6 +1,6 @@
 # Distributed MPI & Multi-Patch Execution
 
-In `LingXiaoXDG.jl`, spatial domain decomposition and distributed MPI parallelism are handled transparently by **`AMReX.jl`** (`AmrCore`, `BoxArray`, `DistributionMapping`, and `fill_boundary!`). Unlike pure-Julia `LingXiaoDG.jl`, no manual `DomainPartition2D` / `DomainPartition3D` setup is required.
+In `LingXiaoBoltzX.jl`, spatial domain decomposition and distributed MPI parallelism are handled transparently by **`AMReX.jl`** (`AmrCore`, `BoxArray`, `DistributionMapping`, and `fill_boundary!`). Unlike pure-Julia `LingXiaoBoltz.jl`, no manual `DomainPartition2D` / `DomainPartition3D` setup is required.
 
 ---
 
@@ -34,10 +34,10 @@ Every MPI rank allocates `PhasePatch` buffers **only** for the AMReX FABs owned 
 
 ## 3. Running with MPI
 
-Launch any `LingXiaoXDG.jl` script with `mpiexec` (using the MPI library linked by `AMReX_jll`):
+Launch any `LingXiaoBoltzX.jl` script with `mpiexec` (using the MPI library linked by `AMReX_jll`):
 
 ```bash
-mpiexec -n 2 julia --project=LingXiaoXDG.jl test/test_mpi_parity.jl
+mpiexec -n 2 julia --project=LingXiaoBoltzX.jl test/test_mpi_parity.jl
 ```
 
 `compute_diagnostics(sim)` automatically performs global MPI reductions (`AMReX.reduce_real_sum`, `AMReX.reduce_real_min`, `AMReX.reduce_real_max`) so mass, kinetic energy, magnetic energy, electric energy, and `f_min` are domain-wide totals identical across 1-rank and multi-rank runs (verified in `test/test_mpi_parity.jl`).

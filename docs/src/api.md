@@ -1,11 +1,11 @@
 # API Reference
 
-Complete reference for all exported types and functions in `LingXiaoXDG.jl`.
+Complete reference for all exported types and functions in `LingXiaoBoltzX.jl`.
 
 ## Entry Points & Simulation Driver
 
 ```@docs
-LingXiaoXDG
+LingXiaoBoltzX
 Simulation
 step!
 run_simulation!

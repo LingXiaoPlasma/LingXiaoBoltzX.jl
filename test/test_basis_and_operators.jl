@@ -1,7 +1,7 @@
 using Test
 using LinearAlgebra
 using AMReX
-using LingXiaoXDG
+using LingXiaoBoltzX
 
 @testset "GLL Basis, Mortar Identities & SBP-SAT MultiFab Operators" begin
     @testset "GLL Basis & 2:1 Mortar Operators (P = 2..5)" begin
@@ -39,8 +39,8 @@ using LingXiaoXDG
             g = DGGrid{1}((Nx,), ((0.0, L),), (2, 2, 2), ((-1.0, 1.0), (-1.0, 1.0), (-1.0, 1.0));
                           P = P, max_grid_size = 4)
             geom = AMReX.geometry(g, 0)
-            u_mf = LingXiaoXDG.allocate_field_mf(g, 0, P, 1)
-            du_mf = LingXiaoXDG.allocate_field_mf(g, 0, P, 1)
+            u_mf = LingXiaoBoltzX.allocate_field_mf(g, 0, P, 1)
+            du_mf = LingXiaoBoltzX.allocate_field_mf(g, 0, P, 1)
             dx = AMReX.cell_sizes(g, 0)[1]
             AMReX.each_fab(u_mf) do _, vbx, arr
                 rx, ry, rz = AMReX.bounds(vbx)
@@ -67,8 +67,8 @@ using LingXiaoXDG
         g2 = DGGrid{2}((8, 8), ((0.0, L), (0.0, L)), (2, 2, 2), ((-1.0, 1.0), (-1.0, 1.0), (-1.0, 1.0));
                        P = P, max_grid_size = 4)
         geom2 = AMReX.geometry(g2, 0)
-        u2 = LingXiaoXDG.allocate_field_mf(g2, 0, P^2, 1)
-        du2 = LingXiaoXDG.allocate_field_mf(g2, 0, P^2, 1)
+        u2 = LingXiaoBoltzX.allocate_field_mf(g2, 0, P^2, 1)
+        du2 = LingXiaoBoltzX.allocate_field_mf(g2, 0, P^2, 1)
         dx2, dy2, _ = AMReX.cell_sizes(g2, 0)
         AMReX.each_fab(u2) do _, vbx, arr
             rx, ry, rz = AMReX.bounds(vbx)

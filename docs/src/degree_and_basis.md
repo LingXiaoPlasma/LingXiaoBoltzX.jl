@@ -1,6 +1,6 @@
 # Degree, Basis & Positivity Limiters
 
-`LingXiaoXDG.jl` is parameterized at compile time by the spatial GLL node count `P` and velocity GLL node count `Pv`, allowing arbitrary trade-offs between spectral accuracy and memory footprint.
+`LingXiaoBoltzX.jl` is parameterized at compile time by the spatial GLL node count `P` and velocity GLL node count `Pv`, allowing arbitrary trade-offs between spectral accuracy and memory footprint.
 
 ---
 

@@ -1,6 +1,6 @@
 # Computational Performance
 
-`LingXiaoXDG.jl` is engineered for high CPU throughput, low memory allocations, and rapid interactive startup.
+`LingXiaoBoltzX.jl` is engineered for high CPU throughput, low memory allocations, and rapid interactive startup.
 
 ---
 
@@ -24,7 +24,7 @@ Measured fresh-session Time-To-First-Execution (TTFX) on Julia 1.13.3 (1D3V `P=4
 
 | Metric | Before `PrecompileTools` | After `PrecompileTools` | Speedup |
 | :--- | :---: | :---: | :---: |
-| `using AMReX, LingXiaoXDG` | 3.39 s | 2.21 s | 1.5× |
+| `using AMReX, LingXiaoBoltzX` | 3.39 s | 2.21 s | 1.5× |
 | First 1D3V `Simulation` + `step!` (`P=4`) | 9.23 s | 1.08 s | **8.5×** |
 | First 2D3V `Simulation` + `step!` (`P=3`) | 6.49 s | 0.70 s | **9.3×** |
 | **Total cold-start TTFX** | **19.10 s** | **3.99 s** | **4.8×** |
@@ -44,5 +44,5 @@ print_timer(sim.timer)
 Run the included 1D3V/2D3V single-patch and multi-patch benchmark suite with:
 
 ```bash
-julia --threads=auto --project=LingXiaoXDG.jl benchmark/compare_lingxiaodg.jl
+julia --threads=auto --project=LingXiaoBoltzX.jl benchmark/compare_lingxiaoboltz.jl
 ```

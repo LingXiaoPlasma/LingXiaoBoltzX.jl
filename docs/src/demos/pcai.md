@@ -9,7 +9,7 @@ This benchmark reproduces the FLEKS `tests/pcai` electromagnetic kinetic instabi
 The full runnable script is located at `examples/demo_pcai.jl`:
 
 ```bash
-julia --threads=auto --project=LingXiaoXDG.jl examples/demo_pcai.jl
+julia --threads=auto --project=LingXiaoBoltzX.jl examples/demo_pcai.jl
 ```
 
 ```julia

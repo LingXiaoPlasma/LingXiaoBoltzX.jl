@@ -2,7 +2,7 @@ using Test
 using StaticArrays
 using LinearAlgebra
 using AMReX
-using LingXiaoXDG
+using LingXiaoBoltzX
 
 @testset "Milestone 3: Advanced Limiters (:subcell, :moment_preserving) & CFL Alleviation" begin
     @testset "Limiters: :subcell and :moment_preserving" begin

@@ -9,7 +9,7 @@ Circularly polarized shear Alfvén waves are exact non-linear solutions of ideal
 The full runnable script is located at `examples/demo_alfven_wave.jl`:
 
 ```bash
-julia --threads=auto --project=LingXiaoXDG.jl examples/demo_alfven_wave.jl
+julia --threads=auto --project=LingXiaoBoltzX.jl examples/demo_alfven_wave.jl
 ```
 
 ```julia

@@ -1,7 +1,7 @@
-# Shared helpers for LingXiaoXDG.jl runnable examples (ported from LingXiaoDG.jl)
+# Shared helpers for LingXiaoBoltzX.jl runnable examples (ported from LingXiaoBoltz.jl)
 
 using AMReX
-using LingXiaoXDG
+using LingXiaoBoltzX
 
 """
     example_steps(default::Integer) -> Int
