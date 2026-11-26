@@ -141,11 +141,25 @@ end
 
         # Signature-only precompilation for AMReX-backed high-level drivers
         # (compiles Julia methods & closures without calling AMReX.amrex_init)
+        precompile(Simulation, ())
         for (ND, P, Pv) in ((1, 4, 4), (2, 4, 4), (2, 3, 3), (3, 4, 4))
             Mx = SMatrix{P, P, Float64, P * P}
             Mv = SMatrix{Pv, Pv, Float64, Pv * Pv}
             SimT = Simulation{ND, Float64, P, Pv, Mx, Mv, Mx}
+            precompile(DGGrid{ND}, (NTuple{ND, Int}, NTuple{ND, Tuple{Float64, Float64}}, NTuple{3, Int}, NTuple{3, Tuple{Float64, Float64}}))
+            precompile(DGHybridFields, (DGGrid{ND},))
+            precompile(PhaseSpaceLevel, (Type{Float64}, DGGrid{ND}, Int))
+            precompile(
+                Core.kwcall, (
+                    NamedTuple{
+                        (:dim, :N_cells, :x_bounds, :Nv, :v_bounds, :P),
+                        Tuple{Int, NTuple{ND, Int}, NTuple{ND, Tuple{Float64, Float64}}, NTuple{3, Int}, NTuple{3, Tuple{Float64, Float64}}, Int},
+                    },
+                    Type{Simulation},
+                )
+            )
             precompile(step!, (SimT,))
+            precompile(Core.kwcall, (NamedTuple{(:dt,), Tuple{Float64}}, typeof(step!), SimT))
             precompile(ssp_rk3_hybrid_step!, (SimT, Float64))
             precompile(ssp_rk2_lowstorage_hybrid_step!, (SimT, Float64))
             precompile(compute_vlasov_dt, (SimT,))
