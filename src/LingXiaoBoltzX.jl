@@ -22,8 +22,8 @@ using JLD2: JLD2, jldsave, load
 using KernelAbstractions
 using Krylov: Krylov
 using LinearAlgebra: LinearAlgebra, I, cross, dot, norm
-using LingXiaoAMReX: AbstractAMReXGrid, MPIDistVector, build_amrcore, ensure_amrex_init,
-    n_levels, ndim_spatial, solve_cell_poisson_mlmg!, total_spatial_cells
+using LingXiaoAMReX: AbstractAMReXGrid, MPIDistVector, build_amrcore, cache_level_geometries,
+    ensure_amrex_init, n_levels, ndim_spatial, solve_cell_poisson_mlmg!, total_spatial_cells
 using LingXiaoBase: AbstractCallback, AbstractPlasmaSimulation, AbstractPlasmaSpecies,
     AbstractPlasmaUnits, LingXiaoBase, step!
 using LingXiaoBasis: GLLBasis, gll_basis, node_index_1d, node_index_2d, node_index_3d,

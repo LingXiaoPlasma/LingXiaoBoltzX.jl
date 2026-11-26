@@ -142,42 +142,45 @@ end
         # Signature-only precompilation for AMReX-backed high-level drivers
         # (compiles Julia methods & closures without calling AMReX.amrex_init)
         for (ND, P, Pv) in ((1, 4, 4), (2, 4, 4), (2, 3, 3), (3, 4, 4))
-            SimT = Simulation{ND, Float64, P, Pv}
+            Mx = SMatrix{P, P, Float64, P * P}
+            Mv = SMatrix{Pv, Pv, Float64, Pv * Pv}
+            SimT = Simulation{ND, Float64, P, Pv, Mx, Mv, Mx}
             precompile(step!, (SimT,))
             precompile(ssp_rk3_hybrid_step!, (SimT, Float64))
             precompile(ssp_rk2_lowstorage_hybrid_step!, (SimT, Float64))
             precompile(compute_vlasov_dt, (SimT,))
             precompile(compute_diagnostics, (SimT,))
+            precompile(init_maxwellian!, (SimT,))
             precompile(
                 vlasov_stage_update!, (
                     PhaseSpaceLevel{ND, Float64}, DGHybridFields{ND},
-                    GLLBasis{P, Float64, SMatrix{P, P, Float64, P * P}},
-                    GLLBasis{Pv, Float64, SMatrix{Pv, Pv, Float64, Pv * Pv}},
+                    GLLBasis{P, Float64, Mx},
+                    GLLBasis{Pv, Float64, Mv},
                     DGGrid{ND}, Float64, Float64, Float64,
                 )
             )
             precompile(
                 compute_moments!, (
                     DGHybridFields{ND}, PhaseSpaceLevel{ND, Float64},
-                    GLLBasis{Pv, Float64, SMatrix{Pv, Pv, Float64, Pv * Pv}},
+                    GLLBasis{Pv, Float64, Mv},
                     DGGrid{ND},
                 )
             )
             precompile(
                 compute_ohm_electric_field!, (
-                    DGHybridFields{ND}, GLLBasis{P, Float64, SMatrix{P, P, Float64, P * P}},
+                    DGHybridFields{ND}, GLLBasis{P, Float64, Mx},
                     DGGrid{ND}, Int,
                 )
             )
             precompile(
                 solve_fields_subcycled!, (
-                    DGHybridFields{ND}, GLLBasis{P, Float64, SMatrix{P, P, Float64, P * P}},
+                    DGHybridFields{ND}, GLLBasis{P, Float64, Mx},
                     DGGrid{ND}, Float64, Int,
                 )
             )
             precompile(
                 faraday_glm_rhs!, (
-                    DGHybridFields{ND}, GLLBasis{P, Float64, SMatrix{P, P, Float64, P * P}},
+                    DGHybridFields{ND}, GLLBasis{P, Float64, Mx},
                     DGGrid{ND}, Int,
                 )
             )
@@ -187,9 +190,11 @@ end
                 )
             )
         end
-        precompile(init_alfven_wave_1d!, (Simulation{1, Float64, 4, 4},))
-        precompile(init_alfven_wave_2d!, (Simulation{2, Float64, 4, 4},))
-        precompile(init_alfven_wave_2d!, (Simulation{2, Float64, 3, 3},))
-        precompile(init_alfven_wave_3d!, (Simulation{3, Float64, 4, 4},))
+        M4 = SMatrix{4, 4, Float64, 16}
+        M3 = SMatrix{3, 3, Float64, 9}
+        precompile(init_alfven_wave_1d!, (Simulation{1, Float64, 4, 4, M4, M4, M4},))
+        precompile(init_alfven_wave_2d!, (Simulation{2, Float64, 4, 4, M4, M4, M4},))
+        precompile(init_alfven_wave_2d!, (Simulation{2, Float64, 3, 3, M3, M3, M3},))
+        precompile(init_alfven_wave_3d!, (Simulation{3, Float64, 4, 4, M4, M4, M4},))
     end
 end

@@ -9,11 +9,11 @@ User-facing simulation container for `LingXiaoBoltzX`, bundling the AMReX-backed
 `DGGrid`, `GLLBasis`, `DGHybridFields`, per-level `PhaseSpaceLevel`s, time-stepping
 parameters, and `TimerOutput`.
 """
-mutable struct Simulation{ND, FT <: AbstractFloat, P, Pv} <: AbstractPlasmaSimulation
+mutable struct Simulation{ND, FT <: AbstractFloat, P, Pv, Mx, Mv, M64} <: AbstractPlasmaSimulation
     grid::DGGrid{ND}
-    basis_x::GLLBasis{P, FT}
-    basis_v::GLLBasis{Pv, FT}
-    basis_f64::GLLBasis{P, Float64}
+    basis_x::GLLBasis{P, FT, Mx}
+    basis_v::GLLBasis{Pv, FT, Mv}
+    basis_f64::GLLBasis{P, Float64, M64}
     fields::DGHybridFields{ND}
     phase::Vector{PhaseSpaceLevel{ND, FT}}
     t::Float64
@@ -172,7 +172,7 @@ function Simulation(;
         ]
     obs_masks = obstacle === nothing ? nothing : build_obstacle_masks(obstacle, bx_f64, grid)
 
-    return Simulation{dim, FT, P, Pv}(
+    return Simulation{dim, FT, P, Pv, typeof(bx_ft.D), typeof(bv_ft.D), typeof(bx_f64.D)}(
         grid, bx_ft, bv_ft, bx_f64, fields, phase,
         0.0, 0, 0.0, Float64(cfl), n_subcycles, stepper, field_solver, use_limiter,
         limiter_mode, Float64(r_core),

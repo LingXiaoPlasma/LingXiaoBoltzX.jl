@@ -188,25 +188,78 @@ function _sync_amr_em_fields!(sim)
     return nothing
 end
 
-function _advance_fields_half!(sim, dt_half::Float64, n_half::Int)
+@noinline function _advance_fields_half_obstacle!(sim, dt_half::Float64, n_half::Int)
     grid = sim.grid
     nlev = n_levels(grid)
-    kw = (;
-        Te = sim.Te, gamma_e = sim.gamma_e, electron_model = sim.electron_model,
-        electron_mass = sim.electron_mass, nu_en = sim.nu_en, un = sim.un,
-        eta = sim.eta, eta_h = sim.eta_h, upwind_fields = sim.upwind_fields,
-        n_floor = sim.n_floor,
-    )
-    post_ohm = (sim.obstacle !== nothing && sim.obstacle_masks !== nothing) ?
-        (l -> apply_obstacle_fields!(sim.fields, sim.obstacle, sim.obstacle_masks[l + 1], sim.basis_f64, grid, l)) :
-        nothing
+    post_ohm = l -> apply_obstacle_fields!(sim.fields, sim.obstacle, sim.obstacle_masks[l + 1], sim.basis_f64, grid, l)
+    if nlev > 1 && sim.field_solver !== :implicit_midpoint && n_half > 1
+        dt_sub = dt_half / n_half
+        for _ in 1:n_half
+            for lev in 0:(nlev - 1)
+                solve_fields_subcycled!(
+                    sim.fields, sim.basis_f64, grid, dt_sub, lev;
+                    n_sub = 1, post_ohm_fn = post_ohm,
+                    Te = sim.Te, gamma_e = sim.gamma_e, electron_model = sim.electron_model,
+                    electron_mass = sim.electron_mass, nu_en = sim.nu_en, un = sim.un,
+                    eta = sim.eta, eta_h = sim.eta_h, upwind_fields = sim.upwind_fields,
+                    n_floor = sim.n_floor,
+                )
+            end
+            _sync_amr_em_fields!(sim)
+        end
+    else
+        for lev in 0:(nlev - 1)
+            if sim.field_solver === :implicit_midpoint
+                solve_fields_implicit_midpoint!(
+                    sim.fields, sim.basis_f64, grid, dt_half, lev;
+                    Te = sim.Te, gamma_e = sim.gamma_e, electron_model = sim.electron_model,
+                    electron_mass = sim.electron_mass, nu_en = sim.nu_en, un = sim.un,
+                    eta = sim.eta, eta_h = sim.eta_h, upwind_fields = sim.upwind_fields,
+                    n_floor = sim.n_floor,
+                )
+                post_ohm(lev)
+            else
+                solve_fields_subcycled!(
+                    sim.fields, sim.basis_f64, grid, dt_half, lev;
+                    n_sub = n_half, post_ohm_fn = post_ohm,
+                    Te = sim.Te, gamma_e = sim.gamma_e, electron_model = sim.electron_model,
+                    electron_mass = sim.electron_mass, nu_en = sim.nu_en, un = sim.un,
+                    eta = sim.eta, eta_h = sim.eta_h, upwind_fields = sim.upwind_fields,
+                    n_floor = sim.n_floor,
+                )
+            end
+        end
+    end
+    for lev in 0:(nlev - 1)
+        if sim.electron_model === :pe
+            advance_electron_pressure_pe!(sim.fields, sim.basis_f64, grid, dt_half, lev; gamma_e = sim.gamma_e, n_floor = sim.n_floor)
+        elseif sim.electron_model === :cgl
+            advance_electron_pressure_cgl!(sim.fields, sim.basis_f64, grid, dt_half, lev; n_floor = sim.n_floor, isotropization_rate = sim.cgl_isotropization_rate)
+        end
+    end
+    return nothing
+end
+
+function _advance_fields_half!(sim, dt_half::Float64, n_half::Int)
+    if sim.obstacle !== nothing && sim.obstacle_masks !== nothing
+        return _advance_fields_half_obstacle!(sim, dt_half, n_half)
+    end
+    grid = sim.grid
+    nlev = n_levels(grid)
 
     if nlev > 1 && sim.field_solver !== :implicit_midpoint && n_half > 1
         # Couple coarse & fine levels between each Faraday substep so mortar ghosts stay fresh
         dt_sub = dt_half / n_half
         for _ in 1:n_half
             for lev in 0:(nlev - 1)
-                solve_fields_subcycled!(sim.fields, sim.basis_f64, grid, dt_sub, lev; n_sub = 1, post_ohm_fn = post_ohm, kw...)
+                solve_fields_subcycled!(
+                    sim.fields, sim.basis_f64, grid, dt_sub, lev;
+                    n_sub = 1, post_ohm_fn = nothing,
+                    Te = sim.Te, gamma_e = sim.gamma_e, electron_model = sim.electron_model,
+                    electron_mass = sim.electron_mass, nu_en = sim.nu_en, un = sim.un,
+                    eta = sim.eta, eta_h = sim.eta_h, upwind_fields = sim.upwind_fields,
+                    n_floor = sim.n_floor,
+                )
             end
             _sync_amr_em_fields!(sim)
         end
@@ -220,10 +273,22 @@ function _advance_fields_half!(sim, dt_half::Float64, n_half::Int)
     else
         for lev in 0:(nlev - 1)
             if sim.field_solver === :implicit_midpoint
-                solve_fields_implicit_midpoint!(sim.fields, sim.basis_f64, grid, dt_half, lev; kw...)
-                post_ohm !== nothing && post_ohm(lev)
+                solve_fields_implicit_midpoint!(
+                    sim.fields, sim.basis_f64, grid, dt_half, lev;
+                    Te = sim.Te, gamma_e = sim.gamma_e, electron_model = sim.electron_model,
+                    electron_mass = sim.electron_mass, nu_en = sim.nu_en, un = sim.un,
+                    eta = sim.eta, eta_h = sim.eta_h, upwind_fields = sim.upwind_fields,
+                    n_floor = sim.n_floor,
+                )
             else
-                solve_fields_subcycled!(sim.fields, sim.basis_f64, grid, dt_half, lev; n_sub = n_half, post_ohm_fn = post_ohm, kw...)
+                solve_fields_subcycled!(
+                    sim.fields, sim.basis_f64, grid, dt_half, lev;
+                    n_sub = n_half, post_ohm_fn = nothing,
+                    Te = sim.Te, gamma_e = sim.gamma_e, electron_model = sim.electron_model,
+                    electron_mass = sim.electron_mass, nu_en = sim.nu_en, un = sim.un,
+                    eta = sim.eta, eta_h = sim.eta_h, upwind_fields = sim.upwind_fields,
+                    n_floor = sim.n_floor,
+                )
             end
             if sim.electron_model === :pe
                 advance_electron_pressure_pe!(sim.fields, sim.basis_f64, grid, dt_half, lev; gamma_e = sim.gamma_e, n_floor = sim.n_floor)

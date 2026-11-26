@@ -559,7 +559,7 @@ function _pack_mpi_send_face_ax!(
     full = sf.full_face
     fc_to_slot = sf.fc_to_slot
 
-    Threads.@threads :static for idx in 1:n_b
+    @batch for idx in 1:n_b
         @inbounds begin
             b = blist[idx]
             ci = Int(coords[1, b]); cj = Int(coords[2, b]); ck = Int(coords[3, b])
@@ -587,7 +587,7 @@ function _unpack_mpi_recv_face!(
     ) where {FT}
     n_ov = length(dst_fc)
     nv_tot = size(buf, 6)
-    Threads.@threads :static for iv in 1:nv_tot
+    @batch for iv in 1:nv_tot
         @inbounds for slot in 1:n_ov
             fc = dst_fc[slot]
             for s in 1:nf, δ in 1:Pv, γ in 1:Pv, β in 1:Pv
@@ -671,7 +671,7 @@ function _copy_face_direct!(
         nf::Int,
     ) where {ND, AX, FT}
     n_b = length(blist)
-    Threads.@threads :static for idx in 1:n_b
+    @batch for idx in 1:n_b
         @inbounds begin
             b = blist[idx]
             ci = Int(coords[1, b]); cj = Int(coords[2, b]); ck = Int(coords[3, b])
@@ -704,8 +704,29 @@ function _copy_face_multipatch!(
         nf::Int,
     ) where {ND, AX, FT}
     n_b = length(blist)
-    Threads.@threads :static for idx in 1:n_b
-        @inbounds begin
+    if Threads.nthreads() > 1 && n_b > 1
+        Threads.@threads :static for idx in 1:n_b
+            @inbounds begin
+                b = blist[idx]
+                ci = Int(coords[1, b]); cj = Int(coords[2, b]); ck = Int(coords[3, b])
+                ti = AX == 1 ? target_ax : ci
+                tj = AX == 2 ? target_ax : cj
+                tk = AX == 3 ? target_ax : ck
+                dst = _find_local_patch(patch_list, ti, tj, tk)
+                dst === nothing && continue
+                dst_bc = dst.f_bc[dst_bc_idx]
+                iv = _v_linear(coords[4, b], coords[5, b], coords[6, b], Nv)
+                fc = _face_cell_for_axis(vax, ti, tj, tk, dst.rx, dst.ry, dst.rz)
+                for s in 1:nf
+                    sp = _vol_node_from_face(vnd, vax, face_a, s, P)
+                    for δ in 1:Pv, γ in 1:Pv, β in 1:Pv
+                        dst_bc[β, γ, δ, s, fc, iv] = f[β, γ, δ, sp, b]
+                    end
+                end
+            end
+        end
+    else
+        @inbounds for idx in 1:n_b
             b = blist[idx]
             ci = Int(coords[1, b]); cj = Int(coords[2, b]); ck = Int(coords[3, b])
             ti = AX == 1 ? target_ax : ci

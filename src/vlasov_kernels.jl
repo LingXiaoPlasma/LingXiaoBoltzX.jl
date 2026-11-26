@@ -111,8 +111,11 @@ end
     bc_xm = patch.f_bc[1]
     bc_xp = patch.f_bc[2]
     Nv = patch.Nv
+    vx_ref = SVector{Pv, FT}(ntuple(β -> dv[1] * ((ξv[β] + one(FT)) * half), Val(Pv)))
+    vy_ref = SVector{Pv, FT}(ntuple(γ -> dv[2] * ((ξv[γ] + one(FT)) * half), Val(Pv)))
+    vz_ref = SVector{Pv, FT}(ntuple(δ -> dv[3] * ((ξv[δ] + one(FT)) * half), Val(Pv)))
 
-    Threads.@threads :static for b in 1:patch.n_active
+    @batch for b in 1:patch.n_active
         @inbounds begin
             ci = Int(coords[1, b]); cj = Int(coords[2, b]); ck = Int(coords[3, b])
             ivx = Int(coords[4, b]); ivy = Int(coords[5, b]); ivz = Int(coords[6, b])
@@ -123,9 +126,9 @@ end
             n_vyp = Int(nbrs[5, b]); n_vym = Int(nbrs[6, b])
             n_vzp = Int(nbrs[7, b]); n_vzm = Int(nbrs[8, b])
 
-            vx = SVector{Pv}(ntuple(β -> vmin[1] + dv[1] * (FT(ivx - 1) + (ξv[β] + one(FT)) * half), Val(Pv)))
-            vy_v = SVector{Pv}(ntuple(γ -> vmin[2] + dv[2] * (FT(ivy - 1) + (ξv[γ] + one(FT)) * half), Val(Pv)))
-            vz_v = SVector{Pv}(ntuple(δ -> vmin[3] + dv[3] * (FT(ivz - 1) + (ξv[δ] + one(FT)) * half), Val(Pv)))
+            vx = vx_ref .+ (vmin[1] + dv[1] * FT(ivx - 1))
+            vy_v = vy_ref .+ (vmin[2] + dv[2] * FT(ivy - 1))
+            vz_v = vz_ref .+ (vmin[3] + dv[3] * FT(ivz - 1))
 
             for ax in 1:P
                 ex = FT(Ex[ci, cj, ck, ax]); ey = FT(Ey[ci, cj, ck, ax]); ez = FT(Ez[ci, cj, ck, ax])
@@ -229,8 +232,11 @@ end
     bc_ym = patch.f_bc[3]; bc_yp = patch.f_bc[4]
     rx, ry, rz = patch.rx, patch.ry, patch.rz
     Nv = patch.Nv
+    vx_ref = SVector{Pv, FT}(ntuple(β -> dv[1] * ((ξv[β] + one(FT)) * half), Val(Pv)))
+    vy_ref = SVector{Pv, FT}(ntuple(γ -> dv[2] * ((ξv[γ] + one(FT)) * half), Val(Pv)))
+    vz_ref = SVector{Pv, FT}(ntuple(δ -> dv[3] * ((ξv[δ] + one(FT)) * half), Val(Pv)))
 
-    Threads.@threads :static for b in 1:patch.n_active
+    @batch for b in 1:patch.n_active
         @inbounds begin
             ci = Int(coords[1, b]); cj = Int(coords[2, b]); ck = Int(coords[3, b])
             ivx = Int(coords[4, b]); ivy = Int(coords[5, b]); ivz = Int(coords[6, b])
@@ -244,9 +250,9 @@ end
             n_vyp = Int(nbrs[7, b]); n_vym = Int(nbrs[8, b])
             n_vzp = Int(nbrs[9, b]); n_vzm = Int(nbrs[10, b])
 
-            vx = SVector{Pv}(ntuple(β -> vmin[1] + dv[1] * (FT(ivx - 1) + (ξv[β] + one(FT)) * half), Val(Pv)))
-            vy_v = SVector{Pv}(ntuple(γ -> vmin[2] + dv[2] * (FT(ivy - 1) + (ξv[γ] + one(FT)) * half), Val(Pv)))
-            vz_v = SVector{Pv}(ntuple(δ -> vmin[3] + dv[3] * (FT(ivz - 1) + (ξv[δ] + one(FT)) * half), Val(Pv)))
+            vx = vx_ref .+ (vmin[1] + dv[1] * FT(ivx - 1))
+            vy_v = vy_ref .+ (vmin[2] + dv[2] * FT(ivy - 1))
+            vz_v = vz_ref .+ (vmin[3] + dv[3] * FT(ivz - 1))
 
             for ay in 1:P, ax in 1:P
                 sp = node_index_2d(ax, ay, P)
@@ -371,8 +377,11 @@ end
     bc_zm = patch.f_bc[5]; bc_zp = patch.f_bc[6]
     rx, ry, rz = patch.rx, patch.ry, patch.rz
     Nv = patch.Nv
+    vx_ref = SVector{Pv, FT}(ntuple(β -> dv[1] * ((ξv[β] + one(FT)) * half), Val(Pv)))
+    vy_ref = SVector{Pv, FT}(ntuple(γ -> dv[2] * ((ξv[γ] + one(FT)) * half), Val(Pv)))
+    vz_ref = SVector{Pv, FT}(ntuple(δ -> dv[3] * ((ξv[δ] + one(FT)) * half), Val(Pv)))
 
-    Threads.@threads :static for b in 1:patch.n_active
+    @batch for b in 1:patch.n_active
         @inbounds begin
             ci = Int(coords[1, b]); cj = Int(coords[2, b]); ck = Int(coords[3, b])
             ivx = Int(coords[4, b]); ivy = Int(coords[5, b]); ivz = Int(coords[6, b])
@@ -388,9 +397,9 @@ end
             n_vyp = Int(nbrs[9, b]); n_vym = Int(nbrs[10, b])
             n_vzp = Int(nbrs[11, b]); n_vzm = Int(nbrs[12, b])
 
-            vx = SVector{Pv}(ntuple(β -> vmin[1] + dv[1] * (FT(ivx - 1) + (ξv[β] + one(FT)) * half), Val(Pv)))
-            vy_v = SVector{Pv}(ntuple(γ -> vmin[2] + dv[2] * (FT(ivy - 1) + (ξv[γ] + one(FT)) * half), Val(Pv)))
-            vz_v = SVector{Pv}(ntuple(δ -> vmin[3] + dv[3] * (FT(ivz - 1) + (ξv[δ] + one(FT)) * half), Val(Pv)))
+            vx = vx_ref .+ (vmin[1] + dv[1] * FT(ivx - 1))
+            vy_v = vy_ref .+ (vmin[2] + dv[2] * FT(ivy - 1))
+            vz_v = vz_ref .+ (vmin[3] + dv[3] * FT(ivz - 1))
 
             for az in 1:P, ay in 1:P, ax in 1:P
                 sp = node_index_3d(ax, ay, az, P)
@@ -517,7 +526,7 @@ Integrate `n = ∫ f d³v` and `u = (1/max(n, n_floor)) ∫ v f d³v` from per-p
     vz_tbl = ntuple(δ -> vmin[3] + dv[3] * (ξv[δ] + 1.0) * 0.5, Val(Pv))
     dvx, dvy, dvz = dv[1], dv[2], dv[3]
 
-    Threads.@threads :static for ic in 1:n_sp_cells
+    @batch for ic in 1:n_sp_cells
         @inbounds begin
             rem0 = ic - 1
             di = rem0 % nx
@@ -688,7 +697,7 @@ function _zhang_shu_patch!(
         nn::Int,
     ) where {ND, FT, P, Pv}
     f = patch.f
-    Threads.@threads :static for b in 1:patch.n_active
+    @batch for b in 1:patch.n_active
         @inbounds begin
             sum_w = zero(FT)
             f_min = f[1, 1, 1, 1, b]
@@ -752,7 +761,7 @@ function _subcell_patch!(
         nn::Int,
     ) where {ND, FT, Pv}
     f = patch.f
-    Threads.@threads :static for b in 1:patch.n_active
+    @batch for b in 1:patch.n_active
         @inbounds begin
             has_neg = false
             for sp in 1:nn, δ in 1:Pv, γ in 1:Pv, β in 1:Pv

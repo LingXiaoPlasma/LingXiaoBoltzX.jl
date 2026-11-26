@@ -18,6 +18,7 @@ spatial GLL nodes.
 """
 mutable struct DGGrid{ND} <: AbstractAMReXGrid{ND}
     amr::AMReX.JlAmrCoreAllocated
+    geoms::Vector{AMReX.JlGeometryAllocated}
     P::Int
     Pv::Int
     n_cells::NTuple{3, Int}
@@ -115,8 +116,9 @@ function DGGrid{ND}(
     )
     dv_inv = inv.(dv)
 
+    geoms = cache_level_geometries(amr)
     return DGGrid{ND}(
-        amr, P, Pv, n_cells, plo, phi, per3, max_level, mgs,
+        amr, geoms, P, Pv, n_cells, plo, phi, per3, max_level, mgs,
         Nv, vmin, vmax, dv, dv_inv, periodic_v,
         Float64(qm), Float64(Bx0), Float64(ch), Float64(cp),
     )
