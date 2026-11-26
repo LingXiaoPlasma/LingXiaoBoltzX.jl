@@ -708,34 +708,18 @@ function average_down_dg_vlasov!(
     end
 
     if !isempty(send_bufs) || !isempty(recv_items)
-        dtype = _mpi_datatype(FT)
-        reqs = Vector{Cint}(undef, length(send_bufs) + length(recv_items))
+        reqs = AMReX.MPIRequestBuffer(length(send_bufs) + length(recv_items))
         GC.@preserve send_bufs recv_items reqs begin
             ridx = 0
             for (cg, tag, _, _, _, rbuf) in recv_items
                 ridx += 1
-                # Any source matching tag
-                ccall(
-                    (:MPI_Irecv, _LIBMPI), Cint,
-                    (Ptr{Cvoid}, Cint, Cint, Cint, Cint, Cint, Ptr{Cint}),
-                    pointer(rbuf), Cint(length(rbuf)), dtype,
-                    Cint(-2), tag, _MPI_COMM_WORLD, pointer(reqs, ridx), # MPI_ANY_SOURCE = -2 in MPICH
-                )
+                AMReX.parallel_irecv!(rbuf, AMReX.PARALLEL_ANY_SOURCE, tag, reqs, ridx)
             end
             for (cr, tag, sbuf) in send_bufs
                 ridx += 1
-                ccall(
-                    (:MPI_Isend, _LIBMPI), Cint,
-                    (Ptr{Cvoid}, Cint, Cint, Cint, Cint, Cint, Ptr{Cint}),
-                    pointer(sbuf), Cint(length(sbuf)), dtype,
-                    Cint(cr), tag, _MPI_COMM_WORLD, pointer(reqs, ridx),
-                )
+                AMReX.parallel_isend!(sbuf, cr, tag, reqs, ridx)
             end
-            ccall(
-                (:MPI_Waitall, _LIBMPI), Cint,
-                (Cint, Ptr{Cint}, Ptr{Cvoid}),
-                Cint(ridx), pointer(reqs), _MPI_STATUSES_IGNORE,
-            )
+            AMReX.parallel_waitall!(reqs, ridx)
         end
         for (cg, _, orx, ory, orz, rbuf) in recv_items
             pc = ps_coarse.patches[cg]
@@ -863,33 +847,18 @@ function prolongate_vlasov_from_coarse!(
     end
 
     if !isempty(send_bufs) || !isempty(recv_items)
-        dtype = _mpi_datatype(FT)
-        reqs = Vector{Cint}(undef, length(send_bufs) + length(recv_items))
+        reqs = AMReX.MPIRequestBuffer(length(send_bufs) + length(recv_items))
         GC.@preserve send_bufs recv_items reqs begin
             ridx = 0
             for (fg, tag, _, _, _, rbuf) in recv_items
                 ridx += 1
-                ccall(
-                    (:MPI_Irecv, _LIBMPI), Cint,
-                    (Ptr{Cvoid}, Cint, Cint, Cint, Cint, Cint, Ptr{Cint}),
-                    pointer(rbuf), Cint(length(rbuf)), dtype,
-                    Cint(-2), tag, _MPI_COMM_WORLD, pointer(reqs, ridx),
-                )
+                AMReX.parallel_irecv!(rbuf, AMReX.PARALLEL_ANY_SOURCE, tag, reqs, ridx)
             end
             for (fr, tag, sbuf) in send_bufs
                 ridx += 1
-                ccall(
-                    (:MPI_Isend, _LIBMPI), Cint,
-                    (Ptr{Cvoid}, Cint, Cint, Cint, Cint, Cint, Ptr{Cint}),
-                    pointer(sbuf), Cint(length(sbuf)), dtype,
-                    Cint(fr), tag, _MPI_COMM_WORLD, pointer(reqs, ridx),
-                )
+                AMReX.parallel_isend!(sbuf, fr, tag, reqs, ridx)
             end
-            ccall(
-                (:MPI_Waitall, _LIBMPI), Cint,
-                (Cint, Ptr{Cint}, Ptr{Cvoid}),
-                Cint(ridx), pointer(reqs), _MPI_STATUSES_IGNORE,
-            )
+            AMReX.parallel_waitall!(reqs, ridx)
         end
         for (fg, _, orx, ory, orz, rbuf) in recv_items
             pf = ps_fine.patches[fg]
@@ -1011,33 +980,18 @@ function copy_vlasov_overlap!(
     end
 
     if !isempty(send_bufs) || !isempty(recv_items)
-        dtype = _mpi_datatype(FT)
-        reqs = Vector{Cint}(undef, length(send_bufs) + length(recv_items))
+        reqs = AMReX.MPIRequestBuffer(length(send_bufs) + length(recv_items))
         GC.@preserve send_bufs recv_items reqs begin
             ridx = 0
             for (ng, tag, _, _, _, rbuf) in recv_items
                 ridx += 1
-                ccall(
-                    (:MPI_Irecv, _LIBMPI), Cint,
-                    (Ptr{Cvoid}, Cint, Cint, Cint, Cint, Cint, Ptr{Cint}),
-                    pointer(rbuf), Cint(length(rbuf)), dtype,
-                    Cint(-2), tag, _MPI_COMM_WORLD, pointer(reqs, ridx),
-                )
+                AMReX.parallel_irecv!(rbuf, AMReX.PARALLEL_ANY_SOURCE, tag, reqs, ridx)
             end
             for (nrank, tag, sbuf) in send_bufs
                 ridx += 1
-                ccall(
-                    (:MPI_Isend, _LIBMPI), Cint,
-                    (Ptr{Cvoid}, Cint, Cint, Cint, Cint, Cint, Ptr{Cint}),
-                    pointer(sbuf), Cint(length(sbuf)), dtype,
-                    Cint(nrank), tag, _MPI_COMM_WORLD, pointer(reqs, ridx),
-                )
+                AMReX.parallel_isend!(sbuf, nrank, tag, reqs, ridx)
             end
-            ccall(
-                (:MPI_Waitall, _LIBMPI), Cint,
-                (Cint, Ptr{Cint}, Ptr{Cvoid}),
-                Cint(ridx), pointer(reqs), _MPI_STATUSES_IGNORE,
-            )
+            AMReX.parallel_waitall!(reqs, ridx)
         end
         for (ng, _, orx, ory, orz, rbuf) in recv_items
             pn = ps_new.patches[ng]
@@ -1320,33 +1274,18 @@ function fill_coarse_fine_mortar_vlasov!(
     end
 
     if !isempty(send_bufs) || !isempty(recv_items)
-        dtype = _mpi_datatype(FT)
-        reqs = Vector{Cint}(undef, length(send_bufs) + length(recv_items))
+        reqs = AMReX.MPIRequestBuffer(length(send_bufs) + length(recv_items))
         GC.@preserve send_bufs recv_items reqs begin
             ridx = 0
             for (_, _, _, tag, _, rbuf) in recv_items
                 ridx += 1
-                ccall(
-                    (:MPI_Irecv, _LIBMPI), Cint,
-                    (Ptr{Cvoid}, Cint, Cint, Cint, Cint, Cint, Ptr{Cint}),
-                    pointer(rbuf), Cint(length(rbuf)), dtype,
-                    Cint(-2), tag, _MPI_COMM_WORLD, pointer(reqs, ridx),
-                )
+                AMReX.parallel_irecv!(rbuf, AMReX.PARALLEL_ANY_SOURCE, tag, reqs, ridx)
             end
             for (fr, tag, sbuf) in send_bufs
                 ridx += 1
-                ccall(
-                    (:MPI_Isend, _LIBMPI), Cint,
-                    (Ptr{Cvoid}, Cint, Cint, Cint, Cint, Cint, Ptr{Cint}),
-                    pointer(sbuf), Cint(length(sbuf)), dtype,
-                    Cint(fr), tag, _MPI_COMM_WORLD, pointer(reqs, ridx),
-                )
+                AMReX.parallel_isend!(sbuf, fr, tag, reqs, ridx)
             end
-            ccall(
-                (:MPI_Waitall, _LIBMPI), Cint,
-                (Cint, Ptr{Cint}, Ptr{Cvoid}),
-                Cint(ridx), pointer(reqs), _MPI_STATUSES_IGNORE,
-            )
+            AMReX.parallel_waitall!(reqs, ridx)
         end
         for (fg, bc_idx, _, _, cell_info, rbuf) in recv_items
             pf = ps_fine.patches[fg]
@@ -1720,33 +1659,18 @@ function reflux_coarse_fine_vlasov!(
     end
 
     if !isempty(send_bufs) || !isempty(recv_items)
-        dtype = _mpi_datatype(FT)
-        reqs = Vector{Cint}(undef, length(send_bufs) + length(recv_items))
+        reqs = AMReX.MPIRequestBuffer(length(send_bufs) + length(recv_items))
         GC.@preserve send_bufs recv_items reqs begin
             ridx = 0
             for (_, _, _, tag, _, rbuf) in recv_items
                 ridx += 1
-                ccall(
-                    (:MPI_Irecv, _LIBMPI), Cint,
-                    (Ptr{Cvoid}, Cint, Cint, Cint, Cint, Cint, Ptr{Cint}),
-                    pointer(rbuf), Cint(length(rbuf)), dtype,
-                    Cint(-2), tag, _MPI_COMM_WORLD, pointer(reqs, ridx),
-                )
+                AMReX.parallel_irecv!(rbuf, AMReX.PARALLEL_ANY_SOURCE, tag, reqs, ridx)
             end
             for (cr, tag, sbuf) in send_bufs
                 ridx += 1
-                ccall(
-                    (:MPI_Isend, _LIBMPI), Cint,
-                    (Ptr{Cvoid}, Cint, Cint, Cint, Cint, Cint, Ptr{Cint}),
-                    pointer(sbuf), Cint(length(sbuf)), dtype,
-                    Cint(cr), tag, _MPI_COMM_WORLD, pointer(reqs, ridx),
-                )
+                AMReX.parallel_isend!(sbuf, cr, tag, reqs, ridx)
             end
-            ccall(
-                (:MPI_Waitall, _LIBMPI), Cint,
-                (Cint, Ptr{Cint}, Ptr{Cvoid}),
-                Cint(ridx), pointer(reqs), _MPI_STATUSES_IGNORE,
-            )
+            AMReX.parallel_waitall!(reqs, ridx)
         end
         for (cg, ax, side, _, unique_c, rbuf) in recv_items
             vax = ax == 1 ? Val(1) : (ax == 2 ? Val(2) : Val(3))
@@ -2316,33 +2240,18 @@ function _accumulate_subcycle_vlasov_flux!(
     end
 
     if !isempty(send_bufs) || !isempty(recv_items)
-        dtype = _mpi_datatype(FT)
-        reqs = Vector{Cint}(undef, length(send_bufs) + length(recv_items))
+        reqs = AMReX.MPIRequestBuffer(length(send_bufs) + length(recv_items))
         GC.@preserve send_bufs recv_items reqs begin
             ridx = 0
             for (_, _, _, tag, _, rbuf) in recv_items
                 ridx += 1
-                ccall(
-                    (:MPI_Irecv, _LIBMPI), Cint,
-                    (Ptr{Cvoid}, Cint, Cint, Cint, Cint, Cint, Ptr{Cint}),
-                    pointer(rbuf), Cint(length(rbuf)), dtype,
-                    Cint(-2), tag, _MPI_COMM_WORLD, pointer(reqs, ridx),
-                )
+                AMReX.parallel_irecv!(rbuf, AMReX.PARALLEL_ANY_SOURCE, tag, reqs, ridx)
             end
             for (cr, tag, sbuf) in send_bufs
                 ridx += 1
-                ccall(
-                    (:MPI_Isend, _LIBMPI), Cint,
-                    (Ptr{Cvoid}, Cint, Cint, Cint, Cint, Cint, Ptr{Cint}),
-                    pointer(sbuf), Cint(length(sbuf)), dtype,
-                    Cint(cr), tag, _MPI_COMM_WORLD, pointer(reqs, ridx),
-                )
+                AMReX.parallel_isend!(sbuf, cr, tag, reqs, ridx)
             end
-            ccall(
-                (:MPI_Waitall, _LIBMPI), Cint,
-                (Cint, Ptr{Cint}, Ptr{Cvoid}),
-                Cint(ridx), pointer(reqs), _MPI_STATUSES_IGNORE,
-            )
+            AMReX.parallel_waitall!(reqs, ridx)
         end
         for (cg, ax, side, _, unique_c, rbuf) in recv_items
             key = (cg, ax, side)
@@ -2632,7 +2541,7 @@ magnitude `|J| = |∇ × B|` meets or exceeds `threshold` (or `threshold * max_g
 when `relative = true`, MPI-safe).
 """
 function tag_by_current!(
-        sim, lev::Int, tags::AMReX.JlTagBoxArray;
+        sim, lev::Int, tags::Union{AMReX.JlTagBoxArray, AMReX.TagBoxArrayHandle};
         threshold::Real, relative::Bool = false,
     )
     grid = sim.grid
@@ -2681,7 +2590,7 @@ Tag level-`lev` cells for AMR refinement where the normalized density gradient
 when `relative = true`, MPI-safe).
 """
 function tag_by_density_gradient!(
-        sim, lev::Int, tags::AMReX.JlTagBoxArray;
+        sim, lev::Int, tags::Union{AMReX.JlTagBoxArray, AMReX.TagBoxArrayHandle};
         threshold::Real, relative::Bool = false,
     )
     grid = sim.grid
@@ -2774,7 +2683,7 @@ Persson–Peraire DG spectral modal-decay sensor: computes the fraction of eleme
 (e.g. `:n`, `:By`, `:Bz`, `:Bx`, `:Pe`) and tags cells where `η_e >= threshold`.
 """
 function tag_by_modal_sensor!(
-        sim, lev::Int, tags::AMReX.JlTagBoxArray;
+        sim, lev::Int, tags::Union{AMReX.JlTagBoxArray, AMReX.TagBoxArrayHandle};
         field::Symbol = :n, threshold::Real = 1.0e-2,
     )
     grid = sim.grid

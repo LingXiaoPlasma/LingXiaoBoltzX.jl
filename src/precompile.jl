@@ -37,7 +37,12 @@ function _precompile_dim(::Val{ND}, ::Val{P}, ::Val{Pv}) where {ND, P, Pv}
     rgy = ND >= 2 ? (-1:1) : (0:0)
     rgz = ND >= 3 ? (-1:1) : (0:0)
 
-    mk_arr(val = 0.0) = OffsetArray(fill(val, nx_g, ny_g, nz_g, nn), rgx, rgy, rgz, 1:nn)
+    bufs = Vector{Vector{Float64}}()
+    function mk_arr(val = 0.0)
+        b = fill(FT(val), nx_g * ny_g * nz_g * nn)
+        push!(bufs, b)
+        return AMReX.Array4View{FT}(pointer(b), (first(rgx), first(rgy), first(rgz)), (nx_g, ny_g, nz_g, nn))
+    end
     ex = mk_arr(0.01); ey = mk_arr(-0.01); ez = mk_arr(0.0)
     bx_a = mk_arr(1.0); by_a = mk_arr(0.1); bz_a = mk_arr(-0.1)
     n_a = mk_arr(1.0); ux_a = mk_arr(0.0); uy_a = mk_arr(0.0); uz_a = mk_arr(0.0)
@@ -49,32 +54,34 @@ function _precompile_dim(::Val{ND}, ::Val{P}, ::Val{Pv}) where {ND, P, Pv}
     dv = SVector{3, FT}(4.0, 4.0, 4.0)
     dv_inv = inv.(dv)
 
-    # 1. Fused Vlasov DG stage update
-    _vlasov_patch_stage!(
-        patch.rhs, patch.f, patch.f0, 0.0, 1.0, 0.01,
-        ex, ey, ez, bx_a, by_a, bz_a,
-        patch, bx, bv, inv_dx, vmin, dv, dv_inv, 1.0,
-        Val(ND), Val(P), Val(Pv), nothing,
-    )
+    GC.@preserve bufs begin
+        # 1. Fused Vlasov DG stage update
+        _vlasov_patch_stage!(
+            patch.rhs, patch.f, patch.f0, 0.0, 1.0, 0.01,
+            ex, ey, ez, bx_a, by_a, bz_a,
+            patch, bx, bv, inv_dx, vmin, dv, dv_inv, 1.0,
+            Val(ND), Val(P), Val(Pv), nothing,
+        )
 
-    # 2. Dense velocity-moment reduction
-    _compute_moments_dense_patch!(
-        n_a, ux_a, uy_a, uz_a,
-        patch, bv.ξ, bv.w, vmin, dv, 8.0, 1.0e-4, nn, Val(Pv),
-    )
+        # 2. Dense velocity-moment reduction
+        _compute_moments_dense_patch!(
+            n_a, ux_a, uy_a, uz_a,
+            patch, bv.ξ, bv.w, vmin, dv, 8.0, 1.0e-4, nn, Val(Pv),
+        )
 
-    # 3. SBP-SAT spatial derivatives along every active axis
-    for ax in 1:ND
-        _sbp_fab_loop!(du_a, by_a, rx, ry, rz, bx.D, bx.w_inv[1], bx.w_inv[P], 2.0, Val(ND), Val(ax), Val(P))
+        # 3. SBP-SAT spatial derivatives along every active axis
+        for ax in 1:ND
+            _sbp_fab_loop!(du_a, by_a, rx, ry, rz, bx.D, bx.w_inv[1], bx.w_inv[P], 2.0, Val(ND), Val(ax), Val(P))
+        end
+
+        # 4. Generalized Ohm's Law FAB loop
+        _ohm_fab_loop!(
+            ex, ey, ez, bx_a, by_a, bz_a, bx_a, by_a, bz_a,
+            n_a, ux_a, uy_a, uz_a, jx_a, jy_a, jz_a,
+            du_a, du_a, du_a, rx, ry, rz, nn,
+            1.0e-4, 0.01, 0.0, 0.0, 0.0, 0.0, false, false,
+        )
     end
-
-    # 4. Generalized Ohm's Law FAB loop
-    _ohm_fab_loop!(
-        ex, ey, ez, bx_a, by_a, bz_a, bx_a, by_a, bz_a,
-        n_a, ux_a, uy_a, uz_a, jx_a, jy_a, jz_a,
-        du_a, du_a, du_a, rx, ry, rz, nn,
-        1.0e-4, 0.01, 0.0, 0.0, 0.0, 0.0, false, false,
-    )
 
     # 5. Positivity limiters (trigger negative-node branch as well)
     patch.f[1, 1, 1, 1, 1] = -0.05

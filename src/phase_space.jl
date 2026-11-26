@@ -209,16 +209,6 @@ function create_phase_patch(
     return patch
 end
 
-# Direct MPICH ABI constants (matching AMReX_jll's bundled MPICH_jll)
-const _LIBMPI = AMReX.AMReX_jll.MPICH_jll.libmpi
-const _MPI_COMM_WORLD = Cint(0x44000000)
-const _MPI_DOUBLE     = Cint(0x4c00080b)
-const _MPI_FLOAT      = Cint(0x4c00040a)
-const _MPI_STATUSES_IGNORE = Ptr{Cvoid}(1)
-
-@inline _mpi_datatype(::Type{Float64}) = _MPI_DOUBLE
-@inline _mpi_datatype(::Type{Float32}) = _MPI_FLOAT
-
 struct MPISendFace{FT <: AbstractFloat}
     src_gid::Int
     peer_rank::Cint
@@ -245,7 +235,7 @@ end
 struct MPIGhostPlan{FT <: AbstractFloat}
     sends::Vector{MPISendFace{FT}}
     recvs::Vector{MPIRecvFace{FT}}
-    reqs::Vector{Cint}
+    reqs::AMReX.MPIRequestBuffer
 end
 
 """
@@ -379,7 +369,7 @@ function _build_mpi_ghost_plan(
         end
     end
 
-    reqs = Vector{Cint}(undef, length(sends) + length(recvs))
+    reqs = AMReX.MPIRequestBuffer(length(sends) + length(recvs))
     return MPIGhostPlan{FT}(sends, recvs, reqs)
 end
 
@@ -472,8 +462,7 @@ function exchange_vlasov_ghosts!(
     # 2. Pack remote send buffers in parallel and post non-blocking MPI_Isend
     # 3. Overlap intra-rank local + periodic + outflow face copies while MPI messages are in flight
     # 4. MPI_Waitall + unpack any partial-face recvs
-    dtype = _mpi_datatype(FT)
-    reqs = plan.reqs
+    reqs = AMReX.ensure_requests!(plan.reqs, length(plan.recvs) + length(plan.sends))
     sends = plan.sends
     recvs = plan.recvs
     patches = ps.patches
@@ -492,21 +481,16 @@ function exchange_vlasov_ghosts!(
 
     GC.@preserve sends recvs reqs patch_list begin
         req_idx = 0
-        # 1. Post all MPI_Irecv
+        # 1. Post all non-blocking receives
         for rf in recvs
             req_idx += 1
             dst_patch = patches[rf.dst_gid]
             bc_idx = 2 * (rf.ax - 1) + rf.dst_side
             rbuf = rf.direct ? dst_patch.f_bc[bc_idx] : rf.buf
-            ccall(
-                (:MPI_Irecv, _LIBMPI), Cint,
-                (Ptr{Cvoid}, Cint, Cint, Cint, Cint, Cint, Ptr{Cint}),
-                pointer(rbuf), Cint(length(rbuf)), dtype,
-                rf.peer_rank, rf.tag, _MPI_COMM_WORLD, pointer(reqs, req_idx),
-            )
+            AMReX.parallel_irecv!(rbuf, rf.peer_rank, rf.tag, reqs, req_idx)
         end
 
-        # 2. Pack each send face in parallel and post MPI_Isend
+        # 2. Pack each send face in parallel and post non-blocking sends
         for sf in sends
             req_idx += 1
             src_patch = patches[sf.src_gid]
@@ -514,25 +498,14 @@ function exchange_vlasov_ghosts!(
                 fill!(sf.buf, zero(FT))
             end
             _pack_mpi_send_face!(sf, src_patch, Val(ND), P, Pv, nf)
-            ccall(
-                (:MPI_Isend, _LIBMPI), Cint,
-                (Ptr{Cvoid}, Cint, Cint, Cint, Cint, Cint, Ptr{Cint}),
-                pointer(sf.buf), Cint(length(sf.buf)), dtype,
-                sf.peer_rank, sf.tag, _MPI_COMM_WORLD, pointer(reqs, req_idx),
-            )
+            AMReX.parallel_isend!(sf.buf, sf.peer_rank, sf.tag, reqs, req_idx)
         end
 
         # 3. Overlap intra-rank local copies while MPI transfers are in flight
         _exchange_vlasov_ghosts_local!(ps, grid, Val(ND), P, Pv, nf, dom_lo, dom_hi, bc_type, false)
 
         # 4. Complete all MPI transfers
-        if req_idx > 0
-            ccall(
-                (:MPI_Waitall, _LIBMPI), Cint,
-                (Cint, Ptr{Cint}, Ptr{Cvoid}),
-                Cint(req_idx), pointer(reqs), _MPI_STATUSES_IGNORE,
-            )
-        end
+        AMReX.parallel_waitall!(reqs, req_idx)
     end
 
     # 5. Unpack any non-direct (partial face overlap) recvs
