@@ -106,16 +106,110 @@ using LingXiaoBoltzX
         @test isfinite(compute_diagnostics(sim_ms).mass)
     end
 
-    @testset "3D Magnetosphere-Ionosphere Coupling (IonosphereCoupler)" begin
-        iono = IonosphereCoupler(; center = (5.0, 5.0, 5.0), R_inner = 2.0, R_iono = 1.0, conductance = SolarEUVConductance(), n_theta = 8, n_phi = 16)
+    @testset "3D Magnetosphere-Ionosphere Coupling (LingXiaoIonosphere)" begin
+        # 1. Option validation
+        @test_throws ArgumentError IonosphereCoupler(IonosphereConfig(; n_theta_hem = 17, r_ib = 2.0, r_iono = 1.0); r_ib = 0.0)
+        @test_throws ArgumentError Simulation(;
+            dim = 2, N_cells = (4, 4), x_bounds = ((0.0, 4.0), (0.0, 4.0)),
+            Nv = (2, 2, 2), P = 2,
+            ionosphere = IonosphereConfig(; center = (2.0, 2.0, 0.0), r_ib = 1.0, r_iono = 0.5, dipole_moment = (0.0, 0.0, -5.0)),
+        )
+
+        # 2. PDE sign, 1/Sigma_P scaling, Hall rotation, E . B0 == 0, and multi-step step! stability
+        dip = DipoleField(; center = (5.0, 5.0, 5.0), moment = (0.0, 0.0, -5.0), core_radius = 0.5)
+        cfg_ped = IonosphereConfig(;
+            center = (5.0, 5.0, 5.0), r_ib = 1.6, r_iono = 0.9, r_fac = 2.0,
+            dipole_moment = (0.0, 0.0, -5.0), n_theta_hem = 17, n_phi = 32,
+            conductance = UniformConductance(5.0, 0.0),
+        )
+        cfg_ped2 = IonosphereConfig(;
+            center = (5.0, 5.0, 5.0), r_ib = 1.6, r_iono = 0.9, r_fac = 2.0,
+            dipole_moment = (0.0, 0.0, -5.0), n_theta_hem = 17, n_phi = 32,
+            conductance = UniformConductance(25.0, 0.0),
+        )
+        cfg_hall = IonosphereConfig(;
+            center = (5.0, 5.0, 5.0), r_ib = 1.6, r_iono = 0.9, r_fac = 2.0,
+            dipole_moment = (0.0, 0.0, -5.0), n_theta_hem = 17, n_phi = 32,
+            conductance = UniformConductance(5.0, 10.0),
+        )
+
         sim3 = Simulation(;
             dim = 3, N_cells = (4, 4, 4), x_bounds = ((0.0, 10.0), (0.0, 10.0), (0.0, 10.0)),
             Nv = (2, 2, 2), v_bounds = ((-2.0, 2.0), (-2.0, 2.0), (-2.0, 2.0)),
-            P = 2, Pv = 2, ionosphere = iono,
+            P = 3, Pv = 2, periodic = (false, false, false),
+            background_field = dip, ionosphere = cfg_ped,
         )
-        init_alfven_wave_3d!(sim3; dB = 0.1, vth = 0.5)
-        update_ionosphere!(iono, sim3.fields, sim3.basis_f64, sim3.grid, 0.0, 0)
-        apply_ionosphere_fields_3d!(sim3.fields, iono, sim3.basis_f64, sim3.grid, 0)
-        @test isfinite(cross_polar_cap_potential(iono)) && cross_polar_cap_potential(iono) >= 0.0
+        # Seed Region-1-like magnetic twist B1x = -0.25 * cos(0.7 * (y - 5.0)) * env (downward at +y Dawn -> Phi > 0, upward at -y Dusk -> Phi < 0)
+        init_maxwellian!(
+            sim3;
+            u_fn = (x, y, z) -> (0.1, 0.0, 0.0),
+            B_fn = (x, y, z) -> begin
+                dxp, dyp = x - 5.0, y - 5.0
+                env = exp(-0.12 * (dxp^2 + dyp^2))
+                return (-0.25 * cos(0.7 * dyp) * env, 0.0, -0.1)
+            end,
+            vth = 0.5,
+        )
+
+        iono1 = sim3.ionosphere
+        iono2 = IonosphereCoupler(cfg_ped2)
+        ionoH = IonosphereCoupler(cfg_hall)
+        update_ionosphere!(iono1, sim3.fields, sim3.basis_f64, sim3.grid, 0.0)
+        update_ionosphere!(iono2, sim3.fields, sim3.basis_f64, sim3.grid, 0.0)
+        update_ionosphere!(ionoH, sim3.fields, sim3.basis_f64, sim3.grid, 0.0)
+
+        sol1 = iono1.solver
+        j_dawn = 1 + sol1.n_phi ÷ 4         # phi = pi/2 (+y Dawn)
+        j_dusk = 1 + 3 * (sol1.n_phi ÷ 4)   # phi = 3pi/2 (-y Dusk)
+        @test sum(@view sol1.phi_solved[1:(sol1.i_max_N), j_dawn]) > 0.0
+        @test sum(@view sol1.phi_solved[1:(sol1.i_max_N), j_dusk]) < 0.0
+
+        # 1 / Sigma_P scaling check
+        cp1 = cross_polar_cap_potential(iono1)
+        cp2 = cross_polar_cap_potential(iono2)
+        @test cp1.north > 0.0 && cp1.south > 0.0
+        @test isapprox(cp1.north / cp2.north, 5.0; rtol = 1.0e-5)
+
+        # Hall rotation shifts azimuthal phase vs Pedersen-only
+        @test maximum(abs, ionoH.solver.phi_solved .- sol1.phi_solved) > 1.0e-4
+
+        # Apply fields to 3D MultiFab and verify E . B0 == 0 on interior nodes where r_core < r < r_ib
+        apply_ionosphere_fields_3d!(sim3.fields, iono1, sim3.basis_f64, sim3.grid, 0)
+        geom = AMReX.geometry(sim3.grid, 0)
+        plo = AMReX.prob_lo_tuple(geom)
+        dxs = AMReX.cell_sizes(geom)
+        max_orth = 0.0
+        n_checked = 0
+        AMReX.each_fab(sim3.fields.Ex[1]) do mfi, vbx, ex_a
+            ey_a = AMReX.array4(sim3.fields.Ey[1], mfi)
+            ez_a = AMReX.array4(sim3.fields.Ez[1], mfi)
+            b0x_a = AMReX.array4(sim3.fields.B0x[1], mfi)
+            b0y_a = AMReX.array4(sim3.fields.B0y[1], mfi)
+            b0z_a = AMReX.array4(sim3.fields.B0z[1], mfi)
+            rx, ry, rz = AMReX.bounds(vbx)
+            for k in rz, j in ry, i in rx, sp in 1:(3^3)
+                x, y, z = LingXiaoBoltzX._spatial_coords_of_node(i, j, k, sp, 3, sim3.basis_f64.ξ, plo, dxs, Val(3))
+                r = hypot(x - 5.0, y - 5.0, z - 5.0)
+                if iono1.r_core < r < iono1.r_ib
+                    e_n = hypot(ex_a[i, j, k, sp], ey_a[i, j, k, sp], ez_a[i, j, k, sp])
+                    b_n = hypot(b0x_a[i, j, k, sp], b0y_a[i, j, k, sp], b0z_a[i, j, k, sp])
+                    if e_n > 1.0e-12 && b_n > 1.0e-12
+                        dot_eb = abs(ex_a[i, j, k, sp] * b0x_a[i, j, k, sp] + ey_a[i, j, k, sp] * b0y_a[i, j, k, sp] + ez_a[i, j, k, sp] * b0z_a[i, j, k, sp])
+                        max_orth = max(max_orth, dot_eb / (e_n * b_n))
+                        n_checked += 1
+                    end
+                end
+            end
+        end
+        @test n_checked > 0
+        @test max_orth < 1.0e-12
+
+        # Multi-step step! stability with Faraday subcycle coupling
+        for _ in 1:3
+            step!(sim3; dt = 0.005)
+        end
+        @test sim3.step == 3
+        @test isfinite(compute_diagnostics(sim3).mass)
+        @test isfinite(cross_polar_cap_potential(iono1).north)
     end
 end

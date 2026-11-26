@@ -115,8 +115,13 @@ function _apply_physics_hooks_after_vlasov!(sim, dt_f::Float64)
         end
     end
     if sim.ionosphere !== nothing && ndim_spatial(grid) == 3
-        update_ionosphere!(sim.ionosphere, sim.fields, sim.basis_f64, grid, sim.t, 0)
-        apply_ionosphere_fields_3d!(sim.fields, sim.ionosphere, sim.basis_f64, grid, 0)
+        if !sim.ionosphere.initialized || (sim.ionosphere.step_counter % sim.ionosphere.couple_every == 0)
+            update_ionosphere!(sim.ionosphere, sim.fields, sim.basis_f64, grid, sim.t)
+        end
+        sim.ionosphere.step_counter += 1
+        for lev in 0:(nlev - 1)
+            apply_ionosphere_fields_3d!(sim.fields, sim.ionosphere, sim.basis_f64, grid, lev)
+        end
     end
     if sim.bcs !== nothing
         for lev in 0:(nlev - 1)
@@ -246,6 +251,14 @@ function _advance_fields_half!(sim, dt_half::Float64, n_half::Int)
     end
     grid = sim.grid
     nlev = n_levels(grid)
+    post_ohm = if sim.ionosphere !== nothing && ndim_spatial(grid) == 3
+        if !sim.ionosphere.initialized
+            update_ionosphere!(sim.ionosphere, sim.fields, sim.basis_f64, grid, sim.t)
+        end
+        l -> apply_ionosphere_fields_3d!(sim.fields, sim.ionosphere, sim.basis_f64, grid, l)
+    else
+        nothing
+    end
 
     if nlev > 1 && sim.field_solver !== :implicit_midpoint && n_half > 1
         # Couple coarse & fine levels between each Faraday substep so mortar ghosts stay fresh
@@ -254,7 +267,7 @@ function _advance_fields_half!(sim, dt_half::Float64, n_half::Int)
             for lev in 0:(nlev - 1)
                 solve_fields_subcycled!(
                     sim.fields, sim.basis_f64, grid, dt_sub, lev;
-                    n_sub = 1, post_ohm_fn = nothing,
+                    n_sub = 1, post_ohm_fn = post_ohm,
                     Te = sim.Te, gamma_e = sim.gamma_e, electron_model = sim.electron_model,
                     electron_mass = sim.electron_mass, nu_en = sim.nu_en, un = sim.un,
                     eta = sim.eta, eta_h = sim.eta_h, upwind_fields = sim.upwind_fields,
@@ -280,10 +293,11 @@ function _advance_fields_half!(sim, dt_half::Float64, n_half::Int)
                     eta = sim.eta, eta_h = sim.eta_h, upwind_fields = sim.upwind_fields,
                     n_floor = sim.n_floor,
                 )
+                post_ohm !== nothing && post_ohm(lev)
             else
                 solve_fields_subcycled!(
                     sim.fields, sim.basis_f64, grid, dt_half, lev;
-                    n_sub = n_half, post_ohm_fn = nothing,
+                    n_sub = n_half, post_ohm_fn = post_ohm,
                     Te = sim.Te, gamma_e = sim.gamma_e, electron_model = sim.electron_model,
                     electron_mass = sim.electron_mass, nu_en = sim.nu_en, un = sim.un,
                     eta = sim.eta, eta_h = sim.eta_h, upwind_fields = sim.upwind_fields,

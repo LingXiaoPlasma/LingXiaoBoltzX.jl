@@ -82,8 +82,12 @@ export AbstractCollisionOperator, BGKCollisionOperator, bgk_collision_step!,
     CoulombCollisionOperator, coulomb_collision_step!,
     ExosphereProfile, exosphere_profile, IonNeutralSource, ion_source_step!
 export IonSpecies, Proton, Alpha, Oxygen, MultiSpeciesState, compute_multispecies_moments!
-export AbstractConductanceModel, UniformConductance, SolarEUVConductance, CustomConductance,
-    IonosphereCoupler, update_ionosphere!, apply_ionosphere_fields_3d!, cross_polar_cap_potential
+export AbstractConductanceModel, UniformConductance, SolarEUVConductance,
+    MoenBrekkeEUVConductance, AuroralConductance, CustomConductance,
+    IonosphereConfig, IonosphereSolver, IonosphereCoupler,
+    update_ionosphere!, apply_ionosphere_fields_3d!,
+    solve_ionosphere!, reset_ionosphere!, ionosphere_field_view,
+    eval_ionosphere_E, eval_ionosphere_u_exb, dipole_B0, cross_polar_cap_potential
 export electron_mobility_tensor, initialize_electron_pressure!,
     advance_electron_pressure_pe!, advance_electron_pressure_cgl!,
     cgl_pressure_divergence!, apply_inertial_screening!

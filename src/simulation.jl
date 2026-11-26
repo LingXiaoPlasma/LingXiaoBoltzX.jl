@@ -109,7 +109,7 @@ function Simulation(;
         obstacle::Union{Nothing, AbstractObstacle} = nothing,
         collisions::Union{Nothing, AbstractCollisionOperator} = nothing,
         ion_source::Union{Nothing, IonNeutralSource} = nothing,
-        ionosphere::Union{Nothing, IonosphereCoupler} = nothing,
+        ionosphere::Union{Nothing, IonosphereConfig, IonosphereCoupler} = nothing,
         species::Union{Nothing, Vector{IonSpecies}} = nothing,
         sparse::Bool = false,
         adapt_sparse::Bool = false,
@@ -171,6 +171,11 @@ function Simulation(;
             for lev in 0:(nlev - 1)
         ]
     obs_masks = obstacle === nothing ? nothing : build_obstacle_masks(obstacle, bx_f64, grid)
+    ionosphere_eff = ionosphere isa IonosphereConfig ? IonosphereCoupler(ionosphere) : ionosphere
+    if ionosphere_eff !== nothing
+        dim == 3 || throw(ArgumentError("Ionosphere coupling requires dim = 3"))
+        obstacle === nothing || throw(ArgumentError("Cannot specify both `obstacle` and `ionosphere` simultaneously"))
+    end
 
     return Simulation{dim, FT, P, Pv, typeof(bx_ft.D), typeof(bv_ft.D), typeof(bx_f64.D)}(
         grid, bx_ft, bv_ft, bx_f64, fields, phase,
@@ -181,7 +186,7 @@ function Simulation(;
         (Float64(E0[1]), Float64(E0[2]), Float64(E0[3])), Float64(cgl_isotropization_rate),
         Float64(eta), Float64(eta_h), upwind_fields, Float64(n_floor), Float64(n_bg),
         poisson_method, bc_type, bcs, obstacle, obs_masks, collisions, ion_source,
-        ionosphere, ms_state, sparse, adapt_sparse, Float64(f_spawn), Float64(f_prune),
+        ionosphere_eff, ms_state, sparse, adapt_sparse, Float64(f_spawn), Float64(f_prune),
         chunk_v, amr_subcycle, TimerOutput(),
     )
 end
