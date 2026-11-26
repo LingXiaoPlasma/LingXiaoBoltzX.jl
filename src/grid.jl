@@ -16,7 +16,7 @@ In AMReX (compiled with `SPACEDIM = 3`):
 Each AMReX cell `(i, j, k)` represents one DG spectral element containing `P^ND`
 spatial GLL nodes.
 """
-mutable struct DGGrid{ND}
+mutable struct DGGrid{ND} <: AbstractAMReXGrid{ND}
     amr::AMReX.JlAmrCoreAllocated
     P::Int
     Pv::Int
@@ -36,13 +36,6 @@ mutable struct DGGrid{ND}
     Bx0::Float64     # Guide field for 1D3V (constant Bx)
     ch::Float64      # Dedner GLM wave speed (2D3V/3D3V)
     cp::Float64      # Dedner GLM parabolic damping parameter
-end
-
-function _ensure_amrex_init()
-    if !AMReX.amrex_initialized()
-        AMReX.amrex_init(false)
-    end
-    return nothing
 end
 
 function DGGrid{ND}(
@@ -65,7 +58,7 @@ function DGGrid{ND}(
     1 <= ND <= 3 || throw(ArgumentError("Spatial dimension ND must be 1, 2, or 3, got $ND"))
     P >= 2 || throw(ArgumentError("P must be >= 2, got $P"))
     Pv >= 2 || throw(ArgumentError("Pv must be >= 2, got $Pv"))
-    _ensure_amrex_init()
+    ensure_amrex_init()
 
     n_cells = (
         n_spatial[1],
@@ -102,24 +95,16 @@ function DGGrid{ND}(
         )
     end
 
-    bfx = min(4, max(1, gcd(n_cells[1], 4)))
-    bfy = ND >= 2 ? min(4, max(1, gcd(n_cells[2], 4))) : 1
-    bfz = ND >= 3 ? min(4, max(1, gcd(n_cells[3], 4))) : 1
-
-    rb = AMReX.RealBox(plo[1], plo[2], plo[3], phi[1], phi[2], phi[3])
-    amr = AMReX.AmrCore(
-        rb, n_cells;
+    amr = build_amrcore(
+        n_cells, plo, phi;
         max_level = max_level,
         coord = 0,
         is_periodic = per3,
         max_grid_size = mgs,
-        blocking_factor = (bfx, bfy, bfz),
+        blocking_factor = 4,
+        refine_boxes = refine_boxes,
+        init = true,
     )
-
-    for b in refine_boxes
-        AMReX.add_tag_box!(amr, b[1], b[2], b[3], b[4], b[5], b[6])
-    end
-    AMReX.init_from_scratch!(amr, 0.0)
 
     vmin = SVector{3, Float64}(Float64(v_bounds[1][1]), Float64(v_bounds[2][1]), Float64(v_bounds[3][1]))
     vmax = SVector{3, Float64}(Float64(v_bounds[1][2]), Float64(v_bounds[2][2]), Float64(v_bounds[3][2]))
@@ -135,27 +120,6 @@ function DGGrid{ND}(
         Nv, vmin, vmax, dv, dv_inv, periodic_v,
         Float64(qm), Float64(Bx0), Float64(ch), Float64(cp),
     )
-end
-
-"Return the spatial dimension `ND ∈ {1, 2, 3}` of `DGGrid{ND}`."
-@inline ndim_spatial(::DGGrid{ND}) where {ND} = ND
-"Return the 0-based finest AMR level index of `grid`."
-@inline AMReX.finest_level(g::DGGrid)::Int = Int(AMReX.finest_level(g.amr))
-"Return the total number of AMR levels (`finest_level(g) + 1`)."
-@inline n_levels(g::DGGrid)::Int = finest_level(g) + 1
-@inline AMReX.geometry(g::DGGrid, lev::Int = 0) = AMReX.geometry(g.amr, Int32(lev))
-@inline AMReX.box_array(g::DGGrid, lev::Int = 0) = AMReX.box_array(g.amr, Int32(lev))
-@inline AMReX.dist_map(g::DGGrid, lev::Int = 0) = AMReX.dist_map(g.amr, Int32(lev))
-@inline AMReX.cell_sizes(g::DGGrid, lev::Int = 0) = AMReX.cell_sizes(AMReX.geometry(g, lev))
-@inline AMReX.inv_cell_sizes(g::DGGrid, lev::Int = 0) = AMReX.inv_cell_sizes(AMReX.geometry(g, lev))
-@inline AMReX.prob_lo_tuple(g::DGGrid, lev::Int = 0) = AMReX.prob_lo_tuple(AMReX.geometry(g, lev))
-@inline AMReX.prob_hi_tuple(g::DGGrid, lev::Int = 0) = AMReX.prob_hi_tuple(AMReX.geometry(g, lev))
-
-"Return the total number of spatial DG elements on AMR level `lev`."
-@inline function total_spatial_cells(g::DGGrid{ND}, lev::Int = 0)::Int where {ND}
-    dom = AMReX.domain(AMReX.geometry(g, lev))
-    rx, ry, rz = AMReX.bounds(dom)
-    return length(rx) * (ND >= 2 ? length(ry) : 1) * (ND >= 3 ? length(rz) : 1)
 end
 
 @inline function spatial_nghost(::DGGrid{ND}, ng::Int = 1)::NTuple{3, Int} where {ND}

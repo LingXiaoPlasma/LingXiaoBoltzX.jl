@@ -9,7 +9,7 @@ User-facing simulation container for `LingXiaoBoltzX`, bundling the AMReX-backed
 `DGGrid`, `GLLBasis`, `DGHybridFields`, per-level `PhaseSpaceLevel`s, time-stepping
 parameters, and `TimerOutput`.
 """
-mutable struct Simulation{ND, FT <: AbstractFloat, P, Pv}
+mutable struct Simulation{ND, FT <: AbstractFloat, P, Pv} <: AbstractPlasmaSimulation
     grid::DGGrid{ND}
     basis_x::GLLBasis{P, FT}
     basis_v::GLLBasis{Pv, FT}
@@ -56,6 +56,10 @@ mutable struct Simulation{ND, FT <: AbstractFloat, P, Pv}
     amr_subcycle::Bool
     timer::TimerOutput
 end
+
+@inline LingXiaoBase.simulation_time(s::Simulation) = s.t
+@inline LingXiaoBase.simulation_step(s::Simulation) = s.step
+@inline LingXiaoBase.grid(s::Simulation) = s.grid
 
 function Simulation(;
         dim::Int = 1,
@@ -189,7 +193,7 @@ Advance `sim` by one time step (`dt` computed from `compute_vlasov_dt(sim)` or
 `compute_subcycle_dt(sim)` when `sim.amr_subcycle` is enabled) using the configured
 `sim.stepper`, updating `sim.t` and `sim.step`.
 """
-function step!(sim::Simulation; dt::Union{Nothing, Real} = nothing)
+function LingXiaoBase.step!(sim::Simulation; dt::Union{Nothing, Real} = nothing)
     use_subcycle = sim.amr_subcycle && n_levels(sim.grid) > 1 && sim.stepper === :ssprk3
     dt_val = dt === nothing ? (use_subcycle ? compute_subcycle_dt(sim) : compute_vlasov_dt(sim)) : Float64(dt)
     sim.dt = dt_val

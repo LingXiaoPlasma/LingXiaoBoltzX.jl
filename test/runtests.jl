@@ -1,6 +1,7 @@
 using Test
 using AMReX
 using LingXiaoBoltzX
+using LingXiaoTest
 
 if !AMReX.amrex_initialized()
     AMReX.amrex_init(false)
@@ -8,6 +9,13 @@ end
 
 try
     @testset "LingXiaoBoltzX.jl Full Test Suite" begin
+        @testset "Package Hygiene" begin
+            run_hygiene_checks(
+                LingXiaoBoltzX;
+                check_explicit_imports = false,
+                piracies = false,
+            )
+        end
         include("test_basis_and_operators.jl")
         include("test_closures_and_fields.jl")
         include("test_additional_physics.jl")

@@ -17,22 +17,26 @@ Architecture:
 """
 module LingXiaoBoltzX
 
-using AMReX
-using FastGaussQuadrature
-using JLD2
+using AMReX: AMReX, finest_level
+using JLD2: JLD2, jldsave, load
 using KernelAbstractions
-using Krylov
-using LinearAlgebra
+using Krylov: Krylov
+using LinearAlgebra: LinearAlgebra, I, cross, dot, norm
+using LingXiaoAMReX: AbstractAMReXGrid, MPIDistVector, build_amrcore, ensure_amrex_init,
+    n_levels, ndim_spatial, solve_cell_poisson_mlmg!, total_spatial_cells
+using LingXiaoBase: AbstractCallback, AbstractPlasmaSimulation, AbstractPlasmaSpecies,
+    AbstractPlasmaUnits, LingXiaoBase, step!
+using LingXiaoBasis: GLLBasis, gll_basis, node_index_1d, node_index_2d, node_index_3d,
+    spatial_node_weights, cell_node_coord
+using LingXiaoIO: LingXiaoIO
+using LingXiaoPhysics: AbstractBackgroundField, E_SI, MP_SI, MU0_SI, UniformBackgroundField
 using MuladdMacro: @muladd
-using OffsetArrays
 using Polyester: @batch
-using PolynomialBases
 using PrecompileTools: @setup_workload, @compile_workload
 using StaticArrays
 using TimerOutputs: TimerOutput, @timeit, reset_timer!, print_timer
-using WriteVTK
+using WriteVTK: WriteVTK
 
-include("basis.jl")
 include("normalization.jl")
 include("grid.jl")
 include("fields.jl")

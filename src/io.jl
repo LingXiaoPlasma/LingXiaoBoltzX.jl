@@ -360,9 +360,6 @@ end
 # Simulation Callbacks (Summary, Plotfile, Checkpoint)
 # ==============================================================================
 
-"Abstract supertype for callbacks invoked during `run_simulation!`."
-abstract type AbstractCallback end
-
 "Callback recording `SimulationDiagnostics` into `history` every `interval` steps."
 struct SummaryCallback <: AbstractCallback
     interval::Int

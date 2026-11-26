@@ -135,8 +135,6 @@ function solve_poisson_amrex!(
     sol_cc = AMReX.MultiFab(ba, dm, 1, 1)
     AMReX.set_val!(sol_cc, 0.0)
 
-    loc_sum = 0.0
-    loc_cnt = Int64(0)
     AMReX.each_fab(rhs_cc) do mfi, vbx, r_arr
         n_arr = AMReX.array4(fields.n[L], mfi)
         rx, ry, rz = AMReX.bounds(vbx)
@@ -146,24 +144,16 @@ function solve_poisson_amrex!(
                 s += w_avg[sp] * (n_arr[i, j, k, sp] - nbg)
             end
             r_arr[i, j, k, 1] = -s  # ∇²Φ = -(n - n_bg)
-            loc_sum += -s
-            loc_cnt += 1
         end
     end
-    glob_sum = Float64(AMReX.parallel_reduce_sum_real(loc_sum))
-    glob_cnt = Int64(AMReX.parallel_reduce_sum_long(loc_cnt))
-    mean_rhs = glob_sum / max(1, glob_cnt)
-    AMReX.plus_val!(rhs_cc, -mean_rhs, Int32(0), Int32(1), Int32(0))
 
-    info = AMReX.LPInfo(; hidden_direction = (ND == 2 ? 2 : -1))
-    poisson = AMReX.MLPoisson(geom, ba, dm; info = info)
-    bc_lo = ntuple(d -> grid.is_periodic[d] ? AMReX.LOPeriodic : AMReX.LODirichlet, 3)
-    bc_hi = bc_lo
-    AMReX.set_domain_bc!(poisson, bc_lo, bc_hi)
-    AMReX.set_level_bc!(poisson, 0, nothing)
-
-    mlmg = AMReX.MLMG(poisson; verbose = 0)
-    AMReX.solve!(mlmg, sol_cc, rhs_cc; reltol = reltol)
+    solve_cell_poisson_mlmg!(
+        sol_cc, rhs_cc, geom, ba, dm;
+        is_periodic = grid.is_periodic,
+        hidden_direction = (ND == 2 ? 2 : -1),
+        subtract_mean = true,
+        reltol = reltol,
+    )
 
     # Project cell-centered Φ onto nodal MultiFab (piecewise constant or interpolated) & compute E = -∇Φ
     AMReX.each_fab(fields.Phi[L]) do mfi, vbx, phi_arr

@@ -10,7 +10,7 @@ magnetic field `B0`, density `n0`, ion mass `m_i`, ion charge `q_i`, Alfvén spe
 ion gyrofrequency `Omega_ci`, ion inertial length `di`, electric field `E0`, current density `J0`,
 and magnetic pressure `P0`.
 """
-struct HybridUnits{T <: AbstractFloat}
+struct HybridUnits{T <: AbstractFloat} <: AbstractPlasmaUnits
     B0::T
     n0::T
     m_i::T
@@ -26,9 +26,9 @@ end
 function HybridUnits(;
         B0::Real = 1.0e-9,
         n0::Real = 5.0e6,
-        m_i::Real = 1.67262192369e-27,
-        q_i::Real = 1.602176634e-19,
-        mu0::Real = 4π * 1.0e-7,
+        m_i::Real = MP_SI,
+        q_i::Real = E_SI,
+        mu0::Real = MU0_SI,
         T::Type{<:AbstractFloat} = Float64,
     )
     B0_T = T(B0); n0_T = T(n0); mi_T = T(m_i); qi_T = T(q_i); mu0_T = T(mu0)

@@ -2,22 +2,6 @@
 # Static Background Magnetic Field Splitting (B_total = B0 + B1)
 # ==============================================================================
 
-"""
-    AbstractBackgroundField
-
-Abstract supertype for static, curl-free background magnetic fields `B0(x, y, z)`.
-When attached to a `Simulation`, `B0` is added to `B` in Generalized Ohm's Law and
-the ion Lorentz force while Faraday's Law evolves only the perturbation `B1`.
-"""
-abstract type AbstractBackgroundField end
-
-"Uniform static background magnetic field `B0 = (Bx, By, Bz)`."
-struct UniformBackgroundField <: AbstractBackgroundField
-    B0::SVector{3, Float64}
-end
-UniformBackgroundField(Bx::Real, By::Real, Bz::Real) =
-    UniformBackgroundField(SVector{3, Float64}(Float64(Bx), Float64(By), Float64(Bz)))
-
 "3D planetary magnetic dipole background field with core softening radius `core_radius`."
 struct DipoleField <: AbstractBackgroundField
     center::SVector{3, Float64}

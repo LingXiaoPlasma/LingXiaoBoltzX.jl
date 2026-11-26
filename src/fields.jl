@@ -2,14 +2,6 @@
 # AMReX MultiFab-Backed DG Hybrid Electromagnetic Fields & Moments
 # ==============================================================================
 
-# Linear GLL node index within a spatial element (1-based for MultiFab component)
-"1D linear GLL node index within a spatial element."
-@inline node_index_1d(ax::Int) = ax
-"2D column-major linear GLL node index `ax + P * (ay - 1)` within a spatial element."
-@inline node_index_2d(ax::Int, ay::Int, P::Int) = ax + P * (ay - 1)
-"3D column-major linear GLL node index `ax + P * ((ay - 1) + P * (az - 1))` within a spatial element."
-@inline node_index_3d(ax::Int, ay::Int, az::Int, P::Int) = ax + P * ((ay - 1) + P * (az - 1))
-
 """
     DGHybridFields{ND}
 

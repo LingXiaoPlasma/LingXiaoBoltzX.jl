@@ -3,7 +3,7 @@
 # ==============================================================================
 
 "Kinetic ion species descriptor with `name`, charge-to-mass ratio `qm`, `charge`, and `mass`."
-struct IonSpecies
+struct IonSpecies <: AbstractPlasmaSpecies
     name::Symbol
     qm::Float64
     charge::Float64
