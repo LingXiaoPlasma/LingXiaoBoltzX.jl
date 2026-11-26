@@ -24,7 +24,9 @@ using LingXiaoBoltzX
         )
         init_alfven_wave_1d!(sim_pe; dB = 0.05, vth = 0.5)
         initialize_electron_pressure!(sim_pe.fields, sim_pe.grid, 0.5; electron_model = :pe)
-        for _ in 1:3; step!(sim_pe; dt = 0.01); end
+        for _ in 1:3
+            step!(sim_pe; dt = 0.01)
+        end
         d_pe = compute_diagnostics(sim_pe)
         @test isfinite(d_pe.mass) && isfinite(d_pe.magnetic_energy)
 
@@ -36,7 +38,9 @@ using LingXiaoBoltzX
         )
         init_alfven_wave_1d!(sim_cgl; dB = 0.05, vth = 0.5)
         initialize_electron_pressure!(sim_cgl.fields, sim_cgl.grid, 0.5; electron_model = :cgl)
-        for _ in 1:3; step!(sim_cgl; dt = 0.01); end
+        for _ in 1:3
+            step!(sim_cgl; dt = 0.01)
+        end
         @test isfinite(compute_diagnostics(sim_cgl).magnetic_energy)
 
         # 3. :inertial Helmholtz screening + collisional drag nu_en + hyper-resistivity eta_h + upwind_fields
@@ -49,7 +53,9 @@ using LingXiaoBoltzX
         init_alfven_wave_1d!(sim_in; dB = 0.05, vth = 0.5)
         nsub = compute_faraday_nsub(sim_in, 0.01)
         @test nsub >= 2 && iseven(nsub)
-        for _ in 1:3; step!(sim_in; dt = 0.01); end
+        for _ in 1:3
+            step!(sim_in; dt = 0.01)
+        end
         @test isfinite(compute_diagnostics(sim_in).magnetic_energy)
     end
 
@@ -62,7 +68,9 @@ using LingXiaoBoltzX
         )
         init_alfven_wave_1d!(sim_imp; dB = 0.05, vth = 0.5)
         d0 = compute_diagnostics(sim_imp)
-        for _ in 1:5; step!(sim_imp; dt = 0.01); end
+        for _ in 1:5
+            step!(sim_imp; dt = 0.01)
+        end
         d1 = compute_diagnostics(sim_imp)
         @test isfinite(d1.magnetic_energy) && abs(d1.mass - d0.mass) / d0.mass < 1.0e-3
 

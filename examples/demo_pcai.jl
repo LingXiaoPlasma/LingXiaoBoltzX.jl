@@ -213,7 +213,7 @@ if abspath(PROGRAM_FILE) == @__FILE__
     !AMReX.amrex_initialized() && AMReX.amrex_init(false)
     try
         res = run_demo_pcai()
-        println("PCAI demo finished at t = $(round(res.t_final, digits = 1)): |δB⊥| $(round(res.dB[1], sigdigits=3)) -> $(round(maximum(res.dB), sigdigits=3)), T⊥/T∥ $(round(res.aniso[1], digits=2)) -> $(round(res.aniso[end], digits=2)).")
+        println("PCAI demo finished at t = $(round(res.t_final, digits = 1)): |δB⊥| $(round(res.dB[1], sigdigits = 3)) -> $(round(maximum(res.dB), sigdigits = 3)), T⊥/T∥ $(round(res.aniso[1], digits = 2)) -> $(round(res.aniso[end], digits = 2)).")
     finally
         AMReX.amrex_finalize()
     end

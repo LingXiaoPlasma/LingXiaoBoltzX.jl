@@ -78,10 +78,10 @@ function _fill_electron_velocity!(
         ux_i = AMReX.array4(fields.ux[L], mfi)
         uy_i = AMReX.array4(fields.uy[L], mfi)
         uz_i = AMReX.array4(fields.uz[L], mfi)
-        jx   = AMReX.array4(fields.Jx[L], mfi)
-        jy   = AMReX.array4(fields.Jy[L], mfi)
-        jz   = AMReX.array4(fields.Jz[L], mfi)
-        n_a  = AMReX.array4(fields.n[L], mfi)
+        jx = AMReX.array4(fields.Jx[L], mfi)
+        jy = AMReX.array4(fields.Jy[L], mfi)
+        jz = AMReX.array4(fields.Jz[L], mfi)
+        n_a = AMReX.array4(fields.n[L], mfi)
         rx, ry, rz = AMReX.bounds(vbx)
         @inbounds for c in 1:nn, k in rz, j in ry, i in rx
             inv_n = inv(max(n_a[i, j, k, c], n_floor))
@@ -223,9 +223,9 @@ function advance_electron_pressure_cgl!(
     uez = allocate_field_mf(grid, lev, nn, 1)
     _fill_electron_velocity!(uex, uey, uez, fields, lev, nf)
 
-    Apar  = allocate_field_mf(grid, lev, nn, 1)
+    Apar = allocate_field_mf(grid, lev, nn, 1)
     Aperp = allocate_field_mf(grid, lev, nn, 1)
-    Bmag  = allocate_field_mf(grid, lev, nn, 1)
+    Bmag = allocate_field_mf(grid, lev, nn, 1)
 
     has_B0 = fields.has_B0
     AMReX.each_fab(Bmag) do mfi, vbx, bm
@@ -272,11 +272,11 @@ function advance_electron_pressure_cgl!(
     decay = iso > 0.0 ? exp(-iso * Float64(dt)) : 1.0
     AMReX.each_fab(fields.Pe_par[L]) do mfi, vbx, ppar
         pperp = AMReX.array4(fields.Pe_perp[L], mfi)
-        pe    = AMReX.array4(fields.Pe[L], mfi)
-        bm    = AMReX.array4(Bmag, mfi)
-        na    = AMReX.array4(fields.n[L], mfi)
-        ap    = AMReX.array4(Apar, mfi)
-        aq    = AMReX.array4(Aperp, mfi)
+        pe = AMReX.array4(fields.Pe[L], mfi)
+        bm = AMReX.array4(Bmag, mfi)
+        na = AMReX.array4(fields.n[L], mfi)
+        ap = AMReX.array4(Apar, mfi)
+        aq = AMReX.array4(Aperp, mfi)
         rx, ry, rz = AMReX.bounds(vbx)
         @inbounds for c in 1:nn, k in rz, j in ry, i in rx
             b = bm[i, j, k, c]

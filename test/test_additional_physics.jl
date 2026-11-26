@@ -11,7 +11,9 @@ using LingXiaoBoltzX
             P = 3, periodic = (false,), bcs = bcs1, Bx0 = 1.0,
         )
         init_maxwellian!(sim_bc; n_fn = (x, y, z) -> 1.0, u_fn = (x, y, z) -> (0.5, 0.0, 0.0), B_fn = (x, y, z) -> (1.0, 0.1, 0.0), vth = 0.5)
-        for _ in 1:3; step!(sim_bc; dt = 0.01); end
+        for _ in 1:3
+            step!(sim_bc; dt = 0.01)
+        end
         d = compute_diagnostics(sim_bc)
         @test isfinite(d.mass) && d.mass > 0.0 && d.f_min >= 0.0
     end
@@ -34,7 +36,9 @@ using LingXiaoBoltzX
         end
         @test n_cut > 0
         init_alfven_wave_2d!(sim_obs; dB = 0.05, vth = 0.5)
-        for _ in 1:2; step!(sim_obs; dt = 0.01); end
+        for _ in 1:2
+            step!(sim_obs; dt = 0.01)
+        end
         @test isfinite(compute_diagnostics(sim_obs).mass)
 
         # Cylindrical & Ellipsoidal distance checks
@@ -96,7 +100,9 @@ using LingXiaoBoltzX
         end
         compute_multispecies_moments!(sim_ms.fields, sim_ms.multispecies, sim_ms.basis_v, sim_ms.grid, 0)
         compute_ohm_electric_field!(sim_ms.fields, sim_ms.basis_f64, sim_ms.grid, 0)
-        for _ in 1:2; step!(sim_ms; dt = 0.01); end
+        for _ in 1:2
+            step!(sim_ms; dt = 0.01)
+        end
         @test isfinite(compute_diagnostics(sim_ms).mass)
     end
 

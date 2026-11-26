@@ -335,7 +335,7 @@ function average_down_dg_fields!(
             rx, ry, rz = AMReX.bounds(vbx)
             @inbounds for k in rz, j in ry, i in rx
                 for c in 1:nn
-                    ul[c] = f_arr[2i,     j, k, c]
+                    ul[c] = f_arr[2i, j, k, c]
                     ur[c] = f_arr[2i + 1, j, k, c]
                 end
                 restrict_dg_1d!(uc, ul, ur, basis)
@@ -352,9 +352,9 @@ function average_down_dg_fields!(
             rx, ry, rz = AMReX.bounds(vbx)
             @inbounds for k in rz, j in ry, i in rx
                 for c in 1:nn
-                    u00[c] = f_arr[2i,     2j,     k, c]
-                    u10[c] = f_arr[2i + 1, 2j,     k, c]
-                    u01[c] = f_arr[2i,     2j + 1, k, c]
+                    u00[c] = f_arr[2i, 2j, k, c]
+                    u10[c] = f_arr[2i + 1, 2j, k, c]
+                    u01[c] = f_arr[2i, 2j + 1, k, c]
                     u11[c] = f_arr[2i + 1, 2j + 1, k, c]
                 end
                 restrict_dg_2d!(uc, u00, u10, u01, u11, basis)
@@ -556,7 +556,7 @@ end
     )::Bool where {ND, FT, P}
     nn = P^ND
     if ND == 1
-        bL = _lookup_block(pf, fmap, 2ci,     cj, ck, iv)
+        bL = _lookup_block(pf, fmap, 2ci, cj, ck, iv)
         bR = _lookup_block(pf, fmap, 2ci + 1, cj, ck, iv)
         (bL == 0 || bR == 0) && return false
         ul, ur = work
@@ -567,9 +567,9 @@ end
         restrict_dg_1d!(dst_vec, ul, ur, basis_x)
         return true
     elseif ND == 2
-        b00 = _lookup_block(pf, fmap, 2ci,     2cj,     ck, iv)
-        b10 = _lookup_block(pf, fmap, 2ci + 1, 2cj,     ck, iv)
-        b01 = _lookup_block(pf, fmap, 2ci,     2cj + 1, ck, iv)
+        b00 = _lookup_block(pf, fmap, 2ci, 2cj, ck, iv)
+        b10 = _lookup_block(pf, fmap, 2ci + 1, 2cj, ck, iv)
+        b01 = _lookup_block(pf, fmap, 2ci, 2cj + 1, ck, iv)
         b11 = _lookup_block(pf, fmap, 2ci + 1, 2cj + 1, ck, iv)
         (b00 == 0 || b10 == 0 || b01 == 0 || b11 == 0) && return false
         u00, u10, u01, u11 = work
@@ -1116,10 +1116,10 @@ function fill_coarse_fine_mortar_vlasov!(
     drx_f, dry_f, drz_f = AMReX.bounds(dom_f)
     drx_c, dry_c, drz_c = AMReX.bounds(dom_c)
     dlo_f = (first(drx_f), first(dry_f), first(drz_f))
-    dhi_f = (last(drx_f),  last(dry_f),  last(drz_f))
-    dn_f  = (length(drx_f), length(dry_f), length(drz_f))
+    dhi_f = (last(drx_f), last(dry_f), last(drz_f))
+    dn_f = (length(drx_f), length(dry_f), length(drz_f))
     dlo_c = (first(drx_c), first(dry_c), first(drz_c))
-    dn_c  = (length(drx_c), length(dry_c), length(drz_c))
+    dn_c = (length(drx_c), length(dry_c), length(drz_c))
 
     ba_f = AMReX.box_array(grid, ps_fine.lev)
     dm_f = AMReX.dist_map(grid, ps_fine.lev)
@@ -1162,7 +1162,7 @@ function fill_coarse_fine_mortar_vlasov!(
                 face_c_node = side == 1 ? P : 1
                 f_adj = side == 1 ?
                     (ax == 1 ? first(frx) - 1 : ax == 2 ? first(fry) - 1 : first(frz) - 1) :
-                    (ax == 1 ? last(frx)  + 1 : ax == 2 ? last(fry)  + 1 : last(frz)  + 1)
+                    (ax == 1 ? last(frx) + 1 : ax == 2 ? last(fry) + 1 : last(frz) + 1)
 
                 # Skip non-periodic physical domain boundaries
                 (!per_ax && (f_adj < dlo_f[ax] || f_adj > dhi_f[ax])) && continue
@@ -1406,20 +1406,20 @@ function _apply_coarse_reflux_face!(
     Nv = pc.Nv
     nvx, nvy, nvz = Nv
     vmin = SVector{3, FT}(grid.vmin)
-    dv   = SVector{3, FT}(grid.dv)
-    ξv   = basis_v.ξ
+    dv = SVector{3, FT}(grid.dv)
+    ξv = basis_v.ξ
     dest = getfield(pc, dest_field)
     fsrc = getfield(pc, src_field)
 
     # side == 1 (fine lo face) => coarse +AX face (face_a = P, sign = -1, nbr_idx = 2*AX - 1, bc_c_idx = 2*AX)
     # side == 2 (fine hi face) => coarse -AX face (face_a = 1, sign = +1, nbr_idx = 2*AX,     bc_c_idx = 2*AX - 1)
     coarse_face_a = side == 1 ? P : 1
-    nbr_face_a    = side == 1 ? 1 : P
-    nbr_idx       = side == 1 ? (2 * AX - 1) : (2 * AX)
-    bc_c_idx      = side == 1 ? (2 * AX) : (2 * AX - 1)
-    bc_c          = pc.f_bc[bc_c_idx]
-    w_inv_face    = basis_x.w_inv[coarse_face_a]
-    scale         = (side == 1 ? -one(FT) : one(FT)) * c_dt * FT(2.0 * inv_dx_c) * w_inv_face
+    nbr_face_a = side == 1 ? 1 : P
+    nbr_idx = side == 1 ? (2 * AX - 1) : (2 * AX)
+    bc_c_idx = side == 1 ? (2 * AX) : (2 * AX - 1)
+    bc_c = pc.f_bc[bc_c_idx]
+    w_inv_face = basis_x.w_inv[coarse_face_a]
+    scale = (side == 1 ? -one(FT) : one(FT)) * c_dt * FT(2.0 * inv_dx_c) * w_inv_face
 
     rx, ry, rz = pc.rx, pc.ry, pc.rz
     @inbounds for (slot, (ic, jc, kc)) in enumerate(unique_c)
@@ -1475,8 +1475,8 @@ function reflux_coarse_fine_vlasov!(
     nvx, nvy, nvz = Nv
     nv_tot = prod(Nv)
     vmin = SVector{3, FT}(grid.vmin)
-    dv   = SVector{3, FT}(grid.dv)
-    ξv   = basis_v.ξ
+    dv = SVector{3, FT}(grid.dv)
+    ξv = basis_v.ξ
     myproc = Int(AMReX.parallel_myproc())
 
     geom_f = AMReX.geometry(grid, ps_fine.lev)
@@ -1487,10 +1487,10 @@ function reflux_coarse_fine_vlasov!(
     drx_f, dry_f, drz_f = AMReX.bounds(dom_f)
     drx_c, dry_c, drz_c = AMReX.bounds(dom_c)
     dlo_f = (first(drx_f), first(dry_f), first(drz_f))
-    dhi_f = (last(drx_f),  last(dry_f),  last(drz_f))
-    dn_f  = (length(drx_f), length(dry_f), length(drz_f))
+    dhi_f = (last(drx_f), last(dry_f), last(drz_f))
+    dn_f = (length(drx_f), length(dry_f), length(drz_f))
     dlo_c = (first(drx_c), first(dry_c), first(drz_c))
-    dn_c  = (length(drx_c), length(dry_c), length(drz_c))
+    dn_c = (length(drx_c), length(dry_c), length(drz_c))
 
     ba_f = AMReX.box_array(grid, ps_fine.lev)
     dm_f = AMReX.dist_map(grid, ps_fine.lev)
@@ -1538,7 +1538,7 @@ function reflux_coarse_fine_vlasov!(
                 fine_face_a = side == 1 ? 1 : P
                 f_own_ax = side == 1 ?
                     (ax == 1 ? first(frx) : ax == 2 ? first(fry) : first(frz)) :
-                    (ax == 1 ? last(frx)  : ax == 2 ? last(fry)  : last(frz))
+                    (ax == 1 ? last(frx) : ax == 2 ? last(fry) : last(frz))
                 f_adj = side == 1 ? (f_own_ax - 1) : (f_own_ax + 1)
                 (!per_ax && (f_adj < dlo_f[ax] || f_adj > dhi_f[ax])) && continue
                 f_adj_w = wrap_idx(f_adj, dlo_f[ax], dn_f[ax], per_ax)
@@ -1811,7 +1811,7 @@ function regrid_simulation!(sim, tag_fn::Function)
         end
         if ms !== nothing
             for s in 1:length(ms.species)
-                ms.n_s[s][L]  = allocate_field_mf(grid, lev, nn, 1; init_val = 0.0)
+                ms.n_s[s][L] = allocate_field_mf(grid, lev, nn, 1; init_val = 0.0)
                 ms.ux_s[s][L] = allocate_field_mf(grid, lev, nn, 1; init_val = 0.0)
                 ms.uy_s[s][L] = allocate_field_mf(grid, lev, nn, 1; init_val = 0.0)
                 ms.uz_s[s][L] = allocate_field_mf(grid, lev, nn, 1; init_val = 0.0)
@@ -2018,8 +2018,8 @@ function _accumulate_subcycle_vlasov_flux!(
     nvx, nvy, nvz = Nv
     nv_tot = prod(Nv)
     vmin = SVector{3, FT}(grid.vmin)
-    dv   = SVector{3, FT}(grid.dv)
-    ξv   = basis_v.ξ
+    dv = SVector{3, FT}(grid.dv)
+    ξv = basis_v.ξ
     myproc = Int(AMReX.parallel_myproc())
 
     geom_f = AMReX.geometry(grid, ps_fine.lev)
@@ -2029,10 +2029,10 @@ function _accumulate_subcycle_vlasov_flux!(
     drx_f, dry_f, drz_f = AMReX.bounds(dom_f)
     drx_c, dry_c, drz_c = AMReX.bounds(dom_c)
     dlo_f = (first(drx_f), first(dry_f), first(drz_f))
-    dhi_f = (last(drx_f),  last(dry_f),  last(drz_f))
-    dn_f  = (length(drx_f), length(dry_f), length(drz_f))
+    dhi_f = (last(drx_f), last(dry_f), last(drz_f))
+    dn_f = (length(drx_f), length(dry_f), length(drz_f))
     dlo_c = (first(drx_c), first(dry_c), first(drz_c))
-    dn_c  = (length(drx_c), length(dry_c), length(drz_c))
+    dn_c = (length(drx_c), length(dry_c), length(drz_c))
 
     ba_f = AMReX.box_array(grid, ps_fine.lev)
     dm_f = AMReX.dist_map(grid, ps_fine.lev)
@@ -2083,7 +2083,7 @@ function _accumulate_subcycle_vlasov_flux!(
                 fine_face_a = side == 1 ? 1 : P
                 f_own_ax = side == 1 ?
                     (ax == 1 ? first(frx) : ax == 2 ? first(fry) : first(frz)) :
-                    (ax == 1 ? last(frx)  : ax == 2 ? last(fry)  : last(frz))
+                    (ax == 1 ? last(frx) : ax == 2 ? last(fry) : last(frz))
                 f_adj = side == 1 ? (f_own_ax - 1) : (f_own_ax + 1)
                 (!per_ax && (f_adj < dlo_f[ax] || f_adj > dhi_f[ax])) && continue
                 f_adj_w = wrap_idx(f_adj, dlo_f[ax], dn_f[ax], per_ax)
@@ -2148,10 +2148,10 @@ function _accumulate_subcycle_vlasov_flux!(
                         cmap = cmaps[cg]
                         fsrc_c = getfield(pc, src_field)
                         coarse_face_a = side == 1 ? P : 1
-                        nbr_face_a    = side == 1 ? 1 : P
-                        nbr_idx       = side == 1 ? (2 * ax - 1) : (2 * ax)
-                        bc_c_idx      = side == 1 ? (2 * ax) : (2 * ax - 1)
-                        bc_c          = pc.f_bc[bc_c_idx]
+                        nbr_face_a = side == 1 ? 1 : P
+                        nbr_idx = side == 1 ? (2 * ax - 1) : (2 * ax)
+                        bc_c_idx = side == 1 ? (2 * ax) : (2 * ax - 1)
+                        bc_c = pc.f_bc[bc_c_idx]
                         rx, ry, rz = pc.rx, pc.ry, pc.rz
 
                         key = (cg, ax, side)
@@ -2329,7 +2329,7 @@ function _advance_single_level_hybrid!(
 
     # Helper to refresh time-interpolated coarse–fine field ghosts when lev > 0
     function refresh_cf_fields!(t_eval::Float64)
-        if lev > 0 && parent_old_fields !== nothing
+        return if lev > 0 && parent_old_fields !== nothing
             theta = clamp((t_eval - t_parent) / dt_parent, 0.0, 1.0)
             _fill_mortar_fields_time_interp!(sim, lev, parent_old_fields, theta)
         end
@@ -2359,8 +2359,8 @@ function _advance_single_level_hybrid!(
     # 2. 3-stage SSP-RK3 Vlasov step on level `lev`
     # Exact Shu-Osher conservation weights: (1/6, 1/6, 2/3) * dt_lev
     stages = (
-        (0.0,       1.0,       dt_lev,             t_lev,                dt_lev / 6.0),
-        (0.75,      0.25,      0.25 * dt_lev,      t_lev + dt_lev,       dt_lev / 6.0),
+        (0.0, 1.0, dt_lev, t_lev, dt_lev / 6.0),
+        (0.75, 0.25, 0.25 * dt_lev, t_lev + dt_lev, dt_lev / 6.0),
         (1.0 / 3.0, 2.0 / 3.0, (2.0 / 3.0) * dt_lev, t_lev + 0.5 * dt_lev, (2.0 / 3.0) * dt_lev),
     )
     for (cb, cs, cdt, t_stage, w_cons) in stages
@@ -2453,9 +2453,9 @@ function _advance_amr_level_recursive!(
 
     old_fields = has_finer ? _snapshot_field_level(sim, lev) : nothing
     old_vlasov = has_finer ? [
-        _snapshot_vlasov_level(ms === nothing ? sim.phase[lev + 1] : ms.phases[s][lev + 1])
-        for s in 1:n_sp
-    ] : nothing
+            _snapshot_vlasov_level(ms === nothing ? sim.phase[lev + 1] : ms.phases[s][lev + 1])
+            for s in 1:n_sp
+        ] : nothing
     crse_flux_regs = has_finer ? [SubcycleVlasovFluxReg{FT}() for _ in 1:n_sp] : nothing
 
     # Advance current level `lev` by `dt_lev`

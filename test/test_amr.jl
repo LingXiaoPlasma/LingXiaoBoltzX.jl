@@ -61,14 +61,16 @@ using LingXiaoBoltzX
         end
 
         # Dynamic regrid via AMReX.on_error_est! shifting refined region (overlapping coarse cell i=2 -> fine i=4,5)
-        regrid_simulation!(sim, (lev, tags, time) -> begin
-            AMReX.each_fab(tags) do _, vbx, tarr
-                rx, ry, rz = AMReX.bounds(vbx)
-                for k in rz, j in ry, i in rx
-                    tarr[i, j, k, 1] = (i <= 3) ? Int8(AMReX.TagSet) : Int8(AMReX.TagClear)
+        regrid_simulation!(
+            sim, (lev, tags, time) -> begin
+                AMReX.each_fab(tags) do _, vbx, tarr
+                    rx, ry, rz = AMReX.bounds(vbx)
+                    for k in rz, j in ry, i in rx
+                        tarr[i, j, k, 1] = (i <= 3) ? Int8(AMReX.TagSet) : Int8(AMReX.TagClear)
+                    end
                 end
             end
-        end)
+        )
         @test n_levels(sim.grid) == 2
         found_sentinel = false
         AMReX.each_fab(sim.fields.By[2]) do _, vbx, arr
@@ -106,14 +108,16 @@ using LingXiaoBoltzX
         @test isfinite(d1.mass) && isfinite(d1.magnetic_energy)
         @test abs(d1.mass - d0.mass) / d0.mass < 1.0e-2
 
-        regrid_simulation!(sim2, (lev, tags, time) -> begin
-            AMReX.each_fab(tags) do _, vbx, tarr
-                rx, ry, rz = AMReX.bounds(vbx)
-                for k in rz, j in ry, i in rx
-                    tarr[i, j, k, 1] = (i <= 3) ? Int8(AMReX.TagSet) : Int8(AMReX.TagClear)
+        regrid_simulation!(
+            sim2, (lev, tags, time) -> begin
+                AMReX.each_fab(tags) do _, vbx, tarr
+                    rx, ry, rz = AMReX.bounds(vbx)
+                    for k in rz, j in ry, i in rx
+                        tarr[i, j, k, 1] = (i <= 3) ? Int8(AMReX.TagSet) : Int8(AMReX.TagClear)
+                    end
                 end
             end
-        end)
+        )
         @test n_levels(sim2.grid) == 2
         d_post = compute_diagnostics(sim2; lev = 0)
         @test abs(d_post.mass - d1.mass) / d1.mass < 1.0e-10

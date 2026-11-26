@@ -39,7 +39,7 @@ function vlasov_stage_update!(
     inv_dx = AMReX.inv_cell_sizes(geom)
     cb = FT(c_base); cs = FT(c_src); cdt = FT(c_dt)
     vmin = SVector{3, FT}(grid.vmin)
-    dv   = SVector{3, FT}(grid.dv)
+    dv = SVector{3, FT}(grid.dv)
     dvinv = SVector{3, FT}(grid.dv_inv)
     qm = FT(qm_override === nothing ? grid.qm : qm_override)
 
@@ -118,7 +118,7 @@ end
             ivx = Int(coords[4, b]); ivy = Int(coords[5, b]); ivz = Int(coords[6, b])
             iv = _v_linear(ivx, ivy, ivz, Nv)
 
-            n_xp  = Int(nbrs[1, b]); n_xm  = Int(nbrs[2, b])
+            n_xp = Int(nbrs[1, b]); n_xm = Int(nbrs[2, b])
             n_vxp = Int(nbrs[3, b]); n_vxm = Int(nbrs[4, b])
             n_vyp = Int(nbrs[5, b]); n_vym = Int(nbrs[6, b])
             n_vzp = Int(nbrs[7, b]); n_vzm = Int(nbrs[8, b])
@@ -152,7 +152,7 @@ end
                     fpx = n_vxp == 0 ? zero(FT) : f[1, γ, δ, ax, n_vxp]
                     fmx = n_vxm == 0 ? zero(FT) : f[Pv, γ, δ, ax, n_vxm]
                     tP = a_x[Pv] > 0 ? a_x[Pv] * f[Pv, γ, δ, ax, b] : a_x[Pv] * fpx
-                    t1 = a_x[1] > 0  ? a_x[1] * fmx : a_x[1] * f[1, γ, δ, ax, b]
+                    t1 = a_x[1] > 0 ? a_x[1] * fmx : a_x[1] * f[1, γ, δ, ax, b]
                     Lvx = ifelse.(laneP, Lvx .+ tP .* winvv[Pv], ifelse.(lane1, Lvx .- t1 .* winvv[1], Lvx))
 
                     own = _vrow(f, γ, δ, ax, b, Val(Pv))
@@ -238,8 +238,8 @@ end
             fc_x = _face_cell_index_x(cj, ck, ry, rz)
             fc_y = _face_cell_index_y(ci, ck, rx, rz)
 
-            n_xp  = Int(nbrs[1, b]); n_xm  = Int(nbrs[2, b])
-            n_yp  = Int(nbrs[3, b]); n_ym  = Int(nbrs[4, b])
+            n_xp = Int(nbrs[1, b]); n_xm = Int(nbrs[2, b])
+            n_yp = Int(nbrs[3, b]); n_ym = Int(nbrs[4, b])
             n_vxp = Int(nbrs[5, b]); n_vxm = Int(nbrs[6, b])
             n_vyp = Int(nbrs[7, b]); n_vym = Int(nbrs[8, b])
             n_vzp = Int(nbrs[9, b]); n_vzm = Int(nbrs[10, b])
@@ -273,7 +273,7 @@ end
                     fpx = n_vxp == 0 ? zero(FT) : f[1, γ, δ, sp, n_vxp]
                     fmx = n_vxm == 0 ? zero(FT) : f[Pv, γ, δ, sp, n_vxm]
                     tP = a_x[Pv] > 0 ? a_x[Pv] * f[Pv, γ, δ, sp, b] : a_x[Pv] * fpx
-                    t1 = a_x[1] > 0  ? a_x[1] * fmx : a_x[1] * f[1, γ, δ, sp, b]
+                    t1 = a_x[1] > 0 ? a_x[1] * fmx : a_x[1] * f[1, γ, δ, sp, b]
                     Lvx = ifelse.(laneP, Lvx .+ tP .* winvv[Pv], ifelse.(lane1, Lvx .- t1 .* winvv[1], Lvx))
 
                     own = _vrow(f, γ, δ, sp, b, Val(Pv))
@@ -381,9 +381,9 @@ end
             fc_y = _face_cell_index_y(ci, ck, rx, rz)
             fc_z = _face_cell_index_z(ci, cj, rx, ry)
 
-            n_xp  = Int(nbrs[1, b]); n_xm  = Int(nbrs[2, b])
-            n_yp  = Int(nbrs[3, b]); n_ym  = Int(nbrs[4, b])
-            n_zp  = Int(nbrs[5, b]); n_zm  = Int(nbrs[6, b])
+            n_xp = Int(nbrs[1, b]); n_xm = Int(nbrs[2, b])
+            n_yp = Int(nbrs[3, b]); n_ym = Int(nbrs[4, b])
+            n_zp = Int(nbrs[5, b]); n_zm = Int(nbrs[6, b])
             n_vxp = Int(nbrs[7, b]); n_vxm = Int(nbrs[8, b])
             n_vyp = Int(nbrs[9, b]); n_vym = Int(nbrs[10, b])
             n_vzp = Int(nbrs[11, b]); n_vzm = Int(nbrs[12, b])
@@ -421,7 +421,7 @@ end
                     fpx = n_vxp == 0 ? zero(FT) : f[1, γ, δ, sp, n_vxp]
                     fmx = n_vxm == 0 ? zero(FT) : f[Pv, γ, δ, sp, n_vxm]
                     tP = a_x[Pv] > 0 ? a_x[Pv] * f[Pv, γ, δ, sp, b] : a_x[Pv] * fpx
-                    t1 = a_x[1] > 0  ? a_x[1] * fmx : a_x[1] * f[1, γ, δ, sp, b]
+                    t1 = a_x[1] > 0 ? a_x[1] * fmx : a_x[1] * f[1, γ, δ, sp, b]
                     Lvx = ifelse.(laneP, Lvx .+ tP .* winvv[Pv], ifelse.(lane1, Lvx .- t1 .* winvv[1], Lvx))
 
                     own = _vrow(f, γ, δ, sp, b, Val(Pv))
@@ -545,7 +545,7 @@ Integrate `n = ∫ f d³v` and `u = (1/max(n, n_floor)) ∫ v f d³v` from per-p
                                         t0 += fv
                                         tx += fv * (vx_tbl[β] + vx_off)
                                     end
-                                    s0  += wγδ * t0
+                                    s0 += wγδ * t0
                                     s1x += wγδ * tx
                                     s1y += wγδ * vyγ * t0
                                     s1z += wγδ * vzδ * t0
@@ -557,7 +557,7 @@ Integrate `n = ∫ f d³v` and `u = (1/max(n, n_floor)) ∫ v f d³v` from per-p
                 end
                 nval = vol_v * s0
                 inv_n = inv(max(nval, floor_val))
-                n_arr[ci, cj, ck, sp]  = nval
+                n_arr[ci, cj, ck, sp] = nval
                 ux_arr[ci, cj, ck, sp] = vol_v * s1x * inv_n
                 uy_arr[ci, cj, ck, sp] = vol_v * s1y * inv_n
                 uz_arr[ci, cj, ck, sp] = vol_v * s1z * inv_n
@@ -634,13 +634,13 @@ using exact GLL quadrature weights.
                             t0 += fv
                             tx += fv * vx[β]
                         end
-                        s0  += wγδ * t0
+                        s0 += wγδ * t0
                         s1x += wγδ * tx
                         s1y += wγδ * vyγ * t0
                         s1z += wγδ * vzδ * t0
                     end
                 end
-                n_arr[ci, cj, ck, sp]  += vol_v * s0
+                n_arr[ci, cj, ck, sp] += vol_v * s0
                 ux_arr[ci, cj, ck, sp] += vol_v * s1x
                 uy_arr[ci, cj, ck, sp] += vol_v * s1y
                 uz_arr[ci, cj, ck, sp] += vol_v * s1z

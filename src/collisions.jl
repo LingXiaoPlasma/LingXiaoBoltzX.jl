@@ -297,7 +297,7 @@ function coulomb_collision_step!(
                 uz_eq = sum(ms_state.species[s].mass * n_vec[s] * uz_v[s] for s in 1:ns) / rho_tot
                 E_tot = sum(
                     0.5 * ms_state.species[s].mass * n_vec[s] * (ux_v[s]^2 + uy_v[s]^2 + uz_v[s]^2) +
-                    1.5 * n_vec[s] * T_v[s] for s in 1:ns
+                        1.5 * n_vec[s] * T_v[s] for s in 1:ns
                 )
                 E_drift = 0.5 * rho_tot * (ux_eq^2 + uy_eq^2 + uz_eq^2)
                 T_eq = max((2.0 / 3.0) * (E_tot - E_drift) / n_tot, op.vth_floor^2)
@@ -373,9 +373,11 @@ struct IonNeutralSource{QF, CXF}
     un::NTuple{3, Float64}
 end
 IonNeutralSource(; photoionization_rate = 0.0, charge_exchange_rate = 0.0, Tn::Real = 0.1, un::NTuple{3, Real} = (0.0, 0.0, 0.0)) =
-    IonNeutralSource(photoionization_rate isa Real ? Float64(photoionization_rate) : photoionization_rate,
-                     charge_exchange_rate isa Real ? Float64(charge_exchange_rate) : charge_exchange_rate,
-                     Float64(Tn), (Float64(un[1]), Float64(un[2]), Float64(un[3])))
+    IonNeutralSource(
+    photoionization_rate isa Real ? Float64(photoionization_rate) : photoionization_rate,
+    charge_exchange_rate isa Real ? Float64(charge_exchange_rate) : charge_exchange_rate,
+    Float64(Tn), (Float64(un[1]), Float64(un[2]), Float64(un[3]))
+)
 
 @inline function _eval_rate(r, x, y, z, ::Val{ND})::Float64 where {ND}
     r isa Real && return Float64(r)

@@ -68,14 +68,16 @@ try
         @test isfinite(da1.mass) && isfinite(da1.magnetic_energy)
         @test abs(da1.mass - da0.mass) / da0.mass < 5.0e-3
 
-        regrid_simulation!(sim_amr1, (lev, tags, time) -> begin
-            AMReX.each_fab(tags) do _, vbx, tarr
-                rx, ry, rz = AMReX.bounds(vbx)
-                for k in rz, j in ry, i in rx
-                    tarr[i, j, k, 1] = (i <= 3) ? Int8(AMReX.TagSet) : Int8(AMReX.TagClear)
+        regrid_simulation!(
+            sim_amr1, (lev, tags, time) -> begin
+                AMReX.each_fab(tags) do _, vbx, tarr
+                    rx, ry, rz = AMReX.bounds(vbx)
+                    for k in rz, j in ry, i in rx
+                        tarr[i, j, k, 1] = (i <= 3) ? Int8(AMReX.TagSet) : Int8(AMReX.TagClear)
+                    end
                 end
             end
-        end)
+        )
         @test n_levels(sim_amr1.grid) == 2
         da_post = compute_diagnostics(sim_amr1; lev = 0)
         @test abs(da_post.mass - da1.mass) / da1.mass < 1.0e-10

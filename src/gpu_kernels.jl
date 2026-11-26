@@ -18,7 +18,7 @@
         ivx = Int(coords[4, b]); ivy = Int(coords[5, b]); ivz = Int(coords[6, b])
         iv = ivx + Nv[1] * ((ivy - 1) + Nv[2] * (ivz - 1))
 
-        n_xp  = Int(nbrs[1, b]); n_xm  = Int(nbrs[2, b])
+        n_xp = Int(nbrs[1, b]); n_xm = Int(nbrs[2, b])
         n_vxp = Int(nbrs[3, b]); n_vxm = Int(nbrs[4, b])
         n_vyp = Int(nbrs[5, b]); n_vym = Int(nbrs[6, b])
         n_vzp = Int(nbrs[7, b]); n_vzm = Int(nbrs[8, b])

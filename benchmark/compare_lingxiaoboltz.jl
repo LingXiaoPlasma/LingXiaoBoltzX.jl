@@ -59,22 +59,30 @@ end
 try
     println("=== LingXiaoBoltzX.jl (AMReX.jl) Benchmark (Threads = $(Threads.nthreads())) ===")
     r1_1p = bench_xdg_1d(; max_grid_size = 16)
-    @printf("1D3V (16x6^3, P=4, 1-patch):  %8.2f ms/step | %8.1f KiB/step | E_mag=%.6f\n",
-            r1_1p.ms_per_step, r1_1p.alloc_kb_per_step, r1_1p.diag.magnetic_energy)
+    @printf(
+        "1D3V (16x6^3, P=4, 1-patch):  %8.2f ms/step | %8.1f KiB/step | E_mag=%.6f\n",
+        r1_1p.ms_per_step, r1_1p.alloc_kb_per_step, r1_1p.diag.magnetic_energy
+    )
     print_timer(r1_1p.timer); println()
 
     r1_4p = bench_xdg_1d(; max_grid_size = 4)
-    @printf("1D3V (16x6^3, P=4, 4-patch):  %8.2f ms/step | %8.1f KiB/step | E_mag=%.6f\n",
-            r1_4p.ms_per_step, r1_4p.alloc_kb_per_step, r1_4p.diag.magnetic_energy)
+    @printf(
+        "1D3V (16x6^3, P=4, 4-patch):  %8.2f ms/step | %8.1f KiB/step | E_mag=%.6f\n",
+        r1_4p.ms_per_step, r1_4p.alloc_kb_per_step, r1_4p.diag.magnetic_energy
+    )
 
     r2_1p = bench_xdg_2d(; max_grid_size = 8)
-    @printf("2D3V (8x8x4^3, P=3, 1-patch): %8.2f ms/step | %8.1f KiB/step | E_mag=%.6f\n",
-            r2_1p.ms_per_step, r2_1p.alloc_kb_per_step, r2_1p.diag.magnetic_energy)
+    @printf(
+        "2D3V (8x8x4^3, P=3, 1-patch): %8.2f ms/step | %8.1f KiB/step | E_mag=%.6f\n",
+        r2_1p.ms_per_step, r2_1p.alloc_kb_per_step, r2_1p.diag.magnetic_energy
+    )
     print_timer(r2_1p.timer); println()
 
     r2_4p = bench_xdg_2d(; max_grid_size = 4)
-    @printf("2D3V (8x8x4^3, P=3, 4-patch): %8.2f ms/step | %8.1f KiB/step | E_mag=%.6f\n",
-            r2_4p.ms_per_step, r2_4p.alloc_kb_per_step, r2_4p.diag.magnetic_energy)
+    @printf(
+        "2D3V (8x8x4^3, P=3, 4-patch): %8.2f ms/step | %8.1f KiB/step | E_mag=%.6f\n",
+        r2_4p.ms_per_step, r2_4p.alloc_kb_per_step, r2_4p.diag.magnetic_energy
+    )
 finally
     AMReX.amrex_finalize()
 end

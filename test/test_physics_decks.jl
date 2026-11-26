@@ -73,7 +73,7 @@ end
         ω_iso = run_iaw(:isothermal)
         ω_adi = run_iaw(:adiabatic)
         @test abs(ω_iso / k - sqrt(Te + 3 * Ti)) / sqrt(Te + 3 * Ti) < 0.12
-        @test abs(ω_adi / ω_iso - sqrt((5 / 3 * Te + 3 * Ti) / (Te + 3 * Ti))) < 0.10
+        @test abs(ω_adi / ω_iso - sqrt((5 / 3 * Te + 3 * Ti) / (Te + 3 * Ti))) < 0.1
     end
 
     @testset "3. Hall-Whistler Dispersion & :inertial Finite-m_e Downshift" begin
@@ -100,8 +100,10 @@ end
             phase = 0.0
             z_prev = z0
             for _ in 1:nst
-                solve_fields_subcycled!(sim.fields, sim.basis_f64, sim.grid, dt, 0;
-                    n_sub = 8, electron_model = model, electron_mass = me)
+                solve_fields_subcycled!(
+                    sim.fields, sim.basis_f64, sim.grid, dt, 0;
+                    n_sub = 8, electron_model = model, electron_mass = me
+                )
                 z_cur = _mode1_complex(sim.fields.By[1], sim.basis_f64, sim.grid) + im * _mode1_complex(sim.fields.Bz[1], sim.basis_f64, sim.grid)
                 phase += angle(z_cur / z_prev)
                 z_prev = z_cur
@@ -161,14 +163,20 @@ end
         compute_ohm_electric_field!(sim.fields, sim.basis_f64, sim.grid, 0)
 
         # Measure transverse magnetic perturbation amplitude and linear growth rate over t ∈ [15, 20]
-        a0 = hypot(abs(_mode1_complex(sim.fields.By[1], sim.basis_f64, sim.grid)),
-                   abs(_mode1_complex(sim.fields.Bz[1], sim.basis_f64, sim.grid)))
+        a0 = hypot(
+            abs(_mode1_complex(sim.fields.By[1], sim.basis_f64, sim.grid)),
+            abs(_mode1_complex(sim.fields.Bz[1], sim.basis_f64, sim.grid))
+        )
         run_simulation!(sim; t_end = 15.0, dt = 0.05)
-        a_mid = hypot(abs(_mode1_complex(sim.fields.By[1], sim.basis_f64, sim.grid)),
-                      abs(_mode1_complex(sim.fields.Bz[1], sim.basis_f64, sim.grid)))
+        a_mid = hypot(
+            abs(_mode1_complex(sim.fields.By[1], sim.basis_f64, sim.grid)),
+            abs(_mode1_complex(sim.fields.Bz[1], sim.basis_f64, sim.grid))
+        )
         run_simulation!(sim; t_end = 20.0, dt = 0.05)
-        a1 = hypot(abs(_mode1_complex(sim.fields.By[1], sim.basis_f64, sim.grid)),
-                   abs(_mode1_complex(sim.fields.Bz[1], sim.basis_f64, sim.grid)))
+        a1 = hypot(
+            abs(_mode1_complex(sim.fields.By[1], sim.basis_f64, sim.grid)),
+            abs(_mode1_complex(sim.fields.Bz[1], sim.basis_f64, sim.grid))
+        )
         gamma_pcai = log(a1 / a_mid) / 5.0
         # Instability amplifies transverse B mode with analytic PlasmaBO growth rate γ ≈ 0.17 Ω_i
         @test isfinite(a1) && a1 > 4.0 * a0

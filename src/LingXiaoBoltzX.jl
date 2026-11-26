@@ -65,53 +65,53 @@ end
 
 export GLLBasis, gll_basis
 export HybridUnits, to_normalized_velocity, to_si_velocity, to_normalized_length, to_si_length,
-       to_normalized_time, to_si_time, to_normalized_B, to_si_B, to_normalized_E, to_si_E,
-       to_normalized_density, to_si_density
+    to_normalized_time, to_si_time, to_normalized_B, to_si_B, to_normalized_E, to_si_E,
+    to_normalized_density, to_si_density
 export ka_vlasov_stage_update_1d!, cuda_backend
 export DGGrid, finest_level, n_levels, ndim_spatial, total_spatial_cells
 export DGHybridFields, fill_field_ghosts!, node_index_1d, node_index_2d, node_index_3d
 export AbstractBackgroundField, UniformBackgroundField, DipoleField, LineDipole2D,
-       evaluate_background_field, fill_background_field!
+    evaluate_background_field, fill_background_field!
 export FaceBC, DomainBoundaries, BoundaryCondition1D, DomainBoundaries2D, DomainBoundaries3D,
-       apply_domain_boundaries_fields!, apply_domain_boundaries_vlasov!
+    apply_domain_boundaries_fields!, apply_domain_boundaries_vlasov!
 export AbstractObstacle, SphericalObstacle, CylindricalObstacle, EllipsoidalObstacle,
-       is_inside_obstacle, obstacle_distance, obstacle_normal, build_obstacle_masks,
-       apply_obstacle_fields!, apply_obstacle_particles!
+    is_inside_obstacle, obstacle_distance, obstacle_normal, build_obstacle_masks,
+    apply_obstacle_fields!, apply_obstacle_particles!
 export AbstractCollisionOperator, BGKCollisionOperator, bgk_collision_step!,
-       DoughertyCollisionOperator, dougherty_collision_step!,
-       CoulombCollisionOperator, coulomb_collision_step!,
-       ExosphereProfile, exosphere_profile, IonNeutralSource, ion_source_step!
+    DoughertyCollisionOperator, dougherty_collision_step!,
+    CoulombCollisionOperator, coulomb_collision_step!,
+    ExosphereProfile, exosphere_profile, IonNeutralSource, ion_source_step!
 export IonSpecies, Proton, Alpha, Oxygen, MultiSpeciesState, compute_multispecies_moments!
 export AbstractConductanceModel, UniformConductance, SolarEUVConductance, CustomConductance,
-       IonosphereCoupler, update_ionosphere!, apply_ionosphere_fields_3d!, cross_polar_cap_potential
+    IonosphereCoupler, update_ionosphere!, apply_ionosphere_fields_3d!, cross_polar_cap_potential
 export electron_mobility_tensor, initialize_electron_pressure!,
-       advance_electron_pressure_pe!, advance_electron_pressure_cgl!,
-       cgl_pressure_divergence!, apply_inertial_screening!
+    advance_electron_pressure_pe!, advance_electron_pressure_cgl!,
+    cgl_pressure_divergence!, apply_inertial_screening!
 export PhasePatch, PhaseSpaceLevel, exchange_vlasov_ghosts!, active_block_ratio
 export activate_halo_blocks!, prune_empty_blocks!
 export spatial_derivative_mf!, compute_current_density!, compute_ohm_electric_field!,
-       faraday_glm_rhs!, solve_fields_subcycled!, solve_fields_implicit_midpoint!,
-       compute_faraday_nsub
+    faraday_glm_rhs!, solve_fields_subcycled!, solve_fields_implicit_midpoint!,
+    compute_faraday_nsub
 export solve_poisson_1d!, solve_poisson_amrex!, solve_poisson!, solve_quasineutral!
 export vlasov_stage_update!, compute_moments!, zhang_shu_limiter!,
-       subcell_limiter!, moment_preserving_limiter!, apply_limiter!
+    subcell_limiter!, moment_preserving_limiter!, apply_limiter!
 export VelocityShells, classify_velocity_shells, rodrigues_rotate,
-       boris_rotation_step!, boris_strang_hybrid_step!, lts_hybrid_step!, imex_ark2_hybrid_step!
+    boris_rotation_step!, boris_strang_hybrid_step!, lts_hybrid_step!, imex_ark2_hybrid_step!
 export prolongate_dg_1d!, restrict_dg_1d!, prolongate_dg_2d!, restrict_dg_2d!,
-       prolongate_dg_3d!, restrict_dg_3d!, prolongate_dg_child!,
-       prolongate_dg_fields!, prolongate_vlasov_from_coarse!,
-       average_down_dg_fields!, average_down_dg_vlasov!,
-       fill_coarse_fine_mortar_fields!, fill_coarse_fine_mortar_vlasov!,
-       reflux_coarse_fine_vlasov!, regrid_simulation!,
-       compute_level_vlasov_dt, compute_subcycle_dt, subcycle_amr_step!,
-       tag_by_current!, tag_by_density_gradient!, tag_by_modal_sensor!, RegridCallback
+    prolongate_dg_3d!, restrict_dg_3d!, prolongate_dg_child!,
+    prolongate_dg_fields!, prolongate_vlasov_from_coarse!,
+    average_down_dg_fields!, average_down_dg_vlasov!,
+    fill_coarse_fine_mortar_fields!, fill_coarse_fine_mortar_vlasov!,
+    reflux_coarse_fine_vlasov!, regrid_simulation!,
+    compute_level_vlasov_dt, compute_subcycle_dt, subcycle_amr_step!,
+    tag_by_current!, tag_by_density_gradient!, tag_by_modal_sensor!, RegridCallback
 export compute_vlasov_dt, ssp_rk3_hybrid_step!, ssp_rk2_lowstorage_hybrid_step!,
-       electrostatic_rk2_step!
+    electrostatic_rk2_step!
 export SimulationDiagnostics, compute_diagnostics, write_dg_plotfile,
-       save_checkpoint, load_checkpoint!, write_vtk_vdf,
-       AbstractCallback, SummaryCallback, PlotfileCallback, CheckpointCallback
+    save_checkpoint, load_checkpoint!, write_vtk_vdf,
+    AbstractCallback, SummaryCallback, PlotfileCallback, CheckpointCallback
 export Simulation, step!, run_simulation!,
-       init_maxwellian!, init_alfven_wave_1d!, init_alfven_wave_2d!, init_alfven_wave_3d!
+    init_maxwellian!, init_alfven_wave_1d!, init_alfven_wave_2d!, init_alfven_wave_3d!
 
 include("precompile.jl")
 

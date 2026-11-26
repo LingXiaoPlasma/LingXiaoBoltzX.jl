@@ -181,7 +181,7 @@ function update_ionosphere!(
             ip_m = ip == 1 ? np : ip - 1
             Φ_c = Φ[it, ip]
             Φ_tp = it == nt ? Φ_c : Φ[it + 1, ip]
-            Φ_tm = it == 1  ? Φ_c : Φ[it - 1, ip]
+            Φ_tm = it == 1 ? Φ_c : Φ[it - 1, ip]
             Φ_pp = Φ[it, ip_p]; Φ_pm = Φ[it, ip_m]
 
             d2θ = (Φ_tp - 2.0 * Φ_c + Φ_tm) / (dθ * dθ)
@@ -203,9 +203,9 @@ function update_ionosphere!(
         θ = iono.theta[it]; st = max(sin(θ), 1.0e-6)
         ip_p = ip == np ? 1 : ip + 1; ip_m = ip == 1 ? np : ip - 1
         Φ_tp = it == nt ? iono.Phi_iono[it, ip] : iono.Phi_iono[it + 1, ip]
-        Φ_tm = it == 1  ? iono.Phi_iono[it, ip] : iono.Phi_iono[it - 1, ip]
+        Φ_tm = it == 1 ? iono.Phi_iono[it, ip] : iono.Phi_iono[it - 1, ip]
         iono.E_theta[it, ip] = -(Φ_tp - Φ_tm) / (2.0 * R * dθ)
-        iono.E_phi[it, ip]   = -(iono.Phi_iono[it, ip_p] - iono.Phi_iono[it, ip_m]) / (2.0 * R * st * dφ)
+        iono.E_phi[it, ip] = -(iono.Phi_iono[it, ip_p] - iono.Phi_iono[it, ip_m]) / (2.0 * R * st * dφ)
     end
     return iono
 end

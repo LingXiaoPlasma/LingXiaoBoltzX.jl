@@ -105,13 +105,17 @@ function _compute_diagnostics_typed(
     elseif ND == 2
         SVector{NN, Float64}(ntuple(s -> wx[(s - 1) % P + 1] * wx[(s - 1) ÷ P + 1], Val(NN)))
     else
-        SVector{NN, Float64}(ntuple(s -> begin
-            ax = (s - 1) % P + 1
-            rem = (s - 1) ÷ P
-            ay = rem % P + 1
-            az = rem ÷ P + 1
-            wx[ax] * wx[ay] * wx[az]
-        end, Val(NN)))
+        SVector{NN, Float64}(
+            ntuple(
+                s -> begin
+                    ax = (s - 1) % P + 1
+                    rem = (s - 1) ÷ P
+                    ay = rem % P + 1
+                    az = rem ÷ P + 1
+                    wx[ax] * wx[ay] * wx[az]
+                end, Val(NN)
+            )
+        )
     end
 
     loc_mass = 0.0
@@ -185,11 +189,17 @@ function write_dg_plotfile(filename::AbstractString, sim; hdf5::Bool = false)
     inv_vol_ref = 1.0 / (2.0^ND)
     w_avg = Vector{Float64}(undef, nn)
     if ND == 1
-        for ax in 1:P; w_avg[ax] = wx[ax] * inv_vol_ref; end
+        for ax in 1:P
+            w_avg[ax] = wx[ax] * inv_vol_ref
+        end
     elseif ND == 2
-        for ay in 1:P, ax in 1:P; w_avg[node_index_2d(ax, ay, P)] = wx[ax] * wx[ay] * inv_vol_ref; end
+        for ay in 1:P, ax in 1:P
+            w_avg[node_index_2d(ax, ay, P)] = wx[ax] * wx[ay] * inv_vol_ref
+        end
     else
-        for az in 1:P, ay in 1:P, ax in 1:P; w_avg[node_index_3d(ax, ay, az, P)] = wx[ax] * wx[ay] * wx[az] * inv_vol_ref; end
+        for az in 1:P, ay in 1:P, ax in 1:P
+            w_avg[node_index_3d(ax, ay, az, P)] = wx[ax] * wx[ay] * wx[az] * inv_vol_ref
+        end
     end
 
     varnames = ["Bx", "By", "Bz", "Ex", "Ey", "Ez", "n", "ux", "uy", "uz"]

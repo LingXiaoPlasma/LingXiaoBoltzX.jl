@@ -19,19 +19,31 @@ function _vlasov_only_ssprk3_step!(sim::Simulation, dt::Float64)
     end
     # Stage 1: f1 = f0 + dt L(f0)
     exchange_vlasov_ghosts!(ps, geom, grid)
-    vlasov_stage_update!(ps, sim.fields, sim.basis_x, sim.basis_v, grid, 0.0, 1.0, dt;
-        dest_field = :rhs, src_field = :f, base_field = :f0)
-    for patch in values(ps.patches); copyto!(patch.f, patch.rhs); end
+    vlasov_stage_update!(
+        ps, sim.fields, sim.basis_x, sim.basis_v, grid, 0.0, 1.0, dt;
+        dest_field = :rhs, src_field = :f, base_field = :f0
+    )
+    for patch in values(ps.patches)
+        copyto!(patch.f, patch.rhs)
+    end
     # Stage 2: f2 = 3/4 f0 + 1/4 f1 + 1/4 dt L(f1)
     exchange_vlasov_ghosts!(ps, geom, grid)
-    vlasov_stage_update!(ps, sim.fields, sim.basis_x, sim.basis_v, grid, 0.75, 0.25, 0.25 * dt;
-        dest_field = :rhs, src_field = :f, base_field = :f0)
-    for patch in values(ps.patches); copyto!(patch.f, patch.rhs); end
+    vlasov_stage_update!(
+        ps, sim.fields, sim.basis_x, sim.basis_v, grid, 0.75, 0.25, 0.25 * dt;
+        dest_field = :rhs, src_field = :f, base_field = :f0
+    )
+    for patch in values(ps.patches)
+        copyto!(patch.f, patch.rhs)
+    end
     # Stage 3: f^{n+1} = 1/3 f0 + 2/3 f2 + 2/3 dt L(f2)
     exchange_vlasov_ghosts!(ps, geom, grid)
-    vlasov_stage_update!(ps, sim.fields, sim.basis_x, sim.basis_v, grid, 1.0 / 3.0, 2.0 / 3.0, (2.0 / 3.0) * dt;
-        dest_field = :rhs, src_field = :f, base_field = :f0)
-    for patch in values(ps.patches); copyto!(patch.f, patch.rhs); end
+    vlasov_stage_update!(
+        ps, sim.fields, sim.basis_x, sim.basis_v, grid, 1.0 / 3.0, 2.0 / 3.0, (2.0 / 3.0) * dt;
+        dest_field = :rhs, src_field = :f, base_field = :f0
+    )
+    for patch in values(ps.patches)
+        copyto!(patch.f, patch.rhs)
+    end
     sim.t += dt
     sim.step += 1
     return sim

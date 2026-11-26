@@ -112,21 +112,33 @@ function boris_rotation_step!(
                     ξ2 = 2.0 * (fy - (iy_s - 1)) - 1.0
                     ξ3 = 2.0 * (fz - (iz_s - 1)) - 1.0
                     # 3D tensor-product Lagrange interpolation
-                    w1 = ntuple(j -> begin
-                        xj = Float64(ξv[j]); lj = 1.0
-                        for k in 1:Pv; k == j && continue; lj *= (ξ1 - Float64(ξv[k])) / (xj - Float64(ξv[k])); end
-                        lj
-                    end, Val(Pv))
-                    w2 = ntuple(j -> begin
-                        xj = Float64(ξv[j]); lj = 1.0
-                        for k in 1:Pv; k == j && continue; lj *= (ξ2 - Float64(ξv[k])) / (xj - Float64(ξv[k])); end
-                        lj
-                    end, Val(Pv))
-                    w3 = ntuple(j -> begin
-                        xj = Float64(ξv[j]); lj = 1.0
-                        for k in 1:Pv; k == j && continue; lj *= (ξ3 - Float64(ξv[k])) / (xj - Float64(ξv[k])); end
-                        lj
-                    end, Val(Pv))
+                    w1 = ntuple(
+                        j -> begin
+                            xj = Float64(ξv[j]); lj = 1.0
+                            for k in 1:Pv
+                                k == j && continue; lj *= (ξ1 - Float64(ξv[k])) / (xj - Float64(ξv[k]))
+                            end
+                            lj
+                        end, Val(Pv)
+                    )
+                    w2 = ntuple(
+                        j -> begin
+                            xj = Float64(ξv[j]); lj = 1.0
+                            for k in 1:Pv
+                                k == j && continue; lj *= (ξ2 - Float64(ξv[k])) / (xj - Float64(ξv[k]))
+                            end
+                            lj
+                        end, Val(Pv)
+                    )
+                    w3 = ntuple(
+                        j -> begin
+                            xj = Float64(ξv[j]); lj = 1.0
+                            for k in 1:Pv
+                                k == j && continue; lj *= (ξ3 - Float64(ξv[k])) / (xj - Float64(ξv[k]))
+                            end
+                            lj
+                        end, Val(Pv)
+                    )
                     val = 0.0
                     for k3 in 1:Pv
                         s2 = 0.0
@@ -174,7 +186,9 @@ function boris_strang_hybrid_step!(sim, dt::Real)
     end
 
     # 2-stage SSP-RK2 on spatial advection + E acceleration
-    for lev in 0:(nlev - 1); _copy_patch_field!(sim.phase[lev + 1], :f0, :f); end
+    for lev in 0:(nlev - 1)
+        _copy_patch_field!(sim.phase[lev + 1], :f0, :f)
+    end
     _exchange_all_vlasov_ghosts!(sim)
     for lev in 0:(nlev - 1)
         vlasov_stage_update!(sim.phase[lev + 1], sim.fields, sim.basis_x, sim.basis_v, grid, 0.0, 1.0, dt_f; dest_field = :rhs, src_field = :f, base_field = :f0)

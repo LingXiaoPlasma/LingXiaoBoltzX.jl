@@ -13,7 +13,7 @@ end
 "Standard proton ion species (`q = 1, m = 1, q/m = 1`)."
 Proton() = IonSpecies(:proton, 1.0, 1.0, 1.0)
 "Standard alpha particle (`He²⁺`) ion species (`q = 2, m = 4, q/m = 0.5`)."
-Alpha()  = IonSpecies(:alpha, 0.5, 2.0, 4.0)
+Alpha() = IonSpecies(:alpha, 0.5, 2.0, 4.0)
 "Standard singly ionized oxygen (`O⁺`) ion species (`q = 1, m = 16, q/m = 1/16`)."
 Oxygen() = IonSpecies(:oxygen, 1.0 / 16.0, 1.0, 16.0)
 
@@ -45,7 +45,7 @@ function MultiSpeciesState(
     nn = grid.P^ND
     phases = [
         [PhaseSpaceLevel(FT, grid, lev; sparse = sparse, low_storage = low_storage, chunk_v = chunk_v) for lev in 0:(nlev - 1)]
-        for _ in 1:ns
+            for _ in 1:ns
     ]
     alloc_s() = [[allocate_field_mf(grid, lev, nn, 1; init_val = 0.0) for lev in 0:(nlev - 1)] for _ in 1:ns]
     return MultiSpeciesState{ND, FT}(species, phases, alloc_s(), alloc_s(), alloc_s(), alloc_s())
@@ -95,7 +95,7 @@ function compute_multispecies_moments!(
             rx, ry, rz = AMReX.bounds(vbx)
             @inbounds for c in 1:nn, k in rz, j in ry, i in rx
                 zn = Zs * ns_a[i, j, k, c]
-                nt[i, j, k, c]  += zn
+                nt[i, j, k, c] += zn
                 uxt[i, j, k, c] += zn * uxs[i, j, k, c]
                 uyt[i, j, k, c] += zn * uys[i, j, k, c]
                 uzt[i, j, k, c] += zn * uzs[i, j, k, c]
@@ -111,7 +111,7 @@ function compute_multispecies_moments!(
         @inbounds for c in 1:nn, k in rz, j in ry, i in rx
             nv = nt[i, j, k, c]
             inv_n = inv(max(nv, nf))
-            na[i, j, k, c]  = nv
+            na[i, j, k, c] = nv
             uxa[i, j, k, c] = uxt[i, j, k, c] * inv_n
             uya[i, j, k, c] = uyt[i, j, k, c] * inv_n
             uza[i, j, k, c] = uzt[i, j, k, c] * inv_n

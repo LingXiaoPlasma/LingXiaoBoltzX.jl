@@ -34,7 +34,9 @@ using LingXiaoBoltzX
             save_checkpoint(ckpt, sim)
 
             # Advance original 2 more steps
-            for _ in 1:2; step!(sim; dt = 0.01); end
+            for _ in 1:2
+                step!(sim; dt = 0.01)
+            end
             d_orig = compute_diagnostics(sim)
 
             # Reload into a fresh Simulation and advance 2 steps
@@ -45,7 +47,9 @@ using LingXiaoBoltzX
             )
             load_checkpoint!(ckpt, sim2)
             @test sim2.step == 4 && sim2.t ≈ 0.04
-            for _ in 1:2; step!(sim2; dt = 0.01); end
+            for _ in 1:2
+                step!(sim2; dt = 0.01)
+            end
             d_rest = compute_diagnostics(sim2)
             @test abs(d_orig.mass - d_rest.mass) < 1.0e-13
             @test abs(d_orig.magnetic_energy - d_rest.magnetic_energy) < 1.0e-13

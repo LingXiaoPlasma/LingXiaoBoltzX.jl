@@ -103,17 +103,17 @@ function _build_patch_neighbors!(
 
         # Velocity neighbors ±vx, ±vy, ±vz
         ivx_p = ivx < nvx ? ivx + Int32(1) : (periodic_v ? Int32(1) : Int32(0))
-        ivx_m = ivx > 1   ? ivx - Int32(1) : (periodic_v ? Int32(nvx) : Int32(0))
+        ivx_m = ivx > 1 ? ivx - Int32(1) : (periodic_v ? Int32(nvx) : Int32(0))
         ivx_p > 0 && (nbrs[v_off + 1, b] = get(cmap, (i, j, k, ivx_p, ivy, ivz), Int32(0)))
         ivx_m > 0 && (nbrs[v_off + 2, b] = get(cmap, (i, j, k, ivx_m, ivy, ivz), Int32(0)))
 
         ivy_p = ivy < nvy ? ivy + Int32(1) : (periodic_v ? Int32(1) : Int32(0))
-        ivy_m = ivy > 1   ? ivy - Int32(1) : (periodic_v ? Int32(nvy) : Int32(0))
+        ivy_m = ivy > 1 ? ivy - Int32(1) : (periodic_v ? Int32(nvy) : Int32(0))
         ivy_p > 0 && (nbrs[v_off + 3, b] = get(cmap, (i, j, k, ivx, ivy_p, ivz), Int32(0)))
         ivy_m > 0 && (nbrs[v_off + 4, b] = get(cmap, (i, j, k, ivx, ivy_m, ivz), Int32(0)))
 
         ivz_p = ivz < nvz ? ivz + Int32(1) : (periodic_v ? Int32(1) : Int32(0))
-        ivz_m = ivz > 1   ? ivz - Int32(1) : (periodic_v ? Int32(nvz) : Int32(0))
+        ivz_m = ivz > 1 ? ivz - Int32(1) : (periodic_v ? Int32(nvz) : Int32(0))
         ivz_p > 0 && (nbrs[v_off + 5, b] = get(cmap, (i, j, k, ivx, ivy, ivz_p), Int32(0)))
         ivz_m > 0 && (nbrs[v_off + 6, b] = get(cmap, (i, j, k, ivx, ivy, ivz_m), Int32(0)))
     end
@@ -299,7 +299,7 @@ function _build_mpi_ghost_plan(
                 sr = ranks[sg + 1]
                 srx, sry, srz = boxes[sg + 1]
                 s_lo = ax == 1 ? first(srx) : (ax == 2 ? first(sry) : first(srz))
-                s_hi = ax == 1 ? last(srx)  : (ax == 2 ? last(sry)  : last(srz))
+                s_hi = ax == 1 ? last(srx) : (ax == 2 ? last(sry) : last(srz))
 
                 if src_side == 1
                     (s_lo == dlo && !is_per) && continue
@@ -333,15 +333,15 @@ function _build_mpi_ghost_plan(
 
                     if sr == myproc
                         n_src_fc = ax == 1 ? (length(sry) * length(srz)) :
-                                   ax == 2 ? (length(srx) * length(srz)) :
-                                             (length(srx) * length(sry))
+                            ax == 2 ? (length(srx) * length(srz)) :
+                            (length(srx) * length(sry))
                         fc_to_slot = zeros(Int, n_src_fc)
                         slot = 0
                         for k in ov_z, j in ov_y, i in ov_x
                             slot += 1
                             fc = ax == 1 ? _face_cell_index_x(j, k, sry, srz) :
-                                 ax == 2 ? _face_cell_index_y(i, k, srx, srz) :
-                                           _face_cell_index_z(i, j, srx, sry)
+                                ax == 2 ? _face_cell_index_y(i, k, srx, srz) :
+                                _face_cell_index_z(i, j, srx, sry)
                             fc_to_slot[fc] = slot
                         end
                         full = (n_ov == n_src_fc) && all(idx -> fc_to_slot[idx] == idx, 1:n_src_fc)
@@ -350,15 +350,15 @@ function _build_mpi_ghost_plan(
                     else
                         # dr == myproc
                         n_dst_fc = ax == 1 ? (length(dry_b) * length(drz_b)) :
-                                   ax == 2 ? (length(drx_b) * length(drz_b)) :
-                                             (length(drx_b) * length(dry_b))
+                            ax == 2 ? (length(drx_b) * length(drz_b)) :
+                            (length(drx_b) * length(dry_b))
                         dst_fc = Vector{Int}(undef, n_ov)
                         slot = 0
                         for k in ov_z, j in ov_y, i in ov_x
                             slot += 1
                             dst_fc[slot] = ax == 1 ? _face_cell_index_x(j, k, dry_b, drz_b) :
-                                           ax == 2 ? _face_cell_index_y(i, k, drx_b, drz_b) :
-                                                     _face_cell_index_z(i, j, drx_b, dry_b)
+                                ax == 2 ? _face_cell_index_y(i, k, drx_b, drz_b) :
+                                _face_cell_index_z(i, j, drx_b, dry_b)
                         end
                         direct = (n_ov == n_dst_fc) && all(idx -> dst_fc[idx] == idx, 1:n_dst_fc)
                         buf = direct ? zeros(FT, 0, 0, 0, 0, 0, 0) : zeros(FT, Pv, Pv, Pv, nf, n_ov, nv_tot)
@@ -746,7 +746,7 @@ function _exchange_axis_local!(
 
     for src in patch_list
         src_lo = AX == 1 ? first(src.rx) : (AX == 2 ? first(src.ry) : first(src.rz))
-        src_hi = AX == 1 ? last(src.rx)  : (AX == 2 ? last(src.ry)  : last(src.rz))
+        src_hi = AX == 1 ? last(src.rx) : (AX == 2 ? last(src.ry) : last(src.rz))
         coords = src.block_coords
         f = src.f
         Nv = src.Nv

@@ -55,11 +55,13 @@ function BoundaryCondition1D(;
     )
     b3 = length(B_sw) == 2 ? (0.0, B_sw[1], B_sw[2]) : B_sw
     p = FaceBC(:periodic)
-    return DomainBoundaries((
-        FaceBC(left; n_sw = n_sw, u_sw = u_sw, vth_sw = vth_sw, B_sw = b3),
-        FaceBC(right; n_sw = n_sw, u_sw = u_sw, vth_sw = vth_sw, B_sw = b3),
-        p, p, p, p,
-    ))
+    return DomainBoundaries(
+        (
+            FaceBC(left; n_sw = n_sw, u_sw = u_sw, vth_sw = vth_sw, B_sw = b3),
+            FaceBC(right; n_sw = n_sw, u_sw = u_sw, vth_sw = vth_sw, B_sw = b3),
+            p, p, p, p,
+        )
+    )
 end
 
 "Construct a 2D `DomainBoundaries` from per-face `FaceBC` specifications `(x_lo, x_hi, y_lo, y_hi)`."
@@ -116,8 +118,8 @@ function apply_domain_boundaries_fields!(
 
         for ax in 1:ND
             for (is_lo, face_idx, dom_edge, face_a, inner_a) in (
-                    (true,  2 * ax - 1, dlo[ax], 1, 2),
-                    (false, 2 * ax,     dhi[ax], P, P - 1),
+                    (true, 2 * ax - 1, dlo[ax], 1, 2),
+                    (false, 2 * ax, dhi[ax], P, P - 1),
                 )
                 bc = bcs.faces[face_idx]
                 bc.kind === :periodic && continue
@@ -133,15 +135,21 @@ function apply_domain_boundaries_fields!(
                     sp_f = _vol_node_from_face(Val(ND), Val(ax), face_a, s, P)
                     sp_i = _vol_node_from_face(Val(ND), Val(ax), inner_a, s, P)
                     if bc.kind === :inflow
-                        if ND >= 2; bx_a[i, j, k, sp_f] = bc.B_sw[1]; end
+                        if ND >= 2
+                            bx_a[i, j, k, sp_f] = bc.B_sw[1]
+                        end
                         by_a[i, j, k, sp_f] = bc.B_sw[2]
                         bz_a[i, j, k, sp_f] = bc.B_sw[3]
                     elseif bc.kind === :outflow || bc.kind === :reflecting
-                        if ND >= 2; bx_a[i, j, k, sp_f] = bx_a[i, j, k, sp_i]; end
+                        if ND >= 2
+                            bx_a[i, j, k, sp_f] = bx_a[i, j, k, sp_i]
+                        end
                         by_a[i, j, k, sp_f] = by_a[i, j, k, sp_i]
                         bz_a[i, j, k, sp_f] = bz_a[i, j, k, sp_i]
                     elseif bc.kind === :conducting_wall
-                        if ND >= 2; bx_a[i, j, k, sp_f] = bx_a[i, j, k, sp_i]; end
+                        if ND >= 2
+                            bx_a[i, j, k, sp_f] = bx_a[i, j, k, sp_i]
+                        end
                         by_a[i, j, k, sp_f] = by_a[i, j, k, sp_i]
                         bz_a[i, j, k, sp_f] = bz_a[i, j, k, sp_i]
                         # Zero tangential E on conducting wall
@@ -190,8 +198,8 @@ function apply_domain_boundaries_vlasov!(
 
         for ax in 1:ND
             for (is_lo, face_idx, dom_edge, face_a) in (
-                    (true,  2 * ax - 1, dlo[ax], 1),
-                    (false, 2 * ax,     dhi[ax], P),
+                    (true, 2 * ax - 1, dlo[ax], 1),
+                    (false, 2 * ax, dhi[ax], P),
                 )
                 bc = bcs.faces[face_idx]
                 bc.kind === :periodic && continue
@@ -208,8 +216,8 @@ function apply_domain_boundaries_vlasov!(
                     kr = ax == 3 ? (dom_edge:dom_edge) : rz
                     @inbounds for k in kr, j in jr, i in ir
                         fc = ax == 1 ? _face_cell_index_x(j, k, ry, rz) :
-                             ax == 2 ? _face_cell_index_y(i, k, rx, rz) :
-                                       _face_cell_index_z(i, j, rx, ry)
+                            ax == 2 ? _face_cell_index_y(i, k, rx, rz) :
+                            _face_cell_index_z(i, j, rx, ry)
                         for ivz in 1:Nv[3], ivy in 1:Nv[2], ivx in 1:Nv[1]
                             iv = _v_linear(ivx, ivy, ivz, Nv)
                             for s in 1:nf, δ in 1:Pv, γ in 1:Pv, β in 1:Pv
@@ -230,8 +238,8 @@ function apply_domain_boundaries_vlasov!(
                         (ax == 3 && ck != dom_edge) && continue
                         ivx, ivy, ivz = Int(coords[4, b]), Int(coords[5, b]), Int(coords[6, b])
                         fc = ax == 1 ? _face_cell_index_x(cj, ck, ry, rz) :
-                             ax == 2 ? _face_cell_index_y(ci, ck, rx, rz) :
-                                       _face_cell_index_z(ci, cj, rx, ry)
+                            ax == 2 ? _face_cell_index_y(ci, ck, rx, rz) :
+                            _face_cell_index_z(ci, cj, rx, ry)
                         # Mirror velocity block index along normal axis ax
                         m_ivx = ax == 1 ? (Nv[1] + 1 - ivx) : ivx
                         m_ivy = ax == 2 ? (Nv[2] + 1 - ivy) : ivy

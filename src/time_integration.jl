@@ -171,8 +171,10 @@ function _sync_amr_em_fields!(sim)
     grid = sim.grid
     nlev = n_levels(grid)
     nlev <= 1 && return nothing
-    em_vecs = (sim.fields.Bx, sim.fields.By, sim.fields.Bz, sim.fields.psi,
-               sim.fields.Ex, sim.fields.Ey, sim.fields.Ez)
+    em_vecs = (
+        sim.fields.Bx, sim.fields.By, sim.fields.Bz, sim.fields.psi,
+        sim.fields.Ex, sim.fields.Ey, sim.fields.Ez,
+    )
     for lev in (nlev - 1):-1:1
         for fv in em_vecs
             average_down_dg_fields!(fv[lev], fv[lev + 1], sim.basis_f64, grid, lev - 1)
@@ -325,7 +327,9 @@ function ssp_rk3_hybrid_step!(sim, dt::Real)
     # 3. Second Faraday half-step (B^{n+1/2} -> B^{n+1})
     @timeit sim.timer "Field Subcycle" _advance_fields_half!(sim, 0.5 * dt_f, n_half)
     if sim.bcs !== nothing
-        for lev in 0:(nlev - 1); apply_domain_boundaries_fields!(sim.fields, grid, sim.bcs, lev); end
+        for lev in 0:(nlev - 1)
+            apply_domain_boundaries_fields!(sim.fields, grid, sim.bcs, lev)
+        end
     end
     _sync_amr_levels!(sim)
     return nothing
@@ -423,6 +427,7 @@ function electrostatic_rk2_step!(sim, dt::Real; mode::Symbol = :poisson)
                 )
             end
         end
+        return
     end
 
     # Stage 1

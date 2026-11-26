@@ -66,8 +66,8 @@ function Simulation(;
         N_cells::Union{Int, Tuple} = (dim == 1 ? (16,) : dim == 2 ? (8, 8) : (4, 4, 4)),
         x_bounds::Union{Tuple{Real, Real}, Tuple} = (
             dim == 1 ? ((0.0, 2π),) :
-            dim == 2 ? ((0.0, 2π), (0.0, 2π)) :
-                       ((0.0, 2π), (0.0, 2π), (0.0, 2π))
+                dim == 2 ? ((0.0, 2π), (0.0, 2π)) :
+                ((0.0, 2π), (0.0, 2π), (0.0, 2π))
         ),
         Nv::Union{Int, NTuple{3, Int}} = (8, 8, 8),
         v_bounds::Union{Tuple{Real, Real}, NTuple{3, Tuple{Real, Real}}} = ((-3.0, 3.0), (-3.0, 3.0), (-3.0, 3.0)),
@@ -145,7 +145,7 @@ function Simulation(;
     end
 
     bx0_val = Bx0 === nothing ? (dim == 1 ? 1.0 : 0.0) : Float64(Bx0)
-    ch_val  = ch  === nothing ? (dim >= 2 ? 1.0 : 0.0) : Float64(ch)
+    ch_val = ch === nothing ? (dim >= 2 ? 1.0 : 0.0) : Float64(ch)
 
     grid = DGGrid{dim}(
         n_sp, xb, nv3, vb3;
@@ -167,9 +167,9 @@ function Simulation(;
     low_st = (stepper in (:lowstorage_rk2, :poisson_rk2, :quasineutral))
     ms_state = species === nothing ? nothing : MultiSpeciesState(FT, species, grid; sparse = sparse, low_storage = low_st, chunk_v = chunk_v)
     phase = ms_state !== nothing ? ms_state.phases[1] : [
-        PhaseSpaceLevel(FT, grid, lev; sparse = sparse, low_storage = low_st, chunk_v = chunk_v)
-        for lev in 0:(nlev - 1)
-    ]
+            PhaseSpaceLevel(FT, grid, lev; sparse = sparse, low_storage = low_st, chunk_v = chunk_v)
+            for lev in 0:(nlev - 1)
+        ]
     obs_masks = obstacle === nothing ? nothing : build_obstacle_masks(obstacle, bx_f64, grid)
 
     return Simulation{dim, FT, P, Pv}(

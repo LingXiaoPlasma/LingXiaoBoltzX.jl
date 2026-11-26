@@ -36,8 +36,10 @@ using LingXiaoBoltzX
         errs = Float64[]
         Ns = (8, 16, 32)
         for Nx in Ns
-            g = DGGrid{1}((Nx,), ((0.0, L),), (2, 2, 2), ((-1.0, 1.0), (-1.0, 1.0), (-1.0, 1.0));
-                          P = P, max_grid_size = 4)
+            g = DGGrid{1}(
+                (Nx,), ((0.0, L),), (2, 2, 2), ((-1.0, 1.0), (-1.0, 1.0), (-1.0, 1.0));
+                P = P, max_grid_size = 4
+            )
             geom = AMReX.geometry(g, 0)
             u_mf = LingXiaoBoltzX.allocate_field_mf(g, 0, P, 1)
             du_mf = LingXiaoBoltzX.allocate_field_mf(g, 0, P, 1)
@@ -64,8 +66,10 @@ using LingXiaoBoltzX
         @test slope > 2.8
 
         # 2D derivative accuracy on 4-patch BoxArray
-        g2 = DGGrid{2}((8, 8), ((0.0, L), (0.0, L)), (2, 2, 2), ((-1.0, 1.0), (-1.0, 1.0), (-1.0, 1.0));
-                       P = P, max_grid_size = 4)
+        g2 = DGGrid{2}(
+            (8, 8), ((0.0, L), (0.0, L)), (2, 2, 2), ((-1.0, 1.0), (-1.0, 1.0), (-1.0, 1.0));
+            P = P, max_grid_size = 4
+        )
         geom2 = AMReX.geometry(g2, 0)
         u2 = LingXiaoBoltzX.allocate_field_mf(g2, 0, P^2, 1)
         du2 = LingXiaoBoltzX.allocate_field_mf(g2, 0, P^2, 1)

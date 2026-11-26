@@ -38,14 +38,16 @@ function run_demo_amr_regrid(; t_end::Real = 0.2, dt::Real = 0.0025)
         step!(sim; dt = dt)
         if s == regrid_step
             t_regrid = sim.t
-            regrid_simulation!(sim, (lev, tags, time) -> begin
-                AMReX.each_fab(tags) do _, vbx, tarr
-                    rx, ry, rz = AMReX.bounds(vbx)
-                    for k in rz, j in ry, i in rx
-                        tarr[i, j, k, 1] = (i <= 3) ? Int8(AMReX.TagSet) : Int8(AMReX.TagClear)
+            regrid_simulation!(
+                sim, (lev, tags, time) -> begin
+                    AMReX.each_fab(tags) do _, vbx, tarr
+                        rx, ry, rz = AMReX.bounds(vbx)
+                        for k in rz, j in ry, i in rx
+                            tarr[i, j, k, 1] = (i <= 3) ? Int8(AMReX.TagSet) : Int8(AMReX.TagClear)
+                        end
                     end
                 end
-            end)
+            )
         end
         push!(ts, sim.t)
         push!(rel_mass_err, abs(compute_diagnostics(sim; lev = 0).mass - mass0) / mass0)

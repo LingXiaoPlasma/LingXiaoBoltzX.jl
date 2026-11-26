@@ -51,14 +51,14 @@ try
     println("\n[5/7] Running Demo 5: Ion Acoustic Wave (FLEKS/Hybrid-VPIC Deck)...")
     include(joinpath(@__DIR__, "..", "examples", "demo_iaw.jl"))
     res_iaw = run_demo_iaw()
-    println("  ω_fit = $(round(res_iaw.omega_fit, digits=4)) (ref $(res_iaw.omega_ref)), γ_fit = $(round(res_iaw.gamma_fit, digits=4)) (ref $(res_iaw.gamma_ref))")
+    println("  ω_fit = $(round(res_iaw.omega_fit, digits = 4)) (ref $(res_iaw.omega_ref)), γ_fit = $(round(res_iaw.gamma_fit, digits = 4)) (ref $(res_iaw.gamma_ref))")
     plot_demo_iaw(res_iaw, joinpath(FIGS_DIR, "fig_demo_iaw.png"))
     println("  ✓ fig_demo_iaw.png")
 
     println("\n[6/7] Running Demo 6: Proton Cyclotron Anisotropy Instability (PCAI)...")
     include(joinpath(@__DIR__, "..", "examples", "demo_pcai.jl"))
     res_pcai = run_demo_pcai()
-    println("  |δB⊥| peak = $(round(maximum(res_pcai.dB), sigdigits=3)), T⊥/T∥: $(round(res_pcai.aniso[1], digits=2)) -> $(round(res_pcai.aniso[end], digits=2))")
+    println("  |δB⊥| peak = $(round(maximum(res_pcai.dB), sigdigits = 3)), T⊥/T∥: $(round(res_pcai.aniso[1], digits = 2)) -> $(round(res_pcai.aniso[end], digits = 2))")
     plot_demo_pcai(res_pcai, joinpath(FIGS_DIR, "fig_demo_pcai.png"))
     println("  ✓ fig_demo_pcai.png")
 

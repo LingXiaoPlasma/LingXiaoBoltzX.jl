@@ -49,7 +49,7 @@ end
         u_L_ext = u_arr[i - 1, j, k, P]
         u_R_ext = u_arr[i + 1, j, k, 1]
         sat1 = -0.5 * (u_L_ext - u1) * winv1
-        satP =  0.5 * (u_R_ext - uP) * winvP
+        satP = 0.5 * (u_R_ext - uP) * winvP
         for a in 1:P
             vol = 0.0
             for m in 1:P
@@ -73,7 +73,7 @@ end
             u1 = u_arr[i, j, k, 1 + base]
             uP = u_arr[i, j, k, P + base]
             sat1 = -0.5 * (u_arr[i - 1, j, k, P + base] - u1) * winv1
-            satP =  0.5 * (u_arr[i + 1, j, k, 1 + base] - uP) * winvP
+            satP = 0.5 * (u_arr[i + 1, j, k, 1 + base] - uP) * winvP
             for ax in 1:P
                 vol = 0.0
                 for m in 1:P
@@ -97,7 +97,7 @@ end
             u1 = u_arr[i, j, k, node_index_2d(ax, 1, P)]
             uP = u_arr[i, j, k, node_index_2d(ax, P, P)]
             sat1 = -0.5 * (u_arr[i, j - 1, k, node_index_2d(ax, P, P)] - u1) * winv1
-            satP =  0.5 * (u_arr[i, j + 1, k, node_index_2d(ax, 1, P)] - uP) * winvP
+            satP = 0.5 * (u_arr[i, j + 1, k, node_index_2d(ax, 1, P)] - uP) * winvP
             for ay in 1:P
                 vol = 0.0
                 for m in 1:P
@@ -121,7 +121,7 @@ end
             u1 = u_arr[i, j, k, node_index_3d(1, ay, az, P)]
             uP = u_arr[i, j, k, node_index_3d(P, ay, az, P)]
             sat1 = -0.5 * (u_arr[i - 1, j, k, node_index_3d(P, ay, az, P)] - u1) * winv1
-            satP =  0.5 * (u_arr[i + 1, j, k, node_index_3d(1, ay, az, P)] - uP) * winvP
+            satP = 0.5 * (u_arr[i + 1, j, k, node_index_3d(1, ay, az, P)] - uP) * winvP
             for ax in 1:P
                 vol = 0.0
                 for m in 1:P
@@ -145,7 +145,7 @@ end
             u1 = u_arr[i, j, k, node_index_3d(ax, 1, az, P)]
             uP = u_arr[i, j, k, node_index_3d(ax, P, az, P)]
             sat1 = -0.5 * (u_arr[i, j - 1, k, node_index_3d(ax, P, az, P)] - u1) * winv1
-            satP =  0.5 * (u_arr[i, j + 1, k, node_index_3d(ax, 1, az, P)] - uP) * winvP
+            satP = 0.5 * (u_arr[i, j + 1, k, node_index_3d(ax, 1, az, P)] - uP) * winvP
             for ay in 1:P
                 vol = 0.0
                 for m in 1:P
@@ -169,7 +169,7 @@ end
             u1 = u_arr[i, j, k, node_index_3d(ax, ay, 1, P)]
             uP = u_arr[i, j, k, node_index_3d(ax, ay, P, P)]
             sat1 = -0.5 * (u_arr[i, j, k - 1, node_index_3d(ax, ay, P, P)] - u1) * winv1
-            satP =  0.5 * (u_arr[i, j, k + 1, node_index_3d(ax, ay, 1, P)] - uP) * winvP
+            satP = 0.5 * (u_arr[i, j, k + 1, node_index_3d(ax, ay, 1, P)] - uP) * winvP
             for az in 1:P
                 vol = 0.0
                 for m in 1:P
@@ -354,16 +354,16 @@ function compute_ohm_electric_field!(
         b0x_arr = has_B0 ? AMReX.array4(fields.B0x[L], mfi) : bx_arr
         b0y_arr = has_B0 ? AMReX.array4(fields.B0y[L], mfi) : by_arr
         b0z_arr = has_B0 ? AMReX.array4(fields.B0z[L], mfi) : bz_arr
-        n_arr  = AMReX.array4(fields.n[L], mfi)
+        n_arr = AMReX.array4(fields.n[L], mfi)
         ux_arr = AMReX.array4(fields.ux[L], mfi)
         uy_arr = AMReX.array4(fields.uy[L], mfi)
         uz_arr = AMReX.array4(fields.uz[L], mfi)
         jx_arr = AMReX.array4(fields.Jx[L], mfi)
         jy_arr = AMReX.array4(fields.Jy[L], mfi)
         jz_arr = AMReX.array4(fields.Jz[L], mfi)
-        dpx    = AMReX.array4(fields.d1[L], mfi)
-        dpy    = AMReX.array4(fields.d2[L], mfi)
-        dpz    = AMReX.array4(fields.d3[L], mfi)
+        dpx = AMReX.array4(fields.d1[L], mfi)
+        dpy = AMReX.array4(fields.d2[L], mfi)
+        dpz = AMReX.array4(fields.d3[L], mfi)
         rx, ry, rz = AMReX.bounds(vbx)
 
         _ohm_fab_loop!(
@@ -513,7 +513,7 @@ function faraday_glm_rhs!(
             AMReX.each_fab(rPsi) do mfi, vbx, rp_arr
                 d1a = AMReX.array4(d1, mfi)
                 d2a = AMReX.array4(d2, mfi)
-                pa  = AMReX.array4(psi, mfi)
+                pa = AMReX.array4(psi, mfi)
                 rx, ry, rz = AMReX.bounds(vbx)
                 _rpsi_fab_loop_2d!(rp_arr, d1a, d2a, pa, rx, ry, rz, nn, ch2, damp)
             end
@@ -554,7 +554,7 @@ function faraday_glm_rhs!(
                 d1a = AMReX.array4(d1, mfi)
                 d2a = AMReX.array4(d2, mfi)
                 d3a = AMReX.array4(d3, mfi)
-                pa  = AMReX.array4(psi, mfi)
+                pa = AMReX.array4(psi, mfi)
                 rx, ry, rz = AMReX.bounds(vbx)
                 _rpsi_fab_loop_3d!(rp_arr, d1a, d2a, d3a, pa, rx, ry, rz, nn, ch2, damp)
             end
@@ -740,33 +740,41 @@ function solve_fields_subcycled!(
 
     for _ in 1:n_sub
         # Stage 1: save B0 and advance B <- B0 + dt_sub * L(B0)
-        compute_ohm_electric_field!(fields, basis, grid, lev;
+        compute_ohm_electric_field!(
+            fields, basis, grid, lev;
             Te = Te, gamma_e = gamma_e, electron_model = electron_model,
-            electron_mass = electron_mass, nu_en = nu_en, un = un, eta = eta, n_floor = n_floor)
+            electron_mass = electron_mass, nu_en = nu_en, un = un, eta = eta, n_floor = n_floor
+        )
         post_ohm_fn !== nothing && post_ohm_fn(lev)
         faraday_glm_rhs!(fields, basis, grid, lev; eta_h = eta_h, upwind_fields = upwind_fields)
         _fused_field_rk_update!(Bx, By, Bz, psi, Bx0, By0, Bz0, psi0, rBx, rBy, rBz, rPsi, nn, Val(ND), 1, dt_sub)
 
         # Stage 2: B <- 3/4 B0 + 1/4 B + 1/4 dt_sub L(B)
-        compute_ohm_electric_field!(fields, basis, grid, lev;
+        compute_ohm_electric_field!(
+            fields, basis, grid, lev;
             Te = Te, gamma_e = gamma_e, electron_model = electron_model,
-            electron_mass = electron_mass, nu_en = nu_en, un = un, eta = eta, n_floor = n_floor)
+            electron_mass = electron_mass, nu_en = nu_en, un = un, eta = eta, n_floor = n_floor
+        )
         post_ohm_fn !== nothing && post_ohm_fn(lev)
         faraday_glm_rhs!(fields, basis, grid, lev; eta_h = eta_h, upwind_fields = upwind_fields)
         _fused_field_rk_update!(Bx, By, Bz, psi, Bx0, By0, Bz0, psi0, rBx, rBy, rBz, rPsi, nn, Val(ND), 2, dt_sub)
 
         # Stage 3: B <- 1/3 B0 + 2/3 B + 2/3 dt_sub L(B)
-        compute_ohm_electric_field!(fields, basis, grid, lev;
+        compute_ohm_electric_field!(
+            fields, basis, grid, lev;
             Te = Te, gamma_e = gamma_e, electron_model = electron_model,
-            electron_mass = electron_mass, nu_en = nu_en, un = un, eta = eta, n_floor = n_floor)
+            electron_mass = electron_mass, nu_en = nu_en, un = un, eta = eta, n_floor = n_floor
+        )
         post_ohm_fn !== nothing && post_ohm_fn(lev)
         faraday_glm_rhs!(fields, basis, grid, lev; eta_h = eta_h, upwind_fields = upwind_fields)
         _fused_field_rk_update!(Bx, By, Bz, psi, Bx0, By0, Bz0, psi0, rBx, rBy, rBz, rPsi, nn, Val(ND), 3, dt_sub)
     end
 
-    compute_ohm_electric_field!(fields, basis, grid, lev;
+    compute_ohm_electric_field!(
+        fields, basis, grid, lev;
         Te = Te, gamma_e = gamma_e, electron_model = electron_model,
-        electron_mass = electron_mass, nu_en = nu_en, un = un, eta = eta, n_floor = n_floor)
+        electron_mass = electron_mass, nu_en = nu_en, un = un, eta = eta, n_floor = n_floor
+    )
     post_ohm_fn !== nothing && post_ohm_fn(lev)
     return nothing
 end
@@ -804,12 +812,14 @@ function solve_fields_implicit_midpoint!(
     n_fields = ND == 1 ? 2 : 4
     n_tot = n_fields * n1
 
-    ohm_kw = (; Te = Te, gamma_e = gamma_e, electron_model = electron_model,
-                electron_mass = electron_mass, nu_en = nu_en, un = un, eta = eta, n_floor = n_floor)
+    ohm_kw = (;
+        Te = Te, gamma_e = gamma_e, electron_model = electron_model,
+        electron_mass = electron_mass, nu_en = nu_en, un = un, eta = eta, n_floor = n_floor,
+    )
     far_kw = (; eta_h = eta_h, upwind_fields = upwind_fields)
 
     state_mfs = ND == 1 ? (fields.By[L], fields.Bz[L]) : (fields.Bx[L], fields.By[L], fields.Bz[L], fields.psi[L])
-    rhs_mfs   = ND == 1 ? (fields.rhs_By[L], fields.rhs_Bz[L]) : (fields.rhs_Bx[L], fields.rhs_By[L], fields.rhs_Bz[L], fields.rhs_psi[L])
+    rhs_mfs = ND == 1 ? (fields.rhs_By[L], fields.rhs_Bz[L]) : (fields.rhs_Bx[L], fields.rhs_By[L], fields.rhs_Bz[L], fields.rhs_psi[L])
 
     function pack_state(mfs)
         v = Vector{Float64}(undef, n_tot)

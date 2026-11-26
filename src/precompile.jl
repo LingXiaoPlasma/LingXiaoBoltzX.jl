@@ -7,7 +7,7 @@
 
 function _make_precompile_patch(::Val{ND}, P::Int, Pv::Int, ::Type{FT}) where {ND, FT}
     nn = P^ND
-    f  = fill(FT(0.5), Pv, Pv, Pv, nn, 1)
+    f = fill(FT(0.5), Pv, Pv, Pv, nn, 1)
     f0 = copy(f)
     rhs = zeros(FT, Pv, Pv, Pv, nn, 1)
     coords = zeros(Int32, 6, 1)
@@ -148,32 +148,44 @@ end
             precompile(ssp_rk2_lowstorage_hybrid_step!, (SimT, Float64))
             precompile(compute_vlasov_dt, (SimT,))
             precompile(compute_diagnostics, (SimT,))
-            precompile(vlasov_stage_update!, (
-                PhaseSpaceLevel{ND, Float64}, DGHybridFields{ND},
-                GLLBasis{P, Float64, SMatrix{P, P, Float64, P * P}},
-                GLLBasis{Pv, Float64, SMatrix{Pv, Pv, Float64, Pv * Pv}},
-                DGGrid{ND}, Float64, Float64, Float64,
-            ))
-            precompile(compute_moments!, (
-                DGHybridFields{ND}, PhaseSpaceLevel{ND, Float64},
-                GLLBasis{Pv, Float64, SMatrix{Pv, Pv, Float64, Pv * Pv}},
-                DGGrid{ND},
-            ))
-            precompile(compute_ohm_electric_field!, (
-                DGHybridFields{ND}, GLLBasis{P, Float64, SMatrix{P, P, Float64, P * P}},
-                DGGrid{ND}, Int,
-            ))
-            precompile(solve_fields_subcycled!, (
-                DGHybridFields{ND}, GLLBasis{P, Float64, SMatrix{P, P, Float64, P * P}},
-                DGGrid{ND}, Float64, Int,
-            ))
-            precompile(faraday_glm_rhs!, (
-                DGHybridFields{ND}, GLLBasis{P, Float64, SMatrix{P, P, Float64, P * P}},
-                DGGrid{ND}, Int,
-            ))
-            precompile(exchange_vlasov_ghosts!, (
-                PhaseSpaceLevel{ND, Float64}, AMReX.JlGeometry, DGGrid{ND},
-            ))
+            precompile(
+                vlasov_stage_update!, (
+                    PhaseSpaceLevel{ND, Float64}, DGHybridFields{ND},
+                    GLLBasis{P, Float64, SMatrix{P, P, Float64, P * P}},
+                    GLLBasis{Pv, Float64, SMatrix{Pv, Pv, Float64, Pv * Pv}},
+                    DGGrid{ND}, Float64, Float64, Float64,
+                )
+            )
+            precompile(
+                compute_moments!, (
+                    DGHybridFields{ND}, PhaseSpaceLevel{ND, Float64},
+                    GLLBasis{Pv, Float64, SMatrix{Pv, Pv, Float64, Pv * Pv}},
+                    DGGrid{ND},
+                )
+            )
+            precompile(
+                compute_ohm_electric_field!, (
+                    DGHybridFields{ND}, GLLBasis{P, Float64, SMatrix{P, P, Float64, P * P}},
+                    DGGrid{ND}, Int,
+                )
+            )
+            precompile(
+                solve_fields_subcycled!, (
+                    DGHybridFields{ND}, GLLBasis{P, Float64, SMatrix{P, P, Float64, P * P}},
+                    DGGrid{ND}, Float64, Int,
+                )
+            )
+            precompile(
+                faraday_glm_rhs!, (
+                    DGHybridFields{ND}, GLLBasis{P, Float64, SMatrix{P, P, Float64, P * P}},
+                    DGGrid{ND}, Int,
+                )
+            )
+            precompile(
+                exchange_vlasov_ghosts!, (
+                    PhaseSpaceLevel{ND, Float64}, AMReX.JlGeometry, DGGrid{ND},
+                )
+            )
         end
         precompile(init_alfven_wave_1d!, (Simulation{1, Float64, 4, 4},))
         precompile(init_alfven_wave_2d!, (Simulation{2, Float64, 4, 4},))

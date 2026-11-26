@@ -124,11 +124,17 @@ function solve_poisson_amrex!(
     inv_vol = 1.0 / (2.0^ND)
     w_avg = Vector{Float64}(undef, nn)
     if ND == 1
-        for ax in 1:P; w_avg[ax] = wx[ax] * inv_vol; end
+        for ax in 1:P
+            w_avg[ax] = wx[ax] * inv_vol
+        end
     elseif ND == 2
-        for ay in 1:P, ax in 1:P; w_avg[node_index_2d(ax, ay, P)] = wx[ax] * wx[ay] * inv_vol; end
+        for ay in 1:P, ax in 1:P
+            w_avg[node_index_2d(ax, ay, P)] = wx[ax] * wx[ay] * inv_vol
+        end
     else
-        for az in 1:P, ay in 1:P, ax in 1:P; w_avg[node_index_3d(ax, ay, az, P)] = wx[ax] * wx[ay] * wx[az] * inv_vol; end
+        for az in 1:P, ay in 1:P, ax in 1:P
+            w_avg[node_index_3d(ax, ay, az, P)] = wx[ax] * wx[ay] * wx[az] * inv_vol
+        end
     end
 
     rhs_cc = AMReX.MultiFab(ba, dm, 1, 0)
