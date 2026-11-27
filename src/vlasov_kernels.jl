@@ -115,7 +115,7 @@ end
     vy_ref = SVector{Pv, FT}(ntuple(γ -> dv[2] * ((ξv[γ] + one(FT)) * half), Val(Pv)))
     vz_ref = SVector{Pv, FT}(ntuple(δ -> dv[3] * ((ξv[δ] + one(FT)) * half), Val(Pv)))
 
-    @batch for b in 1:patch.n_active
+    @_cpu_batch for b in 1:patch.n_active
         @inbounds begin
             ci = Int(coords[1, b]); cj = Int(coords[2, b]); ck = Int(coords[3, b])
             ivx = Int(coords[4, b]); ivy = Int(coords[5, b]); ivz = Int(coords[6, b])
@@ -236,7 +236,7 @@ end
     vy_ref = SVector{Pv, FT}(ntuple(γ -> dv[2] * ((ξv[γ] + one(FT)) * half), Val(Pv)))
     vz_ref = SVector{Pv, FT}(ntuple(δ -> dv[3] * ((ξv[δ] + one(FT)) * half), Val(Pv)))
 
-    @batch for b in 1:patch.n_active
+    @_cpu_batch for b in 1:patch.n_active
         @inbounds begin
             ci = Int(coords[1, b]); cj = Int(coords[2, b]); ck = Int(coords[3, b])
             ivx = Int(coords[4, b]); ivy = Int(coords[5, b]); ivz = Int(coords[6, b])
@@ -381,7 +381,7 @@ end
     vy_ref = SVector{Pv, FT}(ntuple(γ -> dv[2] * ((ξv[γ] + one(FT)) * half), Val(Pv)))
     vz_ref = SVector{Pv, FT}(ntuple(δ -> dv[3] * ((ξv[δ] + one(FT)) * half), Val(Pv)))
 
-    @batch for b in 1:patch.n_active
+    @_cpu_batch for b in 1:patch.n_active
         @inbounds begin
             ci = Int(coords[1, b]); cj = Int(coords[2, b]); ck = Int(coords[3, b])
             ivx = Int(coords[4, b]); ivy = Int(coords[5, b]); ivz = Int(coords[6, b])
@@ -526,7 +526,7 @@ Integrate `n = ∫ f d³v` and `u = (1/max(n, n_floor)) ∫ v f d³v` from per-p
     vz_tbl = ntuple(δ -> vmin[3] + dv[3] * (ξv[δ] + 1.0) * 0.5, Val(Pv))
     dvx, dvy, dvz = dv[1], dv[2], dv[3]
 
-    @batch for ic in 1:n_sp_cells
+    @_cpu_batch for ic in 1:n_sp_cells
         @inbounds begin
             rem0 = ic - 1
             di = rem0 % nx
@@ -697,7 +697,7 @@ function _zhang_shu_patch!(
         nn::Int,
     ) where {ND, FT, P, Pv}
     f = patch.f
-    @batch for b in 1:patch.n_active
+    @_cpu_batch for b in 1:patch.n_active
         @inbounds begin
             sum_w = zero(FT)
             f_min = f[1, 1, 1, 1, b]
@@ -761,7 +761,7 @@ function _subcell_patch!(
         nn::Int,
     ) where {ND, FT, Pv}
     f = patch.f
-    @batch for b in 1:patch.n_active
+    @_cpu_batch for b in 1:patch.n_active
         @inbounds begin
             has_neg = false
             for sp in 1:nn, δ in 1:Pv, γ in 1:Pv, β in 1:Pv

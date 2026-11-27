@@ -25,15 +25,15 @@ using Krylov: Krylov
 using LinearAlgebra: LinearAlgebra, I, cross, dot, norm
 using LingXiaoAMReX: AbstractAMReXGrid, MPIDistVector, build_amrcore, cache_level_geometries,
     ensure_amrex_init, n_levels, ndim_spatial, solve_cell_poisson_mlmg!, total_spatial_cells
-using LingXiaoBase: AbstractCallback, AbstractPlasmaSimulation, AbstractPlasmaSpecies,
-    AbstractPlasmaUnits, HybridUnits, LingXiaoBase, step!, to_normalized_B, to_normalized_E,
-    to_normalized_density, to_normalized_length, to_normalized_time, to_normalized_velocity,
-    to_si_B, to_si_E, to_si_density, to_si_length, to_si_time, to_si_velocity
+using LingXiaoBase: @_cpu_batch, AbstractCallback, AbstractPlasmaSimulation, AbstractPlasmaSpecies,
+    AbstractPlasmaUnits, HybridUnits, LingXiaoBase, cuda_backend, step!, to_normalized_B,
+    to_normalized_E, to_normalized_density, to_normalized_length, to_normalized_time,
+    to_normalized_velocity, to_si_B, to_si_E, to_si_density, to_si_length, to_si_time,
+    to_si_velocity
 using LingXiaoBasis: GLLBasis, gll_basis, node_index_1d, node_index_2d, node_index_3d,
     spatial_node_weights, cell_node_coord
 using LingXiaoIO: LingXiaoIO
 using MuladdMacro: @muladd
-using Polyester: @batch
 using PrecompileTools: @setup_workload, @compile_workload
 using StaticArrays
 using TimerOutputs: TimerOutput, @timeit, reset_timer!, print_timer
@@ -59,11 +59,6 @@ include("time_integration.jl")
 include("cfl_alleviation.jl")
 include("io.jl")
 include("simulation.jl")
-
-"Return `CUDA.CUDABackend()` when `CUDA.jl` is loaded (via `LingXiaoBoltzXCUDAExt`)."
-function cuda_backend()
-    error("CUDA.jl is not loaded; run `using CUDA` to enable the LingXiaoBoltzXCUDAExt GPU backend.")
-end
 
 export GLLBasis, gll_basis
 export HybridUnits, to_normalized_velocity, to_si_velocity, to_normalized_length, to_si_length,

@@ -2,8 +2,8 @@
 # 3D Magnetosphere-Ionosphere (MI) Thin-Shell Electrostatic Coupling
 # ==============================================================================
 
-using Ionosphere:
-    Ionosphere,
+using IonosphereElectrodynamics:
+    IonosphereElectrodynamics,
     AbstractConductanceModel,
     AuroralConductance,
     CustomConductance,
@@ -35,7 +35,7 @@ using Ionosphere:
     )
 
 3D AMReX thin-shell ionospheric potential adapter wrapping
-[`Ionosphere.IonosphereSolver`](@ref) with multi-level GLL total-``\\mathbf{B}``
+[`IonosphereElectrodynamics.IonosphereSolver`](@ref) with multi-level GLL total-``\\mathbf{B}``
 FAC extraction, MPI reduction across AMReX ranks, and dipole-mapped ``\\mathbf{E}_{\\text{IB}}``
 injection on interior `MultiFab` nodes.
 """
@@ -107,10 +107,10 @@ function IonosphereCoupler(
     )
 end
 
-Ionosphere.cross_polar_cap_potential(iono::IonosphereCoupler) =
+IonosphereElectrodynamics.cross_polar_cap_potential(iono::IonosphereCoupler) =
     cross_polar_cap_potential(iono.solver)
 
-function Ionosphere.reset_ionosphere!(iono::IonosphereCoupler)
+function IonosphereElectrodynamics.reset_ionosphere!(iono::IonosphereCoupler)
     reset_ionosphere!(iono.solver)
     iono.step_counter = 0
     iono.initialized = false
@@ -154,7 +154,7 @@ end
 Extract total-``\\mathbf{B}`` field-aligned currents ``J_\\parallel`` at `r = iono.r_fac`
 across all AMR levels (finest level winning where overlapping) with MPI reduction,
 solve ``\\nabla_h \\cdot (\\boldsymbol{\\Sigma} \\cdot \\nabla_h \\Phi) = J_r^{\\text{outward}}``
-via [`Ionosphere.solve_ionosphere!`](@ref), and return `iono`.
+via [`IonosphereElectrodynamics.solve_ionosphere!`](@ref), and return `iono`.
 """
 function update_ionosphere!(
         iono::IonosphereCoupler{FT},
@@ -289,7 +289,7 @@ update_ionosphere!(
     apply_ionosphere_fields_3d!(fields, iono, basis, grid, lev=0)
 
 Enforce the M-I coupled electric field ``\\mathbf{E}_{\\text{IB}}`` (via
-[`Ionosphere.eval_ionosphere_E`](@ref) + analytic 3D corotation),
+[`IonosphereElectrodynamics.eval_ionosphere_E`](@ref) + analytic 3D corotation),
 ``\\psi \\to 0``, and optional radial ``B_{1r}`` damping inside `r < iono.r_ib` using a
 smooth ``C^1`` interior mollifier across AMR level `lev`.
 """

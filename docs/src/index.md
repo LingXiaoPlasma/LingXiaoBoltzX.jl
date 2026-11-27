@@ -77,6 +77,6 @@ end
 
 - **Fluid-Electron & Non-Relativistic Regime**: Solves hybrid kinetic-ion / fluid-electron Vlasov–Maxwell (Darwin / Generalized Ohm's law without displacement current) and electrostatic Vlasov–Poisson / collisional quasineutral equations. Neutral interactions use prescribed backgrounds (`BGKCollisionOperator`, `IonNeutralSource`).
 - **Cartesian AMR Geometry**: `AMReX.AmrCore` provides Cartesian multi-level block-structured AMR with immersed AMReX `iMultiFab` cut-cell obstacles; curvilinear coordinate mappings are not implemented.
-- **GPU Backend Scope**: `ka_vlasov_stage_update_1d!` provides a portable `KernelAbstractions.jl` kernel with a `CUDA.jl` weakdep extension (`LingXiaoBoltzXCUDAExt`); full multi-dimensional coupled GPU execution is not yet wired into `step!`.
+- **GPU Backend Scope**: `ka_vlasov_stage_update_1d!` provides a portable `KernelAbstractions.jl` kernel with a `CUDA.jl` weakdep extension (`LingXiaoBaseCUDAExt`); full multi-dimensional coupled GPU execution is not yet wired into `step!`.
 
 See the [Support Matrix](support_matrix.md) for the complete capability table and verification status.

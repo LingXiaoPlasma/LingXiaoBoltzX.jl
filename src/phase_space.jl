@@ -559,7 +559,7 @@ function _pack_mpi_send_face_ax!(
     full = sf.full_face
     fc_to_slot = sf.fc_to_slot
 
-    @batch for idx in 1:n_b
+    @_cpu_batch for idx in 1:n_b
         @inbounds begin
             b = blist[idx]
             ci = Int(coords[1, b]); cj = Int(coords[2, b]); ck = Int(coords[3, b])
@@ -587,7 +587,7 @@ function _unpack_mpi_recv_face!(
     ) where {FT}
     n_ov = length(dst_fc)
     nv_tot = size(buf, 6)
-    @batch for iv in 1:nv_tot
+    @_cpu_batch for iv in 1:nv_tot
         @inbounds for slot in 1:n_ov
             fc = dst_fc[slot]
             for s in 1:nf, δ in 1:Pv, γ in 1:Pv, β in 1:Pv
@@ -671,7 +671,7 @@ function _copy_face_direct!(
         nf::Int,
     ) where {ND, AX, FT}
     n_b = length(blist)
-    @batch for idx in 1:n_b
+    @_cpu_batch for idx in 1:n_b
         @inbounds begin
             b = blist[idx]
             ci = Int(coords[1, b]); cj = Int(coords[2, b]); ck = Int(coords[3, b])

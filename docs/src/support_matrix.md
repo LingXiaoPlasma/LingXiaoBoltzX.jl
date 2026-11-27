@@ -66,7 +66,7 @@ Cell markers:
 | :--- | :---: | :--- |
 | Multi-threaded CPU (`Threads.@threads :static`) | ✓ | Default backend; SIMD stride-1 along `vx` |
 | Multi-patch & Distributed MPI (`AMReX.jl`) | ✓ | Verified on 1 and 2 MPI ranks (`test/test_mpi_parity.jl`) |
-| GPU (`KernelAbstractions.jl` + `LingXiaoBoltzXCUDAExt`) | exp | `ka_vlasov_stage_update_1d!` verified on CPU; CUDA weakdep extension provided |
+| GPU (`KernelAbstractions.jl` + `LingXiaoBaseCUDAExt`) | exp | `ka_vlasov_stage_update_1d!` verified on CPU; CUDA weakdep extension provided via `LingXiaoBase` |
 | Native AMReX plotfiles (`write_dg_plotfile`) | ✓ | Cell-averaged fields + moments for ParaView/VisIt/yt (`test_io.jl`) |
 | VisMF + JLD2 Checkpoints (`save_checkpoint`, `load_checkpoint!`) | ✓ | Exact restart of AMReX `MultiFab`s and `PhasePatch` buffers (`test_checkpoint_and_vdf.jl`) |
 | 3D VDF VTK Export (`write_vtk_vdf`) | ✓ | Rectilinear `.vtr` export via `WriteVTK.jl` (`test_checkpoint_and_vdf.jl`) |
