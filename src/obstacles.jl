@@ -2,22 +2,29 @@
 # Immersed Obstacles with AMReX iMultiFab Cut-Cell Masks & FV Switching
 # ==============================================================================
 
-"Abstract supertype for immersed space-physics obstacles."
-abstract type AbstractObstacle end
-
 const _VALID_OBS_FIELD_BC = (:conducting, :superconducting, :dielectric, :insulating)
 const _VALID_OBS_PARTICLE_BC = (:absorbing, :specular, :thermal)
 
 "Spherical immersed obstacle with configurable particle (`:absorbing`, `:specular`, `:thermal`) and field BCs."
 struct SphericalObstacle <: AbstractObstacle
-    center::SVector{3, Float64}
-    radius::Float64
+    shape::SphereShape{Float64}
     particle_bc::Symbol
     field_bc::Symbol
     core_resistivity::Float64
     surface_temp::Float64
     penalization_rate::Float64
 end
+
+@inline function Base.getproperty(o::SphericalObstacle, s::Symbol)
+    s === :center && return getfield(o, :shape).center
+    s === :radius && return getfield(o, :shape).radius
+    return getfield(o, s)
+end
+
+Base.propertynames(::SphericalObstacle) = (
+    :center, :radius, :shape, :particle_bc, :field_bc,
+    :core_resistivity, :surface_temp, :penalization_rate,
+)
 
 function SphericalObstacle(;
         center = (0.0, 0.0, 0.0),
@@ -30,17 +37,16 @@ function SphericalObstacle(;
     )
     field_bc in _VALID_OBS_FIELD_BC || throw(ArgumentError("Invalid field_bc :$field_bc"))
     particle_bc in _VALID_OBS_PARTICLE_BC || throw(ArgumentError("Invalid particle_bc :$particle_bc"))
+    shape = SphereShape(Float64(center[1]), Float64(center[2]), Float64(center[3]), Float64(radius))
     return SphericalObstacle(
-        SVector{3, Float64}(Float64(center[1]), Float64(center[2]), Float64(center[3])),
-        Float64(radius), particle_bc, field_bc,
+        shape, particle_bc, field_bc,
         Float64(core_resistivity), Float64(surface_temp), Float64(penalization_rate),
     )
 end
 
 "Infinite-axis cylindrical immersed obstacle aligned with `axis ∈ (:x, :y, :z)`."
 struct CylindricalObstacle <: AbstractObstacle
-    center::SVector{3, Float64}
-    radius::Float64
+    shape::CylinderShape{Float64}
     axis::Symbol
     particle_bc::Symbol
     field_bc::Symbol
@@ -48,6 +54,17 @@ struct CylindricalObstacle <: AbstractObstacle
     surface_temp::Float64
     penalization_rate::Float64
 end
+
+@inline function Base.getproperty(o::CylindricalObstacle, s::Symbol)
+    s === :center && return getfield(o, :shape).center
+    s === :radius && return getfield(o, :shape).radius
+    return getfield(o, s)
+end
+
+Base.propertynames(::CylindricalObstacle) = (
+    :center, :radius, :axis, :shape, :particle_bc, :field_bc,
+    :core_resistivity, :surface_temp, :penalization_rate,
+)
 
 function CylindricalObstacle(;
         center = (0.0, 0.0, 0.0),
@@ -62,23 +79,36 @@ function CylindricalObstacle(;
     axis in (:x, :y, :z) || throw(ArgumentError("Invalid axis :$axis"))
     field_bc in _VALID_OBS_FIELD_BC || throw(ArgumentError("Invalid field_bc :$field_bc"))
     particle_bc in _VALID_OBS_PARTICLE_BC || throw(ArgumentError("Invalid particle_bc :$particle_bc"))
+    shape = CylinderShape(
+        (Float64(center[1]), Float64(center[2]), Float64(center[3])),
+        Float64(radius), Inf; axis = axis,
+    )
     return CylindricalObstacle(
-        SVector{3, Float64}(Float64(center[1]), Float64(center[2]), Float64(center[3])),
-        Float64(radius), axis, particle_bc, field_bc,
+        shape, axis, particle_bc, field_bc,
         Float64(core_resistivity), Float64(surface_temp), Float64(penalization_rate),
     )
 end
 
 "Tri-axial ellipsoidal immersed obstacle with semi-axes `radii = (rx, ry, rz)`."
 struct EllipsoidalObstacle <: AbstractObstacle
-    center::SVector{3, Float64}
-    radii::SVector{3, Float64}
+    shape::EllipsoidShape{Float64}
     particle_bc::Symbol
     field_bc::Symbol
     core_resistivity::Float64
     surface_temp::Float64
     penalization_rate::Float64
 end
+
+@inline function Base.getproperty(o::EllipsoidalObstacle, s::Symbol)
+    s === :center && return getfield(o, :shape).center
+    s === :radii && return getfield(o, :shape).radii
+    return getfield(o, s)
+end
+
+Base.propertynames(::EllipsoidalObstacle) = (
+    :center, :radii, :shape, :particle_bc, :field_bc,
+    :core_resistivity, :surface_temp, :penalization_rate,
+)
 
 function EllipsoidalObstacle(;
         center = (0.0, 0.0, 0.0),
@@ -91,46 +121,31 @@ function EllipsoidalObstacle(;
     )
     field_bc in _VALID_OBS_FIELD_BC || throw(ArgumentError("Invalid field_bc :$field_bc"))
     particle_bc in _VALID_OBS_PARTICLE_BC || throw(ArgumentError("Invalid particle_bc :$particle_bc"))
+    shape = EllipsoidShape(
+        (Float64(center[1]), Float64(center[2]), Float64(center[3])),
+        (Float64(radii[1]), Float64(radii[2]), Float64(radii[3]));
+        FT = Float64,
+    )
     return EllipsoidalObstacle(
-        SVector{3, Float64}(Float64(center[1]), Float64(center[2]), Float64(center[3])),
-        SVector{3, Float64}(Float64(radii[1]), Float64(radii[2]), Float64(radii[3])),
-        particle_bc, field_bc,
+        shape, particle_bc, field_bc,
         Float64(core_resistivity), Float64(surface_temp), Float64(penalization_rate),
     )
 end
 
+@inline LingXiaoBase.geo_shape(o::Union{SphericalObstacle, CylindricalObstacle, EllipsoidalObstacle}) =
+    getfield(o, :shape)
+
 "Signed distance from `(x, y, z)` to the surface of obstacle `o` (negative inside)."
-@inline function obstacle_distance(o::SphericalObstacle, x::Real, y::Real, z::Real = 0.0)::Float64
-    return sqrt((x - o.center[1])^2 + (y - o.center[2])^2 + (z - o.center[3])^2) - o.radius
-end
-
-@inline function obstacle_distance(o::CylindricalObstacle, x::Real, y::Real, z::Real = 0.0)::Float64
-    dx = x - o.center[1]; dy = y - o.center[2]; dz = z - o.center[3]
-    r = o.axis === :z ? hypot(dx, dy) : (o.axis === :y ? hypot(dx, dz) : hypot(dy, dz))
-    return r - o.radius
-end
-
-@inline function obstacle_distance(o::EllipsoidalObstacle, x::Real, y::Real, z::Real = 0.0)::Float64
-    nx = (x - o.center[1]) / o.radii[1]
-    ny = (y - o.center[2]) / o.radii[2]
-    nz = (z - o.center[3]) / o.radii[3]
-    return (sqrt(nx * nx + ny * ny + nz * nz) - 1.0) * min(o.radii[1], o.radii[2], o.radii[3])
-end
+@inline obstacle_distance(o::AbstractObstacle, x::Real, y::Real, z::Real = 0.0)::Float64 =
+    Float64(signed_distance(geo_shape(o), x, y, z))
 
 "Return `true` if `(x, y, z)` lies inside or on the boundary of obstacle `o`."
 @inline is_inside_obstacle(o::AbstractObstacle, x::Real, y::Real, z::Real = 0.0)::Bool =
-    obstacle_distance(o, x, y, z) <= 0.0
+    contains_point(geo_shape(o), x, y, z)
 
 "Outward unit surface normal of obstacle `o` at `(x, y, z)`."
-@inline function obstacle_normal(o::AbstractObstacle, x::Real, y::Real, z::Real = 0.0)::SVector{3, Float64}
-    eps = 1.0e-6
-    gx = obstacle_distance(o, x + eps, y, z) - obstacle_distance(o, x - eps, y, z)
-    gy = obstacle_distance(o, x, y + eps, z) - obstacle_distance(o, x, y - eps, z)
-    gz = obstacle_distance(o, x, y, z + eps) - obstacle_distance(o, x, y, z - eps)
-    n = SVector{3, Float64}(gx, gy, gz)
-    nm = norm(n)
-    return nm > 1.0e-15 ? n / nm : SVector{3, Float64}(1.0, 0.0, 0.0)
-end
+@inline obstacle_normal(o::AbstractObstacle, x::Real, y::Real, z::Real = 0.0)::SVector{3, Float64} =
+    SVector{3, Float64}(surface_normal(geo_shape(o), x, y, z))
 
 """
     build_obstacle_masks(obstacle::AbstractObstacle, basis, grid) -> Vector{AMReX.JliMultiFabAllocated}

@@ -25,11 +25,12 @@ using Krylov: Krylov
 using LinearAlgebra: LinearAlgebra, I, cross, dot, norm
 using LingXiaoAMReX: AbstractAMReXGrid, MPIDistVector, build_amrcore, cache_level_geometries,
     ensure_amrex_init, n_levels, ndim_spatial, solve_cell_poisson_mlmg!, total_spatial_cells
-using LingXiaoBase: @_cpu_batch, AbstractCallback, AbstractPlasmaSimulation, AbstractPlasmaSpecies,
-    AbstractPlasmaUnits, HybridUnits, LingXiaoBase, cuda_backend, step!, to_normalized_B,
-    to_normalized_E, to_normalized_density, to_normalized_length, to_normalized_time,
-    to_normalized_velocity, to_si_B, to_si_E, to_si_density, to_si_length, to_si_time,
-    to_si_velocity
+using LingXiaoBase: @_cpu_batch, AbstractCallback, AbstractObstacle, AbstractPlasmaSimulation,
+    AbstractPlasmaSpecies, AbstractPlasmaUnits, CylinderShape, EllipsoidShape, HybridUnits,
+    LingXiaoBase, SphereShape, contains_point, cuda_backend, geo_shape, signed_distance, step!,
+    surface_normal, to_normalized_B, to_normalized_E, to_normalized_density, to_normalized_length,
+    to_normalized_time, to_normalized_velocity, to_si_B, to_si_E, to_si_density, to_si_length,
+    to_si_time, to_si_velocity
 using LingXiaoBasis: GLLBasis, gll_basis, node_index_1d, node_index_2d, node_index_3d,
     spatial_node_weights, cell_node_coord
 using LingXiaoIO: LingXiaoIO
