@@ -106,7 +106,7 @@ using LingXiaoBoltzX
         @test isfinite(compute_diagnostics(sim_ms).mass)
     end
 
-    @testset "3D Magnetosphere-Ionosphere Coupling (LingXiaoIonosphere)" begin
+    @testset "3D Magnetosphere-Ionosphere Coupling (Ionosphere)" begin
         # 1. Option validation
         @test_throws ArgumentError IonosphereCoupler(IonosphereConfig(; n_theta_hem = 17, r_ib = 2.0, r_iono = 1.0); r_ib = 0.0)
         @test_throws ArgumentError Simulation(;

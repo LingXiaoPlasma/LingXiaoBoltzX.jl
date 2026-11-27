@@ -338,32 +338,8 @@ function coulomb_collision_step!(
 end
 
 # ------------------------------------------------------------------------------
-# 4. Ion-Neutral Photoionization & Charge-Exchange Sources + ExosphereProfile
+# 4. Ion-Neutral Photoionization & Charge-Exchange Sources (ExosphereProfile from Exosphere.jl)
 # ------------------------------------------------------------------------------
-
-"Callable radial neutral exosphere density profile supporting exponential scale height `H` and power-law falloff."
-struct ExosphereProfile
-    n0::Float64
-    r0::Float64
-    inv_H::Float64
-    center::NTuple{3, Float64}
-    power::Float64
-end
-
-"Construct an `ExosphereProfile` with base density `n0` at `r0`, scale height `H`, `center`, and radial `power`."
-function exosphere_profile(; n0::Real = 1.0, r0::Real = 1.0, H::Real = 0.5, center::NTuple{3, Real} = (0.0, 0.0, 0.0), power::Real = 0.0)
-    return ExosphereProfile(Float64(n0), Float64(r0), isinf(H) ? 0.0 : inv(Float64(H)), (Float64(center[1]), Float64(center[2]), Float64(center[3])), Float64(power))
-end
-
-@inline function _eval_exo(p::ExosphereProfile, r::Float64)
-    v = p.n0
-    p.power > 0.0 && r > p.r0 && (v *= (p.r0 / r)^p.power)
-    p.inv_H > 0.0 && r > p.r0 && (v *= exp(-(r - p.r0) * p.inv_H))
-    return v
-end
-@inline (p::ExosphereProfile)(x::Real) = _eval_exo(p, abs(Float64(x) - p.center[1]))
-@inline (p::ExosphereProfile)(x::Real, y::Real) = _eval_exo(p, hypot(Float64(x) - p.center[1], Float64(y) - p.center[2]))
-@inline (p::ExosphereProfile)(x::Real, y::Real, z::Real) = _eval_exo(p, hypot(Float64(x) - p.center[1], Float64(y) - p.center[2], Float64(z) - p.center[3]))
 
 "Ion-neutral photoionization and charge-exchange source specification with neutral temperature `Tn` and velocity `un`."
 struct IonNeutralSource{QF, CXF}

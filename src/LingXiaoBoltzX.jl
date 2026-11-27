@@ -18,6 +18,7 @@ Architecture:
 module LingXiaoBoltzX
 
 using AMReX: AMReX, finest_level
+using Exosphere: ExosphereProfile, exosphere_profile
 using JLD2: JLD2, jldsave, load
 using KernelAbstractions
 using Krylov: Krylov
@@ -25,11 +26,12 @@ using LinearAlgebra: LinearAlgebra, I, cross, dot, norm
 using LingXiaoAMReX: AbstractAMReXGrid, MPIDistVector, build_amrcore, cache_level_geometries,
     ensure_amrex_init, n_levels, ndim_spatial, solve_cell_poisson_mlmg!, total_spatial_cells
 using LingXiaoBase: AbstractCallback, AbstractPlasmaSimulation, AbstractPlasmaSpecies,
-    AbstractPlasmaUnits, LingXiaoBase, step!
+    AbstractPlasmaUnits, HybridUnits, LingXiaoBase, step!, to_normalized_B, to_normalized_E,
+    to_normalized_density, to_normalized_length, to_normalized_time, to_normalized_velocity,
+    to_si_B, to_si_E, to_si_density, to_si_length, to_si_time, to_si_velocity
 using LingXiaoBasis: GLLBasis, gll_basis, node_index_1d, node_index_2d, node_index_3d,
     spatial_node_weights, cell_node_coord
 using LingXiaoIO: LingXiaoIO
-using LingXiaoPhysics: AbstractBackgroundField, E_SI, MP_SI, MU0_SI, UniformBackgroundField
 using MuladdMacro: @muladd
 using Polyester: @batch
 using PrecompileTools: @setup_workload, @compile_workload
