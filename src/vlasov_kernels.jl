@@ -56,15 +56,9 @@ function vlasov_stage_update!(
         bz_arr = AMReX.array4(fields.Bz[L], mfi)
         ct_arr = cell_type_imf === nothing ? nothing : AMReX.iarray4(cell_type_imf, mfi)
 
-        if has_B0
-            b0x = AMReX.array4(fields.B0x[L], mfi)
-            b0y = AMReX.array4(fields.B0y[L], mfi)
-            b0z = AMReX.array4(fields.B0z[L], mfi)
-            bx_tot = copy(bx_arr); by_tot = copy(by_arr); bz_tot = copy(bz_arr)
-            @. bx_tot += b0x; @. by_tot += b0y; @. bz_tot += b0z
-        else
-            bx_tot = bx_arr; by_tot = by_arr; bz_tot = bz_arr
-        end
+        b0x = has_B0 ? AMReX.array4(fields.B0x[L], mfi) : bx_arr
+        b0y = has_B0 ? AMReX.array4(fields.B0y[L], mfi) : by_arr
+        b0z = has_B0 ? AMReX.array4(fields.B0z[L], mfi) : bz_arr
 
         dest = getfield(patch, dest_field)
         fsrc = getfield(patch, src_field)
@@ -72,9 +66,10 @@ function vlasov_stage_update!(
 
         _vlasov_patch_stage!(
             dest, fsrc, fbas, cb, cs, cdt,
-            ex_arr, ey_arr, ez_arr, bx_tot, by_tot, bz_tot,
+            ex_arr, ey_arr, ez_arr, bx_arr, by_arr, bz_arr,
             patch, basis_x, basis_v, inv_dx, vmin, dv, dvinv, qm,
             Val(ND), Val(P), Val(Pv), ct_arr,
+            b0x, b0y, b0z, has_B0,
         )
     end
     return nothing
@@ -97,6 +92,7 @@ end
         qm::FT,
         ::Val{1}, ::Val{P}, ::Val{Pv},
         ct_arr = nothing,
+        B0x = Bx, B0y = By, B0z = Bz, has_B0::Bool = false,
     ) where {FT, P, Pv}
     Dwx = basis_x.D_weak; winvx = basis_x.w_inv
     ξv = basis_v.ξ; Dwv = basis_v.D_weak; winvv = basis_v.w_inv
@@ -132,7 +128,9 @@ end
 
             for ax in 1:P
                 ex = FT(Ex[ci, cj, ck, ax]); ey = FT(Ey[ci, cj, ck, ax]); ez = FT(Ez[ci, cj, ck, ax])
-                bx = FT(Bx[ci, cj, ck, ax]); by = FT(By[ci, cj, ck, ax]); bz = FT(Bz[ci, cj, ck, ax])
+                bx = has_B0 ? FT(Bx[ci, cj, ck, ax] + B0x[ci, cj, ck, ax]) : FT(Bx[ci, cj, ck, ax])
+                by = has_B0 ? FT(By[ci, cj, ck, ax] + B0y[ci, cj, ck, ax]) : FT(By[ci, cj, ck, ax])
+                bz = has_B0 ? FT(Bz[ci, cj, ck, ax] + B0z[ci, cj, ck, ax]) : FT(Bz[ci, cj, ck, ax])
 
                 for δ in 1:Pv, γ in 1:Pv
                     vy = vy_v[γ]
@@ -217,6 +215,7 @@ end
         qm::FT,
         ::Val{2}, ::Val{P}, ::Val{Pv},
         ct_arr = nothing,
+        B0x = Bx, B0y = By, B0z = Bz, has_B0::Bool = false,
     ) where {FT, P, Pv}
     Dwx = basis_x.D_weak; winvx = basis_x.w_inv
     ξv = basis_v.ξ; Dwv = basis_v.D_weak; winvv = basis_v.w_inv
@@ -257,7 +256,9 @@ end
             for ay in 1:P, ax in 1:P
                 sp = node_index_2d(ax, ay, P)
                 ex = FT(Ex[ci, cj, ck, sp]); ey = FT(Ey[ci, cj, ck, sp]); ez = FT(Ez[ci, cj, ck, sp])
-                bx = FT(Bx[ci, cj, ck, sp]); by = FT(By[ci, cj, ck, sp]); bz = FT(Bz[ci, cj, ck, sp])
+                bx = has_B0 ? FT(Bx[ci, cj, ck, sp] + B0x[ci, cj, ck, sp]) : FT(Bx[ci, cj, ck, sp])
+                by = has_B0 ? FT(By[ci, cj, ck, sp] + B0y[ci, cj, ck, sp]) : FT(By[ci, cj, ck, sp])
+                bz = has_B0 ? FT(Bz[ci, cj, ck, sp] + B0z[ci, cj, ck, sp]) : FT(Bz[ci, cj, ck, sp])
 
                 for δ in 1:Pv, γ in 1:Pv
                     vy = vy_v[γ]
@@ -361,6 +362,7 @@ end
         qm::FT,
         ::Val{3}, ::Val{P}, ::Val{Pv},
         ct_arr = nothing,
+        B0x = Bx, B0y = By, B0z = Bz, has_B0::Bool = false,
     ) where {FT, P, Pv}
     Dwx = basis_x.D_weak; winvx = basis_x.w_inv
     ξv = basis_v.ξ; Dwv = basis_v.D_weak; winvv = basis_v.w_inv
@@ -404,7 +406,9 @@ end
             for az in 1:P, ay in 1:P, ax in 1:P
                 sp = node_index_3d(ax, ay, az, P)
                 ex = FT(Ex[ci, cj, ck, sp]); ey = FT(Ey[ci, cj, ck, sp]); ez = FT(Ez[ci, cj, ck, sp])
-                bx = FT(Bx[ci, cj, ck, sp]); by = FT(By[ci, cj, ck, sp]); bz = FT(Bz[ci, cj, ck, sp])
+                bx = has_B0 ? FT(Bx[ci, cj, ck, sp] + B0x[ci, cj, ck, sp]) : FT(Bx[ci, cj, ck, sp])
+                by = has_B0 ? FT(By[ci, cj, ck, sp] + B0y[ci, cj, ck, sp]) : FT(By[ci, cj, ck, sp])
+                bz = has_B0 ? FT(Bz[ci, cj, ck, sp] + B0z[ci, cj, ck, sp]) : FT(Bz[ci, cj, ck, sp])
                 sx = ay + P * (az - 1)
                 sy = ax + P * (az - 1)
                 sz = ax + P * (ay - 1)

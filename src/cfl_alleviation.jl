@@ -389,13 +389,9 @@ function _solve_implicit_velocity_level!(
         bx_arr = AMReX.array4(fields.Bx[L], mfi)
         by_arr = AMReX.array4(fields.By[L], mfi)
         bz_arr = AMReX.array4(fields.Bz[L], mfi)
-        if has_B0
-            b0x = AMReX.array4(fields.B0x[L], mfi); b0y = AMReX.array4(fields.B0y[L], mfi); b0z = AMReX.array4(fields.B0z[L], mfi)
-            bx_t = copy(bx_arr); by_t = copy(by_arr); bz_t = copy(bz_arr)
-            @. bx_t += b0x; @. by_t += b0y; @. bz_t += b0z
-        else
-            bx_t = bx_arr; by_t = by_arr; bz_t = bz_arr
-        end
+        b0x = has_B0 ? AMReX.array4(fields.B0x[L], mfi) : bx_arr
+        b0y = has_B0 ? AMReX.array4(fields.B0y[L], mfi) : by_arr
+        b0z = has_B0 ? AMReX.array4(fields.B0z[L], mfi) : bz_arr
 
         stride = length(patch.f) ÷ size(patch.f, 5)
         n_tot = stride * n_act
@@ -410,9 +406,10 @@ function _solve_implicit_velocity_level!(
             # Evaluate (I - alpha_dt * L_v) x using inv_dx = 0 (spatial terms disabled)
             _vlasov_patch_stage!(
                 f_out, f_trial, f_trial, zero(FT), one(FT), FT(-alpha_dt),
-                ex_arr, ey_arr, ez_arr, bx_t, by_t, bz_t,
+                ex_arr, ey_arr, ez_arr, bx_arr, by_arr, bz_arr,
                 patch, basis_x, basis_v, inv_dx_zero, vmin, dv, dvinv, qm,
                 Val(ND), Val(P), Val(Pv), nothing,
+                b0x, b0y, b0z, has_B0,
             )
             @inbounds for i in 1:n_tot
                 y[i] = Float64(f_out[i])

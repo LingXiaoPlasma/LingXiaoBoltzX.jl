@@ -51,5 +51,20 @@ using LingXiaoBoltzX
             @test isfinite(d1.mass) && isfinite(d1.magnetic_energy)
             @test abs(d1.mass - d0.mass) / d0.mass < 5.0e-2
         end
+
+        # Regression check for :imex_ark2 with split static background field (has_B0 == true)
+        sim_imex_b0 = Simulation(;
+            dim = 1, N_cells = (4,), x_bounds = ((0.0, 8.0),),
+            Nv = (4, 4, 4), v_bounds = ((-2.5, 2.5), (-2.5, 2.5), (-2.5, 2.5)),
+            P = 3, stepper = :imex_ark2, Bx0 = 0.0,
+            background_field = UniformBackgroundField(1.0, 0.0, 0.0),
+            n_subcycles = 4, r_core = 1.2,
+        )
+        init_alfven_wave_1d!(sim_imex_b0; dB = 0.05, vth = 0.5)
+        for _ in 1:2
+            step!(sim_imex_b0; dt = 0.02)
+        end
+        d_b0 = compute_diagnostics(sim_imex_b0)
+        @test isfinite(d_b0.mass) && isfinite(d_b0.magnetic_energy)
     end
 end
