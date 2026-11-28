@@ -25,14 +25,13 @@ using KernelAbstractions
 using Krylov: Krylov
 using LinearAlgebra: LinearAlgebra, I, cross, dot, norm
 using LingXiaoBase: @_cpu_batch, AbstractAMReXGrid, AbstractCallback, AbstractObstacle, AbstractPlasmaSimulation,
-    AbstractPlasmaSpecies, AbstractPlasmaUnits, CylinderShape, EllipsoidShape, HybridUnits,
-    LingXiaoBase, SphereShape, contains_point, cuda_backend, geo_shape, ndim_spatial,
-    signed_distance, step!, surface_normal, to_normalized_B, to_normalized_E,
+    AbstractPlasmaSpecies, AbstractPlasmaUnits, CylinderShape, EllipsoidShape, GLLBasis, GLLMortar,
+    HybridUnits, LingXiaoBase, SphereShape, cell_node_coord, contains_point, cuda_backend, geo_shape,
+    gll_basis, gll_mortar, ndim_spatial, node_index_1d, node_index_2d, node_index_3d,
+    signed_distance, spatial_node_weights, step!, surface_normal, to_normalized_B, to_normalized_E,
     to_normalized_density, to_normalized_length, to_normalized_time, to_normalized_velocity,
     to_si_B, to_si_E, to_si_density, to_si_length, to_si_time, to_si_velocity,
     total_spatial_cells
-using LingXiaoBasis: GLLBasis, gll_basis, node_index_1d, node_index_2d, node_index_3d,
-    spatial_node_weights, cell_node_coord
 using LingXiaoIO: LingXiaoIO
 using MuladdMacro: @muladd
 using PrecompileTools: @setup_workload, @compile_workload
@@ -61,7 +60,7 @@ include("cfl_alleviation.jl")
 include("io.jl")
 include("simulation.jl")
 
-export GLLBasis, gll_basis
+export GLLBasis, GLLMortar, gll_basis, gll_mortar
 export HybridUnits, to_normalized_velocity, to_si_velocity, to_normalized_length, to_si_length,
     to_normalized_time, to_si_time, to_normalized_B, to_si_B, to_normalized_E, to_si_E,
     to_normalized_density, to_si_density

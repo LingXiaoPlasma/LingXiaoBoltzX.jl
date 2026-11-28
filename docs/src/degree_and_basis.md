@@ -12,14 +12,18 @@
 - `D`, `D_weak`: strong-form and weak-form ($-M^{-1} D^T M$) differentiation matrices.
 - `M_int`: exact nodal antiderivative matrix used in 1D DG Poisson solves.
 - `modal_hi`: normalized highest-degree Legendre mode $L_{P-1}(\xi)$ for modal subcell filtering.
+
+2:1 AMR mortar prolongation and restriction matrices live in the companion `GLLMortar{P, FT}` struct returned by `gll_mortar(b)` (or `gll_mortar(Val(P), FT)`):
+
 - `P_left`, `P_right`: exact $P \times P$ Lagrange prolongation matrices onto 2:1 AMR child elements `[-1, 0]` and `[0, 1]`.
 - `R_left`, `R_right`: exact conservative $L^2$ restriction matrices satisfying $R_L P_L + R_R P_R = I$.
 
 ```julia
 b = gll_basis(4, Float64)
+m = gll_mortar(b)
 b.ξ         # 4 GLL nodes in [-1, 1]
-b.P_left    # 4×4 exact AMR prolongation to left child
-b.R_left    # 4×4 exact conservative L² restriction from left child
+m.P_left    # 4×4 exact AMR prolongation to left child
+m.R_left    # 4×4 exact conservative L² restriction from left child
 ```
 
 ---

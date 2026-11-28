@@ -3,6 +3,10 @@
 # MPI-Safe Coarse–Fine Mortars & Fine-Preserving Dynamic Regridding)
 # ==============================================================================
 
+const _BasisOrMortar{P} = Union{GLLBasis{P}, GLLMortar{P}}
+@inline _as_mortar(m::GLLMortar) = m
+@inline _as_mortar(b::GLLBasis) = gll_mortar(b)
+
 """
     prolongate_dg_1d!(u_left, u_right, u_coarse, basis)
 
@@ -13,10 +17,11 @@ two 2:1 child elements `[-1, 0]` (`u_left`) and `[0, 1]` (`u_right`).
         u_left::AbstractVector{FT},
         u_right::AbstractVector{FT},
         u_coarse::AbstractVector{FT},
-        basis::GLLBasis{P},
+        basis::_BasisOrMortar{P},
     ) where {P, FT}
-    PL = basis.P_left
-    PR = basis.P_right
+    m = _as_mortar(basis)
+    PL = m.P_left
+    PR = m.P_right
     @inbounds for i in 1:P
         sl = zero(FT)
         sr = zero(FT)
@@ -42,10 +47,11 @@ onto their parent coarse element (`u_coarse`). Satisfies exact polynomial reprod
         u_coarse::AbstractVector{FT},
         u_left::AbstractVector{FT},
         u_right::AbstractVector{FT},
-        basis::GLLBasis{P},
+        basis::_BasisOrMortar{P},
     ) where {P, FT}
-    RL = basis.R_left
-    RR = basis.R_right
+    m = _as_mortar(basis)
+    RL = m.R_left
+    RR = m.R_right
     @inbounds for i in 1:P
         s = zero(FT)
         for j in 1:P
@@ -68,10 +74,11 @@ function prolongate_dg_2d!(
         u_01::AbstractVector{FT},
         u_11::AbstractVector{FT},
         u_coarse::AbstractVector{FT},
-        basis::GLLBasis{P},
+        basis::_BasisOrMortar{P},
     ) where {P, FT}
-    PL = basis.P_left
-    PR = basis.P_right
+    m = _as_mortar(basis)
+    PL = m.P_left
+    PR = m.P_right
     tmp_L = MMatrix{P, P, FT}(undef)
     tmp_R = MMatrix{P, P, FT}(undef)
     @inbounds for ay in 1:P, ix in 1:P
@@ -117,10 +124,11 @@ function restrict_dg_2d!(
         u_10::AbstractVector{FT},
         u_01::AbstractVector{FT},
         u_11::AbstractVector{FT},
-        basis::GLLBasis{P},
+        basis::_BasisOrMortar{P},
     ) where {P, FT}
-    RL = basis.R_left
-    RR = basis.R_right
+    m = _as_mortar(basis)
+    RL = m.R_left
+    RR = m.R_right
     tmp_B = MMatrix{P, P, FT}(undef)
     tmp_T = MMatrix{P, P, FT}(undef)
     @inbounds for jy in 1:P, ix in 1:P
@@ -154,10 +162,11 @@ Exact tensor-product Lagrange prolongation of a single `ND`-dimensional child
         u_child::AbstractVector{FT},
         u_coarse::AbstractVector{FT},
         cx::Int, cy::Int, cz::Int,
-        basis::GLLBasis{P},
+        basis::_BasisOrMortar{P},
         ::Val{1},
     ) where {P, FT}
-    Px = cx == 0 ? basis.P_left : basis.P_right
+    m = _as_mortar(basis)
+    Px = cx == 0 ? m.P_left : m.P_right
     @inbounds for ix in 1:P
         s = zero(FT)
         for jx in 1:P
@@ -172,11 +181,12 @@ function prolongate_dg_child!(
         u_child::AbstractVector{FT},
         u_coarse::AbstractVector{FT},
         cx::Int, cy::Int, cz::Int,
-        basis::GLLBasis{P},
+        basis::_BasisOrMortar{P},
         ::Val{2},
     ) where {P, FT}
-    Px = cx == 0 ? basis.P_left : basis.P_right
-    Py = cy == 0 ? basis.P_left : basis.P_right
+    m = _as_mortar(basis)
+    Px = cx == 0 ? m.P_left : m.P_right
+    Py = cy == 0 ? m.P_left : m.P_right
     tmp = MMatrix{P, P, FT}(undef)
     @inbounds for jy in 1:P, ix in 1:P
         s = zero(FT)
@@ -199,12 +209,13 @@ function prolongate_dg_child!(
         u_child::AbstractVector{FT},
         u_coarse::AbstractVector{FT},
         cx::Int, cy::Int, cz::Int,
-        basis::GLLBasis{P},
+        basis::_BasisOrMortar{P},
         ::Val{3},
     ) where {P, FT}
-    Px = cx == 0 ? basis.P_left : basis.P_right
-    Py = cy == 0 ? basis.P_left : basis.P_right
-    Pz = cz == 0 ? basis.P_left : basis.P_right
+    m = _as_mortar(basis)
+    Px = cx == 0 ? m.P_left : m.P_right
+    Py = cy == 0 ? m.P_left : m.P_right
+    Pz = cz == 0 ? m.P_left : m.P_right
     tmp1 = MArray{Tuple{P, P, P}, FT}(undef)
     tmp2 = MArray{Tuple{P, P, P}, FT}(undef)
     @inbounds for jz in 1:P, jy in 1:P, ix in 1:P
@@ -240,7 +251,7 @@ its 8 children `children[1 + cx + 2*cy + 4*cz]` for `(cx, cy, cz) ∈ {0, 1}³`.
 function prolongate_dg_3d!(
         children::NTuple{8, AbstractVector{FT}},
         u_coarse::AbstractVector{FT},
-        basis::GLLBasis{P},
+        basis::_BasisOrMortar{P},
     ) where {P, FT}
     for cz in 0:1, cy in 0:1, cx in 0:1
         prolongate_dg_child!(children[1 + cx + 2 * cy + 4 * cz], u_coarse, cx, cy, cz, basis, Val(3))
@@ -257,10 +268,11 @@ elements `children[1 + cx + 2*cy + 4*cz]` onto their parent coarse element.
 function restrict_dg_3d!(
         u_coarse::AbstractVector{FT},
         children::NTuple{8, AbstractVector{FT}},
-        basis::GLLBasis{P},
+        basis::_BasisOrMortar{P},
     ) where {P, FT}
-    RL = basis.R_left
-    RR = basis.R_right
+    mt = _as_mortar(basis)
+    RL = mt.R_left
+    RR = mt.R_right
     # Stage 1: restrict along x for each (cy, cz) ∈ {0,1}²
     tx = ntuple(_ -> MArray{Tuple{P, P, P}, FT}(undef), Val(4))
     @inbounds for cz in 0:1, cy in 0:1
@@ -1048,7 +1060,8 @@ end
         c1::Int, c2::Int,
         basis_x::GLLBasis{P, FT}, Pv::Int, ::Val{2},
     ) where {P, FT}
-    Pmat = c1 == 0 ? basis_x.P_left : basis_x.P_right
+    mx = gll_mortar(basis_x)
+    Pmat = c1 == 0 ? mx.P_left : mx.P_right
     @inbounds for a in 1:P, δ in 1:Pv, γ in 1:Pv, β in 1:Pv
         s = zero(FT)
         for m in 1:P
@@ -1065,8 +1078,9 @@ function _prolongate_face_trace!(
         c1::Int, c2::Int,
         basis_x::GLLBasis{P, FT}, Pv::Int, ::Val{3},
     ) where {P, FT}
-    P1 = c1 == 0 ? basis_x.P_left : basis_x.P_right
-    P2 = c2 == 0 ? basis_x.P_left : basis_x.P_right
+    mx = gll_mortar(basis_x)
+    P1 = c1 == 0 ? mx.P_left : mx.P_right
+    P2 = c2 == 0 ? mx.P_left : mx.P_right
     tmp = MMatrix{P, P, FT}(undef)
     @inbounds for δ in 1:Pv, γ in 1:Pv, β in 1:Pv
         for m2 in 1:P, a1 in 1:P
@@ -1317,8 +1331,9 @@ function _face_flux_restrict!(
         dst::Array{FT, 6}, slot::Int, iv::Int,
         f_ch, basis_x::GLLBasis{P, FT}, Pv::Int, ::Val{2},
     ) where {P, FT}
-    RL = basis_x.R_left
-    RR = basis_x.R_right
+    mx = gll_mortar(basis_x)
+    RL = mx.R_left
+    RR = mx.R_right
     f0, f1 = f_ch[1], f_ch[2]
     @inbounds for a in 1:P, δ in 1:Pv, γ in 1:Pv, β in 1:Pv
         s = zero(FT)
@@ -1334,8 +1349,9 @@ function _face_flux_restrict!(
         dst::Array{FT, 6}, slot::Int, iv::Int,
         f_ch, basis_x::GLLBasis{P, FT}, Pv::Int, ::Val{3},
     ) where {P, FT}
-    RL = basis_x.R_left
-    RR = basis_x.R_right
+    mx = gll_mortar(basis_x)
+    RL = mx.R_left
+    RR = mx.R_right
     f00, f10, f01, f11 = f_ch[1], f_ch[2], f_ch[3], f_ch[4]
     tmpB = MMatrix{P, P, FT}(undef)
     tmpT = MMatrix{P, P, FT}(undef)

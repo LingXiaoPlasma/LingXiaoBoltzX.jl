@@ -16,7 +16,8 @@ using LingXiaoBoltzX
             B_ref = zeros(P, P); B_ref[1, 1] = -1.0; B_ref[P, P] = 1.0
             @test B_mat ≈ B_ref atol = 1.0e-12
             # Mortar identity: R_L * P_L + R_R * P_R = I
-            @test Matrix(b.R_left) * Matrix(b.P_left) + Matrix(b.R_right) * Matrix(b.P_right) ≈ I atol = 1.0e-13
+            m = gll_mortar(b)
+            @test Matrix(m.R_left) * Matrix(m.P_left) + Matrix(m.R_right) * Matrix(m.P_right) ≈ I atol = 1.0e-13
             # Mass conservation under prolongation & restriction
             u = [sin(1.3 * x + 0.2) for x in b.ξ]
             ul = zeros(P); ur = zeros(P); uc = zeros(P)
