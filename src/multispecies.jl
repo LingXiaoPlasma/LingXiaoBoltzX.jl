@@ -119,3 +119,169 @@ function compute_multispecies_moments!(
     end
     return nothing
 end
+
+function _accum_phase_mass_second_moments!(
+        rho_mf::AMReX.JlMultiFab,
+        mx_mf::AMReX.JlMultiFab,
+        my_mf::AMReX.JlMultiFab,
+        mz_mf::AMReX.JlMultiFab,
+        pxx_mf::AMReX.JlMultiFab,
+        pyy_mf::AMReX.JlMultiFab,
+        pzz_mf::AMReX.JlMultiFab,
+        pxy_mf::AMReX.JlMultiFab,
+        pxz_mf::AMReX.JlMultiFab,
+        pyz_mf::AMReX.JlMultiFab,
+        ps::PhaseSpaceLevel{ND, FT},
+        basis_v::GLLBasis{Pv, FT},
+        grid::DGGrid{ND},
+        mass::Float64,
+    ) where {ND, FT, Pv}
+    nn = grid.P^ND
+    vol_v = Float64(grid.dv[1] * grid.dv[2] * grid.dv[3]) * 0.125
+    mv_w = mass * vol_v
+    ξv = SVector{Pv, Float64}(basis_v.ξ)
+    wv = SVector{Pv, Float64}(basis_v.w)
+    vmin = grid.vmin
+    dv = grid.dv
+
+    AMReX.each_fab(rho_mf) do mfi, _, rho_arr
+        gid = Int(AMReX.index(mfi))
+        patch = ps.patches[gid]
+        mx_arr = AMReX.array4(mx_mf, mfi)
+        my_arr = AMReX.array4(my_mf, mfi)
+        mz_arr = AMReX.array4(mz_mf, mfi)
+        sxx_arr = AMReX.array4(pxx_mf, mfi)
+        syy_arr = AMReX.array4(pyy_mf, mfi)
+        szz_arr = AMReX.array4(pzz_mf, mfi)
+        sxy_arr = AMReX.array4(pxy_mf, mfi)
+        sxz_arr = AMReX.array4(pxz_mf, mfi)
+        syz_arr = AMReX.array4(pyz_mf, mfi)
+
+        coords = patch.block_coords
+        f = patch.f
+        @inbounds for b in 1:patch.n_active
+            ci = Int(coords[1, b]); cj = Int(coords[2, b]); ck = Int(coords[3, b])
+            ivx = Int(coords[4, b]); ivy = Int(coords[5, b]); ivz = Int(coords[6, b])
+            vx = SVector{Pv, Float64}(ntuple(β -> vmin[1] + dv[1] * ((ivx - 1) + (ξv[β] + 1.0) * 0.5), Val(Pv)))
+            vy = SVector{Pv, Float64}(ntuple(γ -> vmin[2] + dv[2] * ((ivy - 1) + (ξv[γ] + 1.0) * 0.5), Val(Pv)))
+            vz = SVector{Pv, Float64}(ntuple(δ -> vmin[3] + dv[3] * ((ivz - 1) + (ξv[δ] + 1.0) * 0.5), Val(Pv)))
+
+            for sp in 1:nn
+                m0 = 0.0; m1x = 0.0; m1y = 0.0; m1z = 0.0
+                m2xx = 0.0; m2yy = 0.0; m2zz = 0.0
+                m2xy = 0.0; m2xz = 0.0; m2yz = 0.0
+                for δ in 1:Pv
+                    wδ = wv[δ]; vzδ = vz[δ]
+                    for γ in 1:Pv
+                        wγδ = wv[γ] * wδ; vyγ = vy[γ]
+                        t0 = 0.0; tx = 0.0; txx = 0.0
+                        for β in 1:Pv
+                            wβ = Float64(f[β, γ, δ, sp, b]) * wv[β]
+                            vxβ = vx[β]
+                            t0 += wβ
+                            tx += wβ * vxβ
+                            txx += wβ * vxβ * vxβ
+                        end
+                        m0 += wγδ * t0
+                        m1x += wγδ * tx
+                        m1y += wγδ * vyγ * t0
+                        m1z += wγδ * vzδ * t0
+                        m2xx += wγδ * txx
+                        m2yy += wγδ * vyγ * vyγ * t0
+                        m2zz += wγδ * vzδ * vzδ * t0
+                        m2xy += wγδ * vyγ * tx
+                        m2xz += wγδ * vzδ * tx
+                        m2yz += wγδ * vyγ * vzδ * t0
+                    end
+                end
+                rho_arr[ci, cj, ck, sp] += mv_w * m0
+                mx_arr[ci, cj, ck, sp] += mv_w * m1x
+                my_arr[ci, cj, ck, sp] += mv_w * m1y
+                mz_arr[ci, cj, ck, sp] += mv_w * m1z
+                sxx_arr[ci, cj, ck, sp] += mv_w * m2xx
+                syy_arr[ci, cj, ck, sp] += mv_w * m2yy
+                szz_arr[ci, cj, ck, sp] += mv_w * m2zz
+                sxy_arr[ci, cj, ck, sp] += mv_w * m2xy
+                sxz_arr[ci, cj, ck, sp] += mv_w * m2xz
+                syz_arr[ci, cj, ck, sp] += mv_w * m2yz
+            end
+        end
+    end
+    return nothing
+end
+
+"""
+    compute_pressure_moments!(
+        rho_mf, mx_mf, my_mf, mz_mf,
+        pxx_mf, pyy_mf, pzz_mf, pxy_mf, pxz_mf, pyz_mf,
+        sim, lev=0; n_floor=sim.n_floor
+    )
+
+Compute mass-weighted total density `ρ = ∑_s m_s n_s`, momentum `M = ∑_s m_s n_s u_s`,
+and symmetric center-of-mass ion pressure tensor `P_ij = ∑_s m_s ∫ (v_i - u_i)(v_j - u_j) f_s d³v`
+at all spatial GLL nodes on AMR level `lev`.
+"""
+function compute_pressure_moments!(
+        rho_mf::AMReX.JlMultiFab,
+        mx_mf::AMReX.JlMultiFab,
+        my_mf::AMReX.JlMultiFab,
+        mz_mf::AMReX.JlMultiFab,
+        pxx_mf::AMReX.JlMultiFab,
+        pyy_mf::AMReX.JlMultiFab,
+        pzz_mf::AMReX.JlMultiFab,
+        pxy_mf::AMReX.JlMultiFab,
+        pxz_mf::AMReX.JlMultiFab,
+        pyz_mf::AMReX.JlMultiFab,
+        sim,
+        lev::Int = 0;
+        n_floor::Real = sim.n_floor,
+    )
+    L = lev + 1
+    grid = sim.grid
+    nn = grid.P^ndim_spatial(grid)
+    nf = Float64(n_floor)
+
+    for mf in (rho_mf, mx_mf, my_mf, mz_mf, pxx_mf, pyy_mf, pzz_mf, pxy_mf, pxz_mf, pyz_mf)
+        AMReX.set_val!(mf, 0.0)
+    end
+
+    ms = sim.multispecies
+    if ms !== nothing
+        for (s, sp_info) in enumerate(ms.species)
+            _accum_phase_mass_second_moments!(
+                rho_mf, mx_mf, my_mf, mz_mf, pxx_mf, pyy_mf, pzz_mf, pxy_mf, pxz_mf, pyz_mf,
+                ms.phases[s][L], sim.basis_v, grid, sp_info.mass,
+            )
+        end
+    else
+        _accum_phase_mass_second_moments!(
+            rho_mf, mx_mf, my_mf, mz_mf, pxx_mf, pyy_mf, pzz_mf, pxy_mf, pxz_mf, pyz_mf,
+            sim.phase[L], sim.basis_v, grid, 1.0,
+        )
+    end
+
+    AMReX.each_fab(rho_mf) do mfi, vbx, rho_arr
+        mx_arr = AMReX.array4(mx_mf, mfi)
+        my_arr = AMReX.array4(my_mf, mfi)
+        mz_arr = AMReX.array4(mz_mf, mfi)
+        pxx_arr = AMReX.array4(pxx_mf, mfi)
+        pyy_arr = AMReX.array4(pyy_mf, mfi)
+        pzz_arr = AMReX.array4(pzz_mf, mfi)
+        pxy_arr = AMReX.array4(pxy_mf, mfi)
+        pxz_arr = AMReX.array4(pxz_mf, mfi)
+        pyz_arr = AMReX.array4(pyz_mf, mfi)
+        rx, ry, rz = AMReX.bounds(vbx)
+        @inbounds for c in 1:nn, k in rz, j in ry, i in rx
+            r = rho_arr[i, j, k, c]
+            inv_r = r > nf ? inv(r) : 0.0
+            mx = mx_arr[i, j, k, c]; my = my_arr[i, j, k, c]; mz = mz_arr[i, j, k, c]
+            pxx_arr[i, j, k, c] = max(0.0, pxx_arr[i, j, k, c] - mx * mx * inv_r)
+            pyy_arr[i, j, k, c] = max(0.0, pyy_arr[i, j, k, c] - my * my * inv_r)
+            pzz_arr[i, j, k, c] = max(0.0, pzz_arr[i, j, k, c] - mz * mz * inv_r)
+            pxy_arr[i, j, k, c] = pxy_arr[i, j, k, c] - mx * my * inv_r
+            pxz_arr[i, j, k, c] = pxz_arr[i, j, k, c] - mx * mz * inv_r
+            pyz_arr[i, j, k, c] = pyz_arr[i, j, k, c] - my * mz * inv_r
+        end
+    end
+    return nothing
+end

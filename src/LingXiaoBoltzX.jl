@@ -25,13 +25,13 @@ using KernelAbstractions
 using Krylov: Krylov
 using LinearAlgebra: LinearAlgebra, I, cross, dot, norm
 using LingXiaoBase: @_cpu_batch, AbstractAMReXGrid, AbstractCallback, AbstractObstacle, AbstractPlasmaSimulation,
-    AbstractPlasmaSpecies, AbstractPlasmaUnits, CylinderShape, EllipsoidShape, GLLBasis, GLLMortar,
-    HybridUnits, LingXiaoBase, SphereShape, cell_node_coord, contains_point, cuda_backend, geo_shape,
-    gll_basis, gll_mortar, ndim_spatial, node_index_1d, node_index_2d, node_index_3d,
+    AbstractPlasmaSpecies, AbstractPlasmaUnits, AbstractUnitSystem, CylinderShape, EllipsoidShape, GLLBasis, GLLMortar,
+    HybridUnits, LingXiaoBase, NormalizedUnits, SphereShape, cell_node_coord, contains_point, cuda_backend, geo_shape,
+    gll_basis, gll_mortar, ndim_spatial, node_index_1d, node_index_2d, node_index_3d, reallocate_fields!,
     signed_distance, spatial_node_weights, step!, surface_normal, to_normalized_B, to_normalized_E,
     to_normalized_density, to_normalized_length, to_normalized_time, to_normalized_velocity,
     to_si_B, to_si_E, to_si_density, to_si_length, to_si_time, to_si_velocity,
-    total_spatial_cells
+    total_spatial_cells, units
 using LingXiaoIO: LingXiaoIO
 using MuladdMacro: @muladd
 using PrecompileTools: @setup_workload, @compile_workload
@@ -78,7 +78,8 @@ export AbstractCollisionOperator, BGKCollisionOperator, bgk_collision_step!,
     DoughertyCollisionOperator, dougherty_collision_step!,
     CoulombCollisionOperator, coulomb_collision_step!,
     ExosphereProfile, exosphere_profile, IonNeutralSource, ion_source_step!
-export IonSpecies, Proton, Alpha, Oxygen, MultiSpeciesState, compute_multispecies_moments!
+export IonSpecies, Proton, Alpha, Oxygen, MultiSpeciesState, compute_multispecies_moments!,
+    compute_pressure_moments!
 export AbstractConductanceModel, UniformConductance, SolarEUVConductance,
     MoenBrekkeEUVConductance, AuroralConductance, CustomConductance,
     IonosphereConfig, IonosphereSolver, IonosphereCoupler,
@@ -89,7 +90,7 @@ export electron_mobility_tensor, initialize_electron_pressure!,
     advance_electron_pressure_pe!, advance_electron_pressure_cgl!,
     cgl_pressure_divergence!, apply_inertial_screening!
 export PhasePatch, PhaseSpaceLevel, exchange_vlasov_ghosts!, active_block_ratio
-export activate_halo_blocks!, prune_empty_blocks!
+export activate_halo_blocks!, prune_empty_blocks!, set_cells_maxwellian!, reallocate_fields!, units
 export spatial_derivative_mf!, compute_current_density!, compute_ohm_electric_field!,
     faraday_glm_rhs!, solve_fields_subcycled!, solve_fields_implicit_midpoint!,
     compute_faraday_nsub

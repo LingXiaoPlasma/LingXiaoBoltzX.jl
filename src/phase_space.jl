@@ -68,6 +68,9 @@ function _build_patch_neighbors!(
     fill!(nbrs, Int32(0))
 
     nvx, nvy, nvz = patch.Nv
+    ilo = Int32(first(patch.rx)); ihi = Int32(last(patch.rx))
+    jlo = Int32(first(patch.ry)); jhi = Int32(last(patch.ry))
+    klo = Int32(first(patch.rz)); khi = Int32(last(patch.rz))
     cmap = Dict{NTuple{6, Int32}, Int32}()
     sizehint!(cmap, n_act)
     @inbounds for b in 1:n_act
@@ -82,22 +85,25 @@ function _build_patch_neighbors!(
         ivy = coords[5, b]
         ivz = coords[6, b]
 
-        # Spatial neighbors INSIDE the local patch only (0 => patch boundary => use f_bc)
+        # Spatial neighbors INSIDE the local patch:
+        #   > 0 => active neighbor block index
+        #  -1   => patch boundary (read f_bc)
+        #   0   => missing interior sparse block (treat as vacuum zero)
         # 1: +x, 2: -x
-        nbrs[1, b] = get(cmap, (i + Int32(1), j, k, ivx, ivy, ivz), Int32(0))
-        nbrs[2, b] = get(cmap, (i - Int32(1), j, k, ivx, ivy, ivz), Int32(0))
+        nbrs[1, b] = i == ihi ? Int32(-1) : get(cmap, (i + Int32(1), j, k, ivx, ivy, ivz), Int32(0))
+        nbrs[2, b] = i == ilo ? Int32(-1) : get(cmap, (i - Int32(1), j, k, ivx, ivy, ivz), Int32(0))
 
         v_off = 2
         if ND >= 2
             # 3: +y, 4: -y
-            nbrs[3, b] = get(cmap, (i, j + Int32(1), k, ivx, ivy, ivz), Int32(0))
-            nbrs[4, b] = get(cmap, (i, j - Int32(1), k, ivx, ivy, ivz), Int32(0))
+            nbrs[3, b] = j == jhi ? Int32(-1) : get(cmap, (i, j + Int32(1), k, ivx, ivy, ivz), Int32(0))
+            nbrs[4, b] = j == jlo ? Int32(-1) : get(cmap, (i, j - Int32(1), k, ivx, ivy, ivz), Int32(0))
             v_off = 4
         end
         if ND >= 3
             # 5: +z, 6: -z
-            nbrs[5, b] = get(cmap, (i, j, k + Int32(1), ivx, ivy, ivz), Int32(0))
-            nbrs[6, b] = get(cmap, (i, j, k - Int32(1), ivx, ivy, ivz), Int32(0))
+            nbrs[5, b] = k == khi ? Int32(-1) : get(cmap, (i, j, k + Int32(1), ivx, ivy, ivz), Int32(0))
+            nbrs[6, b] = k == klo ? Int32(-1) : get(cmap, (i, j, k - Int32(1), ivx, ivy, ivz), Int32(0))
             v_off = 6
         end
 
@@ -1036,4 +1042,158 @@ function prune_empty_blocks!(
         end
     end
     return total_pruned
+end
+
+"""
+    set_cells_maxwellian!(
+        ps::PhaseSpaceLevel, basis_x, basis_v, grid::DGGrid,
+        n_mf, ux_mf, uy_mf, uz_mf, vth_mf,
+        cell_status_mf, pred_fn; f_thresh=1e-7
+    )
+
+Seed or overwrite cells satisfying `pred_fn(cell_status)` with the shifted isotropic
+Maxwellian computed from nodal GLL arrays `(n_mf, ux_mf, uy_mf, uz_mf, vth_mf)`.
+On `sparse = true` patches, activates any missing `(i, j, k, ivx, ivy, ivz)` blocks
+above `f_thresh` (plus a 1-block velocity halo) and rebuilds patch neighbor connectivity.
+"""
+function set_cells_maxwellian!(
+        ps::PhaseSpaceLevel{ND, FT},
+        basis_x::GLLBasis{P},
+        basis_v::GLLBasis{Pv},
+        grid::DGGrid{ND},
+        n_mf::AMReX.JlMultiFab,
+        ux_mf::AMReX.JlMultiFab,
+        uy_mf::AMReX.JlMultiFab,
+        uz_mf::AMReX.JlMultiFab,
+        vth_mf::AMReX.JlMultiFab,
+        cell_status_mf::AMReX.JliMultiFab,
+        pred_fn::F;
+        f_thresh::Real = 1.0e-7,
+    ) where {ND, FT, P, Pv, F}
+    _ = basis_x
+    ξv = basis_v.ξ
+    nvx, nvy, nvz = grid.Nv
+    vmin = grid.vmin
+    dv = grid.dv
+    nn = P^ND
+    thresh = Float64(f_thresh)
+
+    AMReX.each_fab(n_mf) do mfi, vbx, n_arr
+        gid = Int(AMReX.index(mfi))
+        patch = ps.patches[gid]
+        ux_arr = AMReX.array4(ux_mf, mfi)
+        uy_arr = AMReX.array4(uy_mf, mfi)
+        uz_arr = AMReX.array4(uz_mf, mfi)
+        vth_arr = AMReX.array4(vth_mf, mfi)
+        cs_arr = AMReX.iarray4(cell_status_mf, mfi)
+        rx, ry, rz = AMReX.bounds(vbx)
+
+        coords = patch.block_coords
+        f = patch.f
+        f0 = patch.f0
+
+        if !patch.sparse
+            @inbounds for b in 1:patch.n_active
+                ci, cj, ck = Int(coords[1, b]), Int(coords[2, b]), Int(coords[3, b])
+                pred_fn(cs_arr[ci, cj, ck, 1]) || continue
+                ivx, ivy, ivz = Int(coords[4, b]), Int(coords[5, b]), Int(coords[6, b])
+                for sp in 1:nn
+                    nv = max(0.0, Float64(n_arr[ci, cj, ck, sp]))
+                    ux = Float64(ux_arr[ci, cj, ck, sp])
+                    uy = Float64(uy_arr[ci, cj, ck, sp])
+                    uz = Float64(uz_arr[ci, cj, ck, sp])
+                    vt = max(1.0e-12, Float64(vth_arr[ci, cj, ck, sp]))
+                    norm_c = nv / ((2.0 * pi * vt * vt)^1.5)
+                    inv_2vt2 = inv(2.0 * vt * vt)
+                    for δ in 1:Pv, γ in 1:Pv, β in 1:Pv
+                        vx = vmin[1] + dv[1] * ((ivx - 1) + (Float64(ξv[β]) + 1.0) * 0.5)
+                        vy = vmin[2] + dv[2] * ((ivy - 1) + (Float64(ξv[γ]) + 1.0) * 0.5)
+                        vz = vmin[3] + dv[3] * ((ivz - 1) + (Float64(ξv[δ]) + 1.0) * 0.5)
+                        val = FT(norm_c * exp(-((vx - ux)^2 + (vy - uy)^2 + (vz - uz)^2) * inv_2vt2))
+                        f[β, γ, δ, sp, b] = val
+                        f0[β, γ, δ, sp, b] = val
+                    end
+                end
+            end
+        else
+            # Build block index map of existing active blocks and ensure target cells have hot blocks active
+            bmap = Dict{NTuple{6, Int32}, Int}()
+            sizehint!(bmap, patch.n_active)
+            @inbounds for b in 1:patch.n_active
+                bmap[(coords[1, b], coords[2, b], coords[3, b], coords[4, b], coords[5, b], coords[6, b])] = b
+            end
+            added = false
+            for k in rz, j in ry, i in rx
+                pred_fn(cs_arr[i, j, k, 1]) || continue
+                nv_max = 0.0; vt_max = 1.0e-12
+                ux_m = 0.0; uy_m = 0.0; uz_m = 0.0
+                @inbounds for sp in 1:nn
+                    nv_max = max(nv_max, Float64(n_arr[i, j, k, sp]))
+                    vt_max = max(vt_max, Float64(vth_arr[i, j, k, sp]))
+                    ux_m += Float64(ux_arr[i, j, k, sp])
+                    uy_m += Float64(uy_arr[i, j, k, sp])
+                    uz_m += Float64(uz_arr[i, j, k, sp])
+                end
+                inv_nn = inv(Float64(nn))
+                ux_m *= inv_nn; uy_m *= inv_nn; uz_m *= inv_nn
+                norm_m = nv_max / ((2.0 * pi * vt_max * vt_max)^1.5)
+                inv_2vt2_m = inv(2.0 * vt_max * vt_max)
+
+                core_v = Set{NTuple{3, Int}}()
+                for ivz in 1:nvz, ivy in 1:nvy, ivx in 1:nvx
+                    vxc = vmin[1] + (ivx - 0.5) * dv[1]
+                    vyc = vmin[2] + (ivy - 0.5) * dv[2]
+                    vzc = vmin[3] + (ivz - 0.5) * dv[3]
+                    if norm_m * exp(-((vxc - ux_m)^2 + (vyc - uy_m)^2 + (vzc - uz_m)^2) * inv_2vt2_m) >= thresh
+                        push!(core_v, (ivx, ivy, ivz))
+                    end
+                end
+                req_v = Set{NTuple{3, Int}}()
+                for (ivx, ivy, ivz) in core_v
+                    push!(req_v, (ivx, ivy, ivz))
+                    ivx < nvx && push!(req_v, (ivx + 1, ivy, ivz))
+                    ivx > 1   && push!(req_v, (ivx - 1, ivy, ivz))
+                    ivy < nvy && push!(req_v, (ivx, ivy + 1, ivz))
+                    ivy > 1   && push!(req_v, (ivx, ivy - 1, ivz))
+                    ivz < nvz && push!(req_v, (ivx, ivy, ivz + 1))
+                    ivz > 1   && push!(req_v, (ivx, ivy, ivz - 1))
+                end
+
+                for (ivx, ivy, ivz) in req_v
+                    key = (Int32(i), Int32(j), Int32(k), Int32(ivx), Int32(ivy), Int32(ivz))
+                    b = get(bmap, key, 0)
+                    if b == 0 && patch.n_active < patch.max_blocks
+                        patch.n_active += 1
+                        b = patch.n_active
+                        @inbounds begin
+                            coords[1, b] = key[1]; coords[2, b] = key[2]; coords[3, b] = key[3]
+                            coords[4, b] = key[4]; coords[5, b] = key[5]; coords[6, b] = key[6]
+                        end
+                        bmap[key] = b
+                        added = true
+                    end
+                    b == 0 && continue
+                    @inbounds for sp in 1:nn
+                        nv = max(0.0, Float64(n_arr[i, j, k, sp]))
+                        ux = Float64(ux_arr[i, j, k, sp])
+                        uy = Float64(uy_arr[i, j, k, sp])
+                        uz = Float64(uz_arr[i, j, k, sp])
+                        vt = max(1.0e-12, Float64(vth_arr[i, j, k, sp]))
+                        norm_c = nv / ((2.0 * pi * vt * vt)^1.5)
+                        inv_2vt2 = inv(2.0 * vt * vt)
+                        for δ in 1:Pv, γ in 1:Pv, β in 1:Pv
+                            vx = vmin[1] + dv[1] * ((ivx - 1) + (Float64(ξv[β]) + 1.0) * 0.5)
+                            vy = vmin[2] + dv[2] * ((ivy - 1) + (Float64(ξv[γ]) + 1.0) * 0.5)
+                            vz = vmin[3] + dv[3] * ((ivz - 1) + (Float64(ξv[δ]) + 1.0) * 0.5)
+                            val = FT(norm_c * exp(-((vx - ux)^2 + (vy - uy)^2 + (vz - uz)^2) * inv_2vt2))
+                            f[β, γ, δ, sp, b] = val
+                            f0[β, γ, δ, sp, b] = val
+                        end
+                    end
+                end
+            end
+            added && _build_patch_neighbors!(patch, grid.periodic_v)
+        end
+    end
+    return nothing
 end

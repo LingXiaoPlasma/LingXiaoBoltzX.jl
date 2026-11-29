@@ -9,11 +9,12 @@ User-facing simulation container for `LingXiaoBoltzX`, bundling the AMReX-backed
 `DGGrid`, `GLLBasis`, `DGHybridFields`, per-level `PhaseSpaceLevel`s, time-stepping
 parameters, and `TimerOutput`.
 """
-mutable struct Simulation{ND, FT <: AbstractFloat, P, Pv, Mx, Mv, M64, BCs, Obs, Coll, Src, Iono, MS} <: AbstractPlasmaSimulation
+mutable struct Simulation{ND, FT <: AbstractFloat, P, Pv, Mx, Mv, M64, U <: AbstractUnitSystem, BCs, Obs, Coll, Src, Iono, MS} <: AbstractPlasmaSimulation
     const grid::DGGrid{ND}
     const basis_x::GLLBasis{P, FT, Mx}
     const basis_v::GLLBasis{Pv, FT, Mv}
     const basis_f64::GLLBasis{P, Float64, M64}
+    const units::U
     const fields::DGHybridFields{ND}
     const phase::Vector{PhaseSpaceLevel{ND, FT}}
     t::Float64
@@ -60,6 +61,7 @@ end
 @inline LingXiaoBase.simulation_time(s::Simulation) = s.t
 @inline LingXiaoBase.simulation_step(s::Simulation) = s.step
 @inline LingXiaoBase.grid(s::Simulation) = s.grid
+@inline LingXiaoBase.units(s::Simulation) = s.units
 
 function Simulation(;
         dim::Int = 1,
@@ -118,6 +120,8 @@ function Simulation(;
         chunk_v::Int = 8,
         amr_subcycle::Bool = false,
         refine_boxes::Vector{NTuple{6, Float64}} = NTuple{6, Float64}[],
+        units::AbstractUnitSystem = NormalizedUnits(),
+        grid_override::Union{Nothing, DGGrid} = nothing,
     )
     stepper in (:ssprk3, :lowstorage_rk2, :poisson_rk2, :quasineutral, :imex_ark2, :lts, :boris_strang) ||
         throw(ArgumentError("Unsupported stepper :$stepper"))
@@ -128,36 +132,42 @@ function Simulation(;
     electron_model in (:isothermal, :adiabatic, :pe, :cgl, :inertial) ||
         throw(ArgumentError("Unsupported electron_model :$electron_model"))
 
-    n_sp = N_cells isa Int ? ntuple(_ -> N_cells, Val(dim)) : NTuple{dim, Int}(N_cells)
-    xb = if x_bounds isa Tuple{Real, Real}
-        ntuple(_ -> x_bounds, Val(dim))
+    grid = if grid_override !== nothing
+        grid_override::DGGrid{dim}
     else
-        NTuple{dim, Tuple{Real, Real}}(x_bounds)
+        n_sp = N_cells isa Int ? ntuple(_ -> N_cells, Val(dim)) : NTuple{dim, Int}(N_cells)
+        xb = if x_bounds isa Tuple{Real, Real}
+            ntuple(_ -> x_bounds, Val(dim))
+        else
+            NTuple{dim, Tuple{Real, Real}}(x_bounds)
+        end
+        nv3 = Nv isa Int ? (Nv, Nv, Nv) : Nv
+        vb3 = v_bounds isa Tuple{Real, Real} ? (v_bounds, v_bounds, v_bounds) : v_bounds
+        per = if periodic === nothing
+            ntuple(_ -> true, Val(dim))
+        elseif periodic isa Bool
+            ntuple(_ -> periodic, Val(dim))
+        else
+            NTuple{dim, Bool}(periodic)
+        end
+
+        bx0_val = Bx0 === nothing ? (dim == 1 ? 1.0 : 0.0) : Float64(Bx0)
+        ch_val = ch === nothing ? (dim >= 2 ? 1.0 : 0.0) : Float64(ch)
+
+        DGGrid{dim}(
+            n_sp, xb, nv3, vb3;
+            P = P, Pv = Pv, is_periodic = per, periodic_v = periodic_v,
+            max_level = max_level, max_grid_size = max_grid_size,
+            qm = qm, Bx0 = bx0_val, ch = ch_val, cp = cp,
+            refine_boxes = refine_boxes,
+        )
     end
-    nv3 = Nv isa Int ? (Nv, Nv, Nv) : Nv
-    vb3 = v_bounds isa Tuple{Real, Real} ? (v_bounds, v_bounds, v_bounds) : v_bounds
-    per = if periodic === nothing
-        ntuple(_ -> true, Val(dim))
-    elseif periodic isa Bool
-        ntuple(_ -> periodic, Val(dim))
-    else
-        NTuple{dim, Bool}(periodic)
-    end
 
-    bx0_val = Bx0 === nothing ? (dim == 1 ? 1.0 : 0.0) : Float64(Bx0)
-    ch_val = ch === nothing ? (dim >= 2 ? 1.0 : 0.0) : Float64(ch)
-
-    grid = DGGrid{dim}(
-        n_sp, xb, nv3, vb3;
-        P = P, Pv = Pv, is_periodic = per, periodic_v = periodic_v,
-        max_level = max_level, max_grid_size = max_grid_size,
-        qm = qm, Bx0 = bx0_val, ch = ch_val, cp = cp,
-        refine_boxes = refine_boxes,
-    )
-
-    bx_ft = gll_basis(Val(P), FT)
-    bv_ft = gll_basis(Val(Pv), FT)
-    bx_f64 = gll_basis(Val(P), Float64)
+    Pg = grid.P
+    Pvg = grid.Pv
+    bx_ft = gll_basis(Val(Pg), FT)
+    bv_ft = gll_basis(Val(Pvg), FT)
+    bx_f64 = gll_basis(Val(Pg), Float64)
     fields = DGHybridFields(grid; has_B0 = (background_field !== nothing), has_cgl = (electron_model === :cgl))
     if background_field !== nothing
         fill_background_field!(fields, background_field, bx_f64, grid)
@@ -178,11 +188,11 @@ function Simulation(;
     end
 
     return Simulation{
-        dim, FT, P, Pv, typeof(bx_ft.D), typeof(bv_ft.D), typeof(bx_f64.D),
-        typeof(bcs), typeof(obstacle), typeof(collisions), typeof(ion_source),
+        dim, FT, Pg, Pvg, typeof(bx_ft.D), typeof(bv_ft.D), typeof(bx_f64.D),
+        typeof(units), typeof(bcs), typeof(obstacle), typeof(collisions), typeof(ion_source),
         typeof(ionosphere_eff), typeof(ms_state),
     }(
-        grid, bx_ft, bv_ft, bx_f64, fields, phase,
+        grid, bx_ft, bv_ft, bx_f64, units, fields, phase,
         0.0, 0, 0.0, Float64(cfl), n_subcycles, stepper, field_solver, use_limiter,
         limiter_mode, Float64(r_core),
         Float64(Te), Float64(gamma_e), electron_model, Float64(electron_mass),
@@ -202,7 +212,13 @@ Advance `sim` by one time step (`dt` computed from `compute_vlasov_dt(sim)` or
 `compute_subcycle_dt(sim)` when `sim.amr_subcycle` is enabled) using the configured
 `sim.stepper`, updating `sim.t` and `sim.step`.
 """
-function LingXiaoBase.step!(sim::Simulation; dt::Union{Nothing, Real} = nothing)
+function LingXiaoBase.step!(
+        sim::Simulation;
+        dt::Union{Nothing, Real} = nothing,
+        pre_ohm_fn = nothing,
+        post_ohm_fn = nothing,
+        pin_phase_fn = nothing,
+    )
     use_subcycle = sim.amr_subcycle && n_levels(sim.grid) > 1 && sim.stepper === :ssprk3
     dt_val = dt === nothing ? (use_subcycle ? compute_subcycle_dt(sim) : compute_vlasov_dt(sim)) : Float64(dt)
     sim.dt = dt_val
@@ -210,7 +226,10 @@ function LingXiaoBase.step!(sim::Simulation; dt::Union{Nothing, Real} = nothing)
     if use_subcycle
         subcycle_amr_step!(sim, dt_val)
     elseif sim.stepper === :ssprk3
-        ssp_rk3_hybrid_step!(sim, dt_val)
+        ssp_rk3_hybrid_step!(
+            sim, dt_val;
+            pre_ohm_fn = pre_ohm_fn, post_ohm_fn = post_ohm_fn, pin_phase_fn = pin_phase_fn,
+        )
     elseif sim.stepper === :lowstorage_rk2
         ssp_rk2_lowstorage_hybrid_step!(sim, dt_val)
     elseif sim.stepper === :poisson_rk2
@@ -234,6 +253,61 @@ function LingXiaoBase.step!(sim::Simulation; dt::Union{Nothing, Real} = nothing)
 
     sim.t += dt_val
     sim.step += 1
+    return sim
+end
+
+"""
+    reallocate_fields!(sim::Simulation; preserve=false, old_bas=..., old_dms=..., old_fields=..., old_phases=...)
+
+Rebuild `sim.grid.geoms` and all per-level field, moment, phase-space, multispecies,
+and obstacle-mask containers on `sim` to match the current `sim.grid.amr` hierarchy
+(e.g. after an external shared-`AmrCore` regrid).
+"""
+function LingXiaoBase.reallocate_fields!(sim::Simulation{ND, FT}) where {ND, FT}
+    grid = sim.grid
+    empty!(grid.geoms)
+    append!(grid.geoms, cache_level_geometries(grid.amr))
+    nlev = n_levels(grid)
+    nn = sim.fields.n_nodes
+    low_st = (sim.stepper in (:lowstorage_rk2, :poisson_rk2, :quasineutral))
+
+    for fv in _all_field_vecs(sim.fields)
+        resize!(fv, nlev)
+        for lev in 0:(nlev - 1)
+            fv[lev + 1] = allocate_field_mf(grid, lev, nn, 1; init_val = 0.0)
+        end
+    end
+    for lev in 0:(nlev - 1)
+        AMReX.set_val!(sim.fields.n[lev + 1], 1.0)
+        if ND == 1
+            AMReX.set_val!(sim.fields.Bx[lev + 1], grid.Bx0)
+        end
+    end
+
+    ms = sim.multispecies
+    phase_lists = ms !== nothing ? ms.phases : (sim.phase,)
+    for pl in phase_lists
+        resize!(pl, nlev)
+        for lev in 0:(nlev - 1)
+            pl[lev + 1] = PhaseSpaceLevel(
+                FT, grid, lev;
+                sparse = sim.sparse, low_storage = low_st, chunk_v = sim.chunk_v,
+            )
+        end
+    end
+    if ms !== nothing
+        for s in 1:length(ms.species)
+            for sv in (ms.n_s[s], ms.ux_s[s], ms.uy_s[s], ms.uz_s[s])
+                resize!(sv, nlev)
+                for lev in 0:(nlev - 1)
+                    sv[lev + 1] = allocate_field_mf(grid, lev, nn, 1; init_val = 0.0)
+                end
+            end
+        end
+    end
+    if sim.obstacle !== nothing
+        sim.obstacle_masks = build_obstacle_masks(sim.obstacle, sim.basis_f64, grid)
+    end
     return sim
 end
 

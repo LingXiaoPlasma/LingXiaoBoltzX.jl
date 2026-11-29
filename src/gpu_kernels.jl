@@ -76,10 +76,10 @@
         end
         lx *= vx
         if ax == P
-            nbr = n_xp == 0 ? bc_xp[β, γ, δ, 1, 1, iv] : f[β, γ, δ, 1, n_xp]
+            nbr = n_xp > 0 ? f[β, γ, δ, 1, n_xp] : (n_xp < 0 ? bc_xp[β, γ, δ, 1, 1, iv] : zero(FT))
             lx += (vx > 0 ? vx * own : vx * nbr) * winvx[P]
         elseif ax == 1
-            nbr = n_xm == 0 ? bc_xm[β, γ, δ, 1, 1, iv] : f[β, γ, δ, P, n_xm]
+            nbr = n_xm > 0 ? f[β, γ, δ, P, n_xm] : (n_xm < 0 ? bc_xm[β, γ, δ, 1, 1, iv] : zero(FT))
             lx -= (vx > 0 ? vx * nbr : vx * own) * winvx[1]
         end
 

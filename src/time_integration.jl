@@ -23,8 +23,9 @@ function compute_vlasov_dt(sim; c_cfl::Real = sim.cfl)::Float64
     inv_dx = AMReX.inv_cell_sizes(grid, lev_max)
 
     loc_emax = 0.0
-    loc_bmax = 0.0
+    loc_bmax = ND == 1 ? abs(grid.Bx0) : 0.0
     nn = sim.fields.n_nodes
+    has_B0 = sim.fields.has_B0
     for lev in 0:lev_max
         L = lev + 1
         for mf in (sim.fields.Ex[L], sim.fields.Ey[L], sim.fields.Ez[L])
@@ -37,11 +38,31 @@ function compute_vlasov_dt(sim; c_cfl::Real = sim.cfl)::Float64
                 loc_bmax = max(loc_bmax, Float64(AMReX.norm0(mf, Int32(c), Int32(0))))
             end
         end
+        if has_B0
+            AMReX.each_fab(sim.fields.Bx[L]) do mfi, vbx, bx
+                by = AMReX.array4(sim.fields.By[L], mfi)
+                bz = AMReX.array4(sim.fields.Bz[L], mfi)
+                b0x = AMReX.array4(sim.fields.B0x[L], mfi)
+                b0y = AMReX.array4(sim.fields.B0y[L], mfi)
+                b0z = AMReX.array4(sim.fields.B0z[L], mfi)
+                rx, ry, rz = AMReX.bounds(vbx)
+                bmax_f = loc_bmax
+                @inbounds for c in 1:nn, k in rz, j in ry, i in rx
+                    bt2 = (bx[i, j, k, c] + b0x[i, j, k, c])^2 +
+                        (by[i, j, k, c] + b0y[i, j, k, c])^2 +
+                        (bz[i, j, k, c] + b0z[i, j, k, c])^2
+                    bmax_f = max(bmax_f, sqrt(bt2))
+                end
+                loc_bmax = bmax_f
+            end
+        end
     end
 
     emax = Float64(AMReX.parallel_reduce_max_real(loc_emax))
     bmax = Float64(AMReX.parallel_reduce_max_real(loc_bmax))
-    a_max = abs(grid.qm) * (emax + v_abs_max * bmax)
+    qm_max = sim.multispecies !== nothing ?
+        maximum(sp -> abs(sp.qm), sim.multispecies.species) : abs(grid.qm)
+    a_max = qm_max * (emax + v_abs_max * bmax)
 
     rate_x = 0.0
     for d in 1:ND
@@ -264,7 +285,11 @@ end
     return nothing
 end
 
-function _advance_fields_half!(sim, dt_half::Float64, n_half::Int)
+function _advance_fields_half!(
+        sim, dt_half::Float64, n_half::Int;
+        pre_ohm_fn = nothing,
+        post_ohm_fn = nothing,
+    )
     obs = sim.obstacle
     masks = sim.obstacle_masks
     if obs !== nothing && masks !== nothing
@@ -272,7 +297,7 @@ function _advance_fields_half!(sim, dt_half::Float64, n_half::Int)
     end
     grid = sim.grid
     nlev = n_levels(grid)
-    post_ohm = if sim.ionosphere !== nothing && ndim_spatial(grid) == 3
+    iono_fn = if sim.ionosphere !== nothing && ndim_spatial(grid) == 3
         if !sim.ionosphere.initialized
             update_ionosphere!(sim.ionosphere, sim.fields, sim.basis_f64, grid, sim.t)
         end
@@ -280,6 +305,9 @@ function _advance_fields_half!(sim, dt_half::Float64, n_half::Int)
     else
         nothing
     end
+    post_ohm = (iono_fn !== nothing && post_ohm_fn !== nothing) ?
+        (l -> (iono_fn(l); post_ohm_fn(l))) :
+        (iono_fn !== nothing ? iono_fn : post_ohm_fn)
 
     if nlev > 1 && sim.field_solver !== :implicit_midpoint && n_half > 1
         # Couple coarse & fine levels between each Faraday substep so mortar ghosts stay fresh
@@ -288,7 +316,7 @@ function _advance_fields_half!(sim, dt_half::Float64, n_half::Int)
             for lev in 0:(nlev - 1)
                 solve_fields_subcycled!(
                     sim.fields, sim.basis_f64, grid, dt_sub, lev;
-                    n_sub = 1, post_ohm_fn = post_ohm,
+                    n_sub = 1, pre_ohm_fn = pre_ohm_fn, post_ohm_fn = post_ohm,
                     Te = sim.Te, gamma_e = sim.gamma_e, electron_model = sim.electron_model,
                     electron_mass = sim.electron_mass, nu_en = sim.nu_en, un = sim.un,
                     eta = sim.eta, eta_h = sim.eta_h, upwind_fields = sim.upwind_fields,
@@ -307,6 +335,7 @@ function _advance_fields_half!(sim, dt_half::Float64, n_half::Int)
     else
         for lev in 0:(nlev - 1)
             if sim.field_solver === :implicit_midpoint
+                pre_ohm_fn !== nothing && pre_ohm_fn(lev)
                 solve_fields_implicit_midpoint!(
                     sim.fields, sim.basis_f64, grid, dt_half, lev;
                     Te = sim.Te, gamma_e = sim.gamma_e, electron_model = sim.electron_model,
@@ -318,7 +347,7 @@ function _advance_fields_half!(sim, dt_half::Float64, n_half::Int)
             else
                 solve_fields_subcycled!(
                     sim.fields, sim.basis_f64, grid, dt_half, lev;
-                    n_sub = n_half, post_ohm_fn = post_ohm,
+                    n_sub = n_half, pre_ohm_fn = pre_ohm_fn, post_ohm_fn = post_ohm,
                     Te = sim.Te, gamma_e = sim.gamma_e, electron_model = sim.electron_model,
                     electron_mass = sim.electron_mass, nu_en = sim.nu_en, un = sim.un,
                     eta = sim.eta, eta_h = sim.eta_h, upwind_fields = sim.upwind_fields,
@@ -335,22 +364,29 @@ function _advance_fields_half!(sim, dt_half::Float64, n_half::Int)
     return nothing
 end
 
-function _refresh_ohm!(sim)
+function _refresh_ohm!(sim; pre_ohm_fn = nothing, post_ohm_fn = nothing)
     grid = sim.grid
     nlev = n_levels(grid)
     for lev in 0:(nlev - 1)
+        pre_ohm_fn !== nothing && pre_ohm_fn(lev)
         compute_ohm_electric_field!(
             sim.fields, sim.basis_f64, grid, lev;
             Te = sim.Te, gamma_e = sim.gamma_e, electron_model = sim.electron_model,
             electron_mass = sim.electron_mass, nu_en = sim.nu_en, un = sim.un,
             eta = sim.eta, n_floor = sim.n_floor,
         )
+        post_ohm_fn !== nothing && post_ohm_fn(lev)
     end
     return nothing
 end
 
 "Advance `sim` by `dt` using the 3-stage strong-stability-preserving Runge–Kutta (`:ssprk3`) hybrid stepper."
-function ssp_rk3_hybrid_step!(sim, dt::Real)
+function ssp_rk3_hybrid_step!(
+        sim, dt::Real;
+        pre_ohm_fn = nothing,
+        post_ohm_fn = nothing,
+        pin_phase_fn = nothing,
+    )
     dt_f = Float64(dt)
     grid = sim.grid
     nlev = n_levels(grid)
@@ -358,7 +394,7 @@ function ssp_rk3_hybrid_step!(sim, dt::Real)
     n_half = max(1, cld(n_sub, 2))
 
     # 1. First Faraday half-step (B^n -> B^{n+1/2})
-    @timeit sim.timer "Field Subcycle" _advance_fields_half!(sim, 0.5 * dt_f, n_half)
+    @timeit sim.timer "Field Subcycle" _advance_fields_half!(sim, 0.5 * dt_f, n_half; pre_ohm_fn = pre_ohm_fn, post_ohm_fn = post_ohm_fn)
     _sync_amr_levels!(sim)
 
     # Save f0 = f^n on all levels (all species)
@@ -370,7 +406,11 @@ function ssp_rk3_hybrid_step!(sim, dt::Real)
     end
 
     # 2. Full 3-stage SSP-RK3 Vlasov step
-    for (cb, cs, cdt) in ((0.0, 1.0, dt_f), (0.75, 0.25, 0.25 * dt_f), (1.0 / 3.0, 2.0 / 3.0, (2.0 / 3.0) * dt_f))
+    for (stage_idx, (cb, cs, cdt)) in enumerate(((0.0, 1.0, dt_f), (0.75, 0.25, 0.25 * dt_f), (1.0 / 3.0, 2.0 / 3.0, (2.0 / 3.0) * dt_f)))
+        if pin_phase_fn !== nothing
+            t_stage = stage_idx == 1 ? sim.t : (stage_idx == 2 ? sim.t + dt_f : sim.t + 0.5 * dt_f)
+            pin_phase_fn(t_stage)
+        end
         @timeit sim.timer "Vlasov Ghost Exchange" _exchange_all_vlasov_ghosts!(sim)
         @timeit sim.timer "Vlasov Stage Update" begin
             for s in 1:n_sp
@@ -409,7 +449,7 @@ function ssp_rk3_hybrid_step!(sim, dt::Real)
                     compute_moments!(sim.fields, sim.phase[lev + 1], sim.basis_v, grid; n_floor = sim.n_floor)
                 end
             end
-            _refresh_ohm!(sim)
+            _refresh_ohm!(sim; pre_ohm_fn = pre_ohm_fn, post_ohm_fn = post_ohm_fn)
         end
         _sync_amr_levels!(sim)
     end
@@ -425,7 +465,7 @@ function ssp_rk3_hybrid_step!(sim, dt::Real)
     end
 
     # 3. Second Faraday half-step (B^{n+1/2} -> B^{n+1})
-    @timeit sim.timer "Field Subcycle" _advance_fields_half!(sim, 0.5 * dt_f, n_half)
+    @timeit sim.timer "Field Subcycle" _advance_fields_half!(sim, 0.5 * dt_f, n_half; pre_ohm_fn = pre_ohm_fn, post_ohm_fn = post_ohm_fn)
     if sim.bcs !== nothing
         for lev in 0:(nlev - 1)
             apply_domain_boundaries_fields!(sim.fields, grid, sim.bcs, lev)

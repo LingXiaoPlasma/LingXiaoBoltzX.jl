@@ -249,7 +249,7 @@ end
         jx_arr, jy_arr, jz_arr,
         dpx, dpy, dpz,
         rx, ry, rz, nn::Int,
-        nf_f::Float64, eta_f::Float64, alpha_e::Float64,
+        nf_f::Float64, eta_f::Float64, di_scale::Float64, alpha_e::Float64,
         unx::Float64, uny::Float64, unz::Float64,
         has_B0::Bool, has_grad_pe::Bool,
     )
@@ -265,13 +265,13 @@ end
         gy = has_grad_pe ? dpy[i, j, k, c] : 0.0
         gz = has_grad_pe ? dpz[i, j, k, c] : 0.0
 
-        drag_x = alpha_e > 0.0 ? -alpha_e * ((ux - jx * inv_n) - unx) : 0.0
-        drag_y = alpha_e > 0.0 ? -alpha_e * ((uy - jy * inv_n) - uny) : 0.0
-        drag_z = alpha_e > 0.0 ? -alpha_e * ((uz - jz * inv_n) - unz) : 0.0
+        drag_x = alpha_e > 0.0 ? -alpha_e * ((ux - di_scale * jx * inv_n) - unx) : 0.0
+        drag_y = alpha_e > 0.0 ? -alpha_e * ((uy - di_scale * jy * inv_n) - uny) : 0.0
+        drag_z = alpha_e > 0.0 ? -alpha_e * ((uz - di_scale * jz * inv_n) - unz) : 0.0
 
-        ex_arr[i, j, k, c] = -(uy * bz - uz * by) + (jy * bz - jz * by - gx) * inv_n + eta_f * jx + drag_x
-        ey_arr[i, j, k, c] = -(uz * bx - ux * bz) + (jz * bx - jx * bz - gy) * inv_n + eta_f * jy + drag_y
-        ez_arr[i, j, k, c] = -(ux * by - uy * bx) + (jx * by - jy * bx - gz) * inv_n + eta_f * jz + drag_z
+        ex_arr[i, j, k, c] = -(uy * bz - uz * by) + di_scale * (jy * bz - jz * by - gx) * inv_n + eta_f * jx + drag_x
+        ey_arr[i, j, k, c] = -(uz * bx - ux * bz) + di_scale * (jz * bx - jx * bz - gy) * inv_n + eta_f * jy + drag_y
+        ez_arr[i, j, k, c] = -(ux * by - uy * bx) + di_scale * (jx * by - jy * bx - gz) * inv_n + eta_f * jz + drag_z
     end
     return nothing
 end
@@ -365,7 +365,7 @@ function compute_ohm_electric_field!(
             ex_arr, ey_arr, ez_arr, bx_arr, by_arr, bz_arr,
             b0x_arr, b0y_arr, b0z_arr, n_arr, ux_arr, uy_arr, uz_arr,
             jx_arr, jy_arr, jz_arr, dpx, dpy, dpz,
-            rx, ry, rz, nn, nf_f, eta_f, alpha_e, unx, uny, unz,
+            rx, ry, rz, nn, nf_f, eta_f, grid.di_scale, alpha_e, unx, uny, unz,
             has_B0, has_grad_pe,
         )
     end
@@ -642,7 +642,7 @@ function compute_faraday_nsub(sim, dt::Real; c_sub::Real = 0.6, min_nsub::Int = 
     inv_n = inv(max(nmin, sim.n_floor))
     denom_iner = (sim.electron_model === :inertial && sim.electron_mass > 0.0) ? (1.0 + sim.electron_mass * inv_n * k2) : 1.0
     eta_eff = sim.eta + sim.electron_mass * sim.nu_en * inv_n
-    omega_B = (bmax * inv_n) * (k2 / denom_iner) + eta_eff * k2 + sim.eta_h * k2 * k2 + (umax + grid.ch) * k1
+    omega_B = (grid.di_scale * bmax * inv_n) * (k2 / denom_iner) + eta_eff * k2 + sim.eta_h * k2 * k2 + (umax + grid.ch) * k1
 
     dt_f = Float64(dt)
     (dt_f <= 0.0 || omega_B <= 0.0) && return min_nsub
@@ -736,6 +736,7 @@ function solve_fields_subcycled!(
         eta_h::Real = 0.0,
         upwind_fields::Bool = false,
         n_floor::Real = 1.0e-4,
+        pre_ohm_fn = nothing,
         post_ohm_fn = nothing,
     ) where {ND, P}
     L = lev + 1
@@ -747,6 +748,7 @@ function solve_fields_subcycled!(
 
     for _ in 1:n_sub
         # Stage 1: save B0 and advance B <- B0 + dt_sub * L(B0)
+        pre_ohm_fn !== nothing && pre_ohm_fn(lev)
         compute_ohm_electric_field!(
             fields, basis, grid, lev;
             Te = Te, gamma_e = gamma_e, electron_model = electron_model,
@@ -757,6 +759,7 @@ function solve_fields_subcycled!(
         _fused_field_rk_update!(Bx, By, Bz, psi, Bx0, By0, Bz0, psi0, rBx, rBy, rBz, rPsi, nn, Val(ND), 1, dt_sub)
 
         # Stage 2: B <- 3/4 B0 + 1/4 B + 1/4 dt_sub L(B)
+        pre_ohm_fn !== nothing && pre_ohm_fn(lev)
         compute_ohm_electric_field!(
             fields, basis, grid, lev;
             Te = Te, gamma_e = gamma_e, electron_model = electron_model,
@@ -767,6 +770,7 @@ function solve_fields_subcycled!(
         _fused_field_rk_update!(Bx, By, Bz, psi, Bx0, By0, Bz0, psi0, rBx, rBy, rBz, rPsi, nn, Val(ND), 2, dt_sub)
 
         # Stage 3: B <- 1/3 B0 + 2/3 B + 2/3 dt_sub L(B)
+        pre_ohm_fn !== nothing && pre_ohm_fn(lev)
         compute_ohm_electric_field!(
             fields, basis, grid, lev;
             Te = Te, gamma_e = gamma_e, electron_model = electron_model,
@@ -777,6 +781,7 @@ function solve_fields_subcycled!(
         _fused_field_rk_update!(Bx, By, Bz, psi, Bx0, By0, Bz0, psi0, rBx, rBy, rBz, rPsi, nn, Val(ND), 3, dt_sub)
     end
 
+    pre_ohm_fn !== nothing && pre_ohm_fn(lev)
     compute_ohm_electric_field!(
         fields, basis, grid, lev;
         Te = Te, gamma_e = gamma_e, electron_model = electron_model,

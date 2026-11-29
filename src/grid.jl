@@ -37,6 +37,7 @@ struct DGGrid{ND} <: AbstractAMReXGrid{ND}
     Bx0::Float64     # Guide field for 1D3V (constant Bx)
     ch::Float64      # Dedner GLM wave speed (2D3V/3D3V)
     cp::Float64      # Dedner GLM parabolic damping parameter
+    di_scale::Float64
 end
 
 function DGGrid{ND}(
@@ -54,6 +55,7 @@ function DGGrid{ND}(
         Bx0::Real = (ND == 1 ? 1.0 : 0.0),
         ch::Real = (ND >= 2 ? 1.0 : 0.0),
         cp::Real = (ND >= 2 ? 0.1 : 0.0),
+        di_scale::Real = 1.0,
         refine_boxes::Vector{NTuple{6, Float64}} = NTuple{6, Float64}[],
     ) where {ND}
     1 <= ND <= 3 || throw(ArgumentError("Spatial dimension ND must be 1, 2, or 3, got $ND"))
@@ -123,7 +125,63 @@ function DGGrid{ND}(
     return DGGrid{ND}(
         amr, geoms, P, Pv, n_cells, plo, phi, per3, max_level, mgs,
         Nv, vmin, vmax, dv, dv_inv, periodic_v,
-        Float64(qm), Float64(Bx0), Float64(ch), Float64(cp),
+        Float64(qm), Float64(Bx0), Float64(ch), Float64(cp), Float64(di_scale),
+    )
+end
+
+"""
+    DGGrid{ND}(amr::AMReX.JlAmrCoreAllocated, Nv, v_bounds; ...)
+
+Construct a `DGGrid{ND}` wrapping an externally managed shared `AMReX.AmrCore`
+(for coupled multi-solver hierarchies such as `LingXiaoCoupling`).
+"""
+function DGGrid{ND}(
+        amr::AMReX.JlAmrCoreAllocated,
+        Nv::NTuple{3, Int},
+        v_bounds::NTuple{3, Tuple{Real, Real}};
+        P::Int = 4,
+        Pv::Int = P,
+        periodic_v::Bool = false,
+        max_grid_size::Union{Int, NTuple{3, Int}} = 16,
+        qm::Real = 1.0,
+        Bx0::Real = (ND == 1 ? 1.0 : 0.0),
+        ch::Real = (ND >= 2 ? 1.0 : 0.0),
+        cp::Real = (ND >= 2 ? 0.1 : 0.0),
+        di_scale::Real = 1.0,
+    ) where {ND}
+    1 <= ND <= 3 || throw(ArgumentError("Spatial dimension ND must be 1, 2, or 3, got $ND"))
+    P >= 2 || throw(ArgumentError("P must be >= 2, got $P"))
+    Pv >= 2 || throw(ArgumentError("Pv must be >= 2, got $Pv"))
+
+    geoms = cache_level_geometries(amr)
+    g0 = geoms[1]
+    dom = AMReX.bounds(AMReX.domain(g0))
+    n_cells = (length(dom[1]), length(dom[2]), length(dom[3]))
+    plo = AMReX.prob_lo_tuple(g0)
+    phi = AMReX.prob_hi_tuple(g0)
+    per3 = (
+        Bool(AMReX.is_periodic(g0, Int32(0))),
+        ND >= 2 ? Bool(AMReX.is_periodic(g0, Int32(1))) : true,
+        ND >= 3 ? Bool(AMReX.is_periodic(g0, Int32(2))) : true,
+    )
+    max_level = Int(AMReX.max_level(amr))
+    mgs = max_grid_size isa Int ?
+        (max_grid_size, ND >= 2 ? max_grid_size : 1, ND >= 3 ? max_grid_size : 1) :
+        (max_grid_size[1], ND >= 2 ? max_grid_size[2] : 1, ND >= 3 ? max_grid_size[3] : 1)
+
+    vmin = SVector{3, Float64}(Float64(v_bounds[1][1]), Float64(v_bounds[2][1]), Float64(v_bounds[3][1]))
+    vmax = SVector{3, Float64}(Float64(v_bounds[1][2]), Float64(v_bounds[2][2]), Float64(v_bounds[3][2]))
+    dv = SVector{3, Float64}(
+        (vmax[1] - vmin[1]) / Nv[1],
+        (vmax[2] - vmin[2]) / Nv[2],
+        (vmax[3] - vmin[3]) / Nv[3],
+    )
+    dv_inv = inv.(dv)
+
+    return DGGrid{ND}(
+        amr, geoms, P, Pv, n_cells, plo, phi, per3, max_level, mgs,
+        Nv, vmin, vmax, dv, dv_inv, periodic_v,
+        Float64(qm), Float64(Bx0), Float64(ch), Float64(cp), Float64(di_scale),
     )
 end
 
