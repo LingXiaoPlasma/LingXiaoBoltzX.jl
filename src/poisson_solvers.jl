@@ -220,13 +220,15 @@ function solve_poisson!(
     n_dof = _local_mf_len(fields.Phi[L], nn)
 
     rhs_v = Vector{Float64}(undef, n_dof)
-    idx = 0
+    idx_ref = Ref(0)
     AMReX.each_fab(fields.n[L]) do _, vbx, n_arr
         rx, ry, rz = AMReX.bounds(vbx)
+        k_idx = idx_ref[]
         @inbounds for k in rz, j in ry, i in rx, c in 1:nn
-            idx += 1
-            rhs_v[idx] = n_arr[i, j, k, c] - nbg
+            k_idx += 1
+            rhs_v[k_idx] = n_arr[i, j, k, c] - nbg
         end
+        idx_ref[] = k_idx
     end
     rhs_v .-= sum(rhs_v) / max(1, n_dof)
 

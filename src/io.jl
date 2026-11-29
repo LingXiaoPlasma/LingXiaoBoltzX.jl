@@ -136,8 +136,8 @@ function _compute_diagnostics_typed(
         loc_fmax = max(loc_fmax, pfmax)
     end
 
-    loc_me = 0.0
-    loc_ee = 0.0
+    loc_me = Ref(0.0)
+    loc_ee = Ref(0.0)
     AMReX.each_fab(sim.fields.Bx[L]) do mfi, vbx, bx_arr
         by_arr = AMReX.array4(sim.fields.By[L], mfi)
         bz_arr = AMReX.array4(sim.fields.Bz[L], mfi)
@@ -145,13 +145,17 @@ function _compute_diagnostics_typed(
         ey_arr = AMReX.array4(sim.fields.Ey[L], mfi)
         ez_arr = AMReX.array4(sim.fields.Ez[L], mfi)
         rx, ry, rz = AMReX.bounds(vbx)
+        me_f = loc_me[]
+        ee_f = loc_ee[]
         @inbounds for k in rz, j in ry, i in rx
             for sp in 1:NN
                 wt = 0.5 * w_sp[sp] * vol_x
-                loc_me += wt * (bx_arr[i, j, k, sp]^2 + by_arr[i, j, k, sp]^2 + bz_arr[i, j, k, sp]^2)
-                loc_ee += wt * (ex_arr[i, j, k, sp]^2 + ey_arr[i, j, k, sp]^2 + ez_arr[i, j, k, sp]^2)
+                me_f += wt * (bx_arr[i, j, k, sp]^2 + by_arr[i, j, k, sp]^2 + bz_arr[i, j, k, sp]^2)
+                ee_f += wt * (ex_arr[i, j, k, sp]^2 + ey_arr[i, j, k, sp]^2 + ez_arr[i, j, k, sp]^2)
             end
         end
+        loc_me[] = me_f
+        loc_ee[] = ee_f
     end
 
     return SimulationDiagnostics(
@@ -164,8 +168,8 @@ function _compute_diagnostics_typed(
             Float64(AMReX.parallel_reduce_sum_real(loc_pz)),
         ),
         Float64(AMReX.parallel_reduce_sum_real(loc_ke)),
-        Float64(AMReX.parallel_reduce_sum_real(loc_me)),
-        Float64(AMReX.parallel_reduce_sum_real(loc_ee)),
+        Float64(AMReX.parallel_reduce_sum_real(loc_me[])),
+        Float64(AMReX.parallel_reduce_sum_real(loc_ee[])),
         Float64(AMReX.parallel_reduce_min_real(loc_fmin)),
         Float64(AMReX.parallel_reduce_max_real(loc_fmax)),
     )

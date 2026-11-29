@@ -187,18 +187,18 @@ function boris_strang_hybrid_step!(sim, dt::Real)
 
     # 2-stage SSP-RK2 on spatial advection + E acceleration
     for lev in 0:(nlev - 1)
-        _copy_patch_field!(sim.phase[lev + 1], :f0, :f)
+        _copy_patch_f_to_f0!(sim.phase[lev + 1])
     end
     _exchange_all_vlasov_ghosts!(sim)
     for lev in 0:(nlev - 1)
         vlasov_stage_update!(sim.phase[lev + 1], sim.fields, sim.basis_x, sim.basis_v, grid, 0.0, 1.0, dt_f; dest_field = :rhs, src_field = :f, base_field = :f0)
-        _copy_patch_field!(sim.phase[lev + 1], :f, :rhs)
+        _swap_patch_f_rhs!(sim.phase[lev + 1])
         sim.use_limiter && apply_limiter!(sim.phase[lev + 1], sim.basis_x, sim.basis_v, grid; mode = sim.limiter_mode)
     end
     _exchange_all_vlasov_ghosts!(sim)
     for lev in 0:(nlev - 1)
         vlasov_stage_update!(sim.phase[lev + 1], sim.fields, sim.basis_x, sim.basis_v, grid, 0.5, 0.5, 0.5 * dt_f; dest_field = :rhs, src_field = :f, base_field = :f0)
-        _copy_patch_field!(sim.phase[lev + 1], :f, :rhs)
+        _swap_patch_f_rhs!(sim.phase[lev + 1])
         sim.use_limiter && apply_limiter!(sim.phase[lev + 1], sim.basis_x, sim.basis_v, grid; mode = sim.limiter_mode)
     end
 
@@ -280,7 +280,7 @@ function lts_hybrid_step!(sim, dt::Real; r_core::Real = sim.r_core)
     for lev in 0:(nlev - 1)
         ps = sim.phase[lev + 1]
         shells = classify_velocity_shells(ps, grid; r_core = r_core)
-        _copy_patch_field!(ps, :f0, :f)
+        _copy_patch_f_to_f0!(ps)
 
         # Save core blocks and run 2 substeps of dt/2 on tail + 1 macro step of dt on core
         _exchange_all_vlasov_ghosts!(sim)
@@ -342,7 +342,7 @@ function imex_ark2_hybrid_step!(sim, dt::Real; rtol::Real = 1.0e-7)
     # Evaluate explicit spatial-only RHS (setting qm_override = 0.0!) and implicit velocity-only RHS
     for lev in 0:(nlev - 1)
         ps = sim.phase[lev + 1]
-        _copy_patch_field!(ps, :f0, :f)
+        _copy_patch_f_to_f0!(ps)
         _exchange_all_vlasov_ghosts!(sim)
 
         # Explicit spatial advection Euler predictor: f_exp = f^n + dt * L_x(f^n)

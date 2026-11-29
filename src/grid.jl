@@ -16,7 +16,7 @@ In AMReX (compiled with `SPACEDIM = 3`):
 Each AMReX cell `(i, j, k)` represents one DG spectral element containing `P^ND`
 spatial GLL nodes.
 """
-mutable struct DGGrid{ND} <: AbstractAMReXGrid{ND}
+struct DGGrid{ND} <: AbstractAMReXGrid{ND}
     amr::AMReX.JlAmrCoreAllocated
     geoms::Vector{AMReX.JlGeometryAllocated}
     P::Int
@@ -59,6 +59,9 @@ function DGGrid{ND}(
     1 <= ND <= 3 || throw(ArgumentError("Spatial dimension ND must be 1, 2, or 3, got $ND"))
     P >= 2 || throw(ArgumentError("P must be >= 2, got $P"))
     Pv >= 2 || throw(ArgumentError("Pv must be >= 2, got $Pv"))
+    if !haskey(ENV, "OMP_NUM_THREADS")
+        ENV["OMP_NUM_THREADS"] = "1"
+    end
     ensure_amrex_init()
 
     n_cells = (

@@ -9,52 +9,52 @@ User-facing simulation container for `LingXiaoBoltzX`, bundling the AMReX-backed
 `DGGrid`, `GLLBasis`, `DGHybridFields`, per-level `PhaseSpaceLevel`s, time-stepping
 parameters, and `TimerOutput`.
 """
-mutable struct Simulation{ND, FT <: AbstractFloat, P, Pv, Mx, Mv, M64} <: AbstractPlasmaSimulation
-    grid::DGGrid{ND}
-    basis_x::GLLBasis{P, FT, Mx}
-    basis_v::GLLBasis{Pv, FT, Mv}
-    basis_f64::GLLBasis{P, Float64, M64}
-    fields::DGHybridFields{ND}
-    phase::Vector{PhaseSpaceLevel{ND, FT}}
+mutable struct Simulation{ND, FT <: AbstractFloat, P, Pv, Mx, Mv, M64, BCs, Obs, Coll, Src, Iono, MS} <: AbstractPlasmaSimulation
+    const grid::DGGrid{ND}
+    const basis_x::GLLBasis{P, FT, Mx}
+    const basis_v::GLLBasis{Pv, FT, Mv}
+    const basis_f64::GLLBasis{P, Float64, M64}
+    const fields::DGHybridFields{ND}
+    const phase::Vector{PhaseSpaceLevel{ND, FT}}
     t::Float64
     step::Int
     dt::Float64
-    cfl::Float64
-    n_subcycles::Int
-    stepper::Symbol
-    field_solver::Symbol
-    use_limiter::Bool
-    limiter_mode::Symbol
-    r_core::Float64
-    Te::Float64
-    gamma_e::Float64
-    electron_model::Symbol
-    electron_mass::Float64
-    nu_en::Float64
-    un::NTuple{3, Float64}
-    E0::NTuple{3, Float64}
-    cgl_isotropization_rate::Float64
-    eta::Float64
-    eta_h::Float64
-    upwind_fields::Bool
-    n_floor::Float64
-    n_bg::Float64
-    poisson_method::Symbol
-    bc_type::Symbol
-    bcs::Union{Nothing, DomainBoundaries}
-    obstacle::Union{Nothing, AbstractObstacle}
+    const cfl::Float64
+    const n_subcycles::Int
+    const stepper::Symbol
+    const field_solver::Symbol
+    const use_limiter::Bool
+    const limiter_mode::Symbol
+    const r_core::Float64
+    const Te::Float64
+    const gamma_e::Float64
+    const electron_model::Symbol
+    const electron_mass::Float64
+    const nu_en::Float64
+    const un::NTuple{3, Float64}
+    const E0::NTuple{3, Float64}
+    const cgl_isotropization_rate::Float64
+    const eta::Float64
+    const eta_h::Float64
+    const upwind_fields::Bool
+    const n_floor::Float64
+    const n_bg::Float64
+    const poisson_method::Symbol
+    const bc_type::Symbol
+    const bcs::BCs
+    const obstacle::Obs
     obstacle_masks::Union{Nothing, Vector{AMReX.JliMultiFabAllocated}}
-    collisions::Union{Nothing, AbstractCollisionOperator}
-    ion_source::Union{Nothing, IonNeutralSource}
-    ionosphere::Union{Nothing, IonosphereCoupler}
-    multispecies::Union{Nothing, MultiSpeciesState{ND, FT}}
-    sparse::Bool
-    adapt_sparse::Bool
-    f_spawn::Float64
-    f_prune::Float64
-    chunk_v::Int
-    amr_subcycle::Bool
-    timer::TimerOutput
+    const collisions::Coll
+    const ion_source::Src
+    const ionosphere::Iono
+    const multispecies::MS
+    const sparse::Bool
+    const adapt_sparse::Bool
+    const f_spawn::Float64
+    const f_prune::Float64
+    const chunk_v::Int
+    const amr_subcycle::Bool
+    const timer::TimerOutput
 end
 
 @inline LingXiaoBase.simulation_time(s::Simulation) = s.t
@@ -177,7 +177,11 @@ function Simulation(;
         obstacle === nothing || throw(ArgumentError("Cannot specify both `obstacle` and `ionosphere` simultaneously"))
     end
 
-    return Simulation{dim, FT, P, Pv, typeof(bx_ft.D), typeof(bv_ft.D), typeof(bx_f64.D)}(
+    return Simulation{
+        dim, FT, P, Pv, typeof(bx_ft.D), typeof(bv_ft.D), typeof(bx_f64.D),
+        typeof(bcs), typeof(obstacle), typeof(collisions), typeof(ion_source),
+        typeof(ionosphere_eff), typeof(ms_state),
+    }(
         grid, bx_ft, bv_ft, bx_f64, fields, phase,
         0.0, 0, 0.0, Float64(cfl), n_subcycles, stepper, field_solver, use_limiter,
         limiter_mode, Float64(r_core),

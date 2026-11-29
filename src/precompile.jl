@@ -145,7 +145,7 @@ end
         for (ND, P, Pv) in ((1, 4, 4), (2, 4, 4), (2, 3, 3), (3, 4, 4))
             Mx = SMatrix{P, P, Float64, P * P}
             Mv = SMatrix{Pv, Pv, Float64, Pv * Pv}
-            SimT = Simulation{ND, Float64, P, Pv, Mx, Mv, Mx}
+            SimT = Simulation{ND, Float64, P, Pv, Mx, Mv, Mx, Nothing, Nothing, Nothing, Nothing, Nothing, Nothing}
             precompile(DGGrid{ND}, (NTuple{ND, Int}, NTuple{ND, Tuple{Float64, Float64}}, NTuple{3, Int}, NTuple{3, Tuple{Float64, Float64}}))
             precompile(DGHybridFields, (DGGrid{ND},))
             precompile(PhaseSpaceLevel, (Type{Float64}, DGGrid{ND}, Int))
@@ -206,9 +206,9 @@ end
         end
         M4 = SMatrix{4, 4, Float64, 16}
         M3 = SMatrix{3, 3, Float64, 9}
-        precompile(init_alfven_wave_1d!, (Simulation{1, Float64, 4, 4, M4, M4, M4},))
-        precompile(init_alfven_wave_2d!, (Simulation{2, Float64, 4, 4, M4, M4, M4},))
-        precompile(init_alfven_wave_2d!, (Simulation{2, Float64, 3, 3, M3, M3, M3},))
-        precompile(init_alfven_wave_3d!, (Simulation{3, Float64, 4, 4, M4, M4, M4},))
+        precompile(init_alfven_wave_1d!, (Simulation{1, Float64, 4, 4, M4, M4, M4, Nothing, Nothing, Nothing, Nothing, Nothing, Nothing},))
+        precompile(init_alfven_wave_2d!, (Simulation{2, Float64, 4, 4, M4, M4, M4, Nothing, Nothing, Nothing, Nothing, Nothing, Nothing},))
+        precompile(init_alfven_wave_2d!, (Simulation{2, Float64, 3, 3, M3, M3, M3, Nothing, Nothing, Nothing, Nothing, Nothing, Nothing},))
+        precompile(init_alfven_wave_3d!, (Simulation{3, Float64, 4, 4, M4, M4, M4, Nothing, Nothing, Nothing, Nothing, Nothing, Nothing},))
     end
 end

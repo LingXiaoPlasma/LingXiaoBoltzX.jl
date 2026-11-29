@@ -10,43 +10,43 @@ static background field (`B0x, B0y, B0z`), and fluid moments (`n, ux, uy, uz, Pe
 Pe_par, Pe_perp`) stored in AMReX `MultiFab`s across AMR levels `0:finest_level`.
 """
 mutable struct DGHybridFields{ND}
-    P::Int
-    n_nodes::Int
+    const P::Int
+    const n_nodes::Int
     has_B0::Bool
-    has_cgl::Bool
-    Bx::Vector{AMReX.JlMultiFabAllocated}
-    By::Vector{AMReX.JlMultiFabAllocated}
-    Bz::Vector{AMReX.JlMultiFabAllocated}
-    psi::Vector{AMReX.JlMultiFabAllocated}
-    Ex::Vector{AMReX.JlMultiFabAllocated}
-    Ey::Vector{AMReX.JlMultiFabAllocated}
-    Ez::Vector{AMReX.JlMultiFabAllocated}
-    Phi::Vector{AMReX.JlMultiFabAllocated}
-    n::Vector{AMReX.JlMultiFabAllocated}
-    ux::Vector{AMReX.JlMultiFabAllocated}
-    uy::Vector{AMReX.JlMultiFabAllocated}
-    uz::Vector{AMReX.JlMultiFabAllocated}
-    Pe::Vector{AMReX.JlMultiFabAllocated}
-    Pe_par::Vector{AMReX.JlMultiFabAllocated}
-    Pe_perp::Vector{AMReX.JlMultiFabAllocated}
-    B0x::Vector{AMReX.JlMultiFabAllocated}
-    B0y::Vector{AMReX.JlMultiFabAllocated}
-    B0z::Vector{AMReX.JlMultiFabAllocated}
+    const has_cgl::Bool
+    const Bx::Vector{AMReX.JlMultiFabAllocated}
+    const By::Vector{AMReX.JlMultiFabAllocated}
+    const Bz::Vector{AMReX.JlMultiFabAllocated}
+    const psi::Vector{AMReX.JlMultiFabAllocated}
+    const Ex::Vector{AMReX.JlMultiFabAllocated}
+    const Ey::Vector{AMReX.JlMultiFabAllocated}
+    const Ez::Vector{AMReX.JlMultiFabAllocated}
+    const Phi::Vector{AMReX.JlMultiFabAllocated}
+    const n::Vector{AMReX.JlMultiFabAllocated}
+    const ux::Vector{AMReX.JlMultiFabAllocated}
+    const uy::Vector{AMReX.JlMultiFabAllocated}
+    const uz::Vector{AMReX.JlMultiFabAllocated}
+    const Pe::Vector{AMReX.JlMultiFabAllocated}
+    const Pe_par::Vector{AMReX.JlMultiFabAllocated}
+    const Pe_perp::Vector{AMReX.JlMultiFabAllocated}
+    const B0x::Vector{AMReX.JlMultiFabAllocated}
+    const B0y::Vector{AMReX.JlMultiFabAllocated}
+    const B0z::Vector{AMReX.JlMultiFabAllocated}
     # Reusable scratch MultiFabs per level
-    Jx::Vector{AMReX.JlMultiFabAllocated}
-    Jy::Vector{AMReX.JlMultiFabAllocated}
-    Jz::Vector{AMReX.JlMultiFabAllocated}
-    d1::Vector{AMReX.JlMultiFabAllocated}
-    d2::Vector{AMReX.JlMultiFabAllocated}
-    d3::Vector{AMReX.JlMultiFabAllocated}
-    Bx0::Vector{AMReX.JlMultiFabAllocated}
-    By0::Vector{AMReX.JlMultiFabAllocated}
-    Bz0::Vector{AMReX.JlMultiFabAllocated}
-    psi0::Vector{AMReX.JlMultiFabAllocated}
-    rhs_Bx::Vector{AMReX.JlMultiFabAllocated}
-    rhs_By::Vector{AMReX.JlMultiFabAllocated}
-    rhs_Bz::Vector{AMReX.JlMultiFabAllocated}
-    rhs_psi::Vector{AMReX.JlMultiFabAllocated}
+    const Jx::Vector{AMReX.JlMultiFabAllocated}
+    const Jy::Vector{AMReX.JlMultiFabAllocated}
+    const Jz::Vector{AMReX.JlMultiFabAllocated}
+    const d1::Vector{AMReX.JlMultiFabAllocated}
+    const d2::Vector{AMReX.JlMultiFabAllocated}
+    const d3::Vector{AMReX.JlMultiFabAllocated}
+    const Bx0::Vector{AMReX.JlMultiFabAllocated}
+    const By0::Vector{AMReX.JlMultiFabAllocated}
+    const Bz0::Vector{AMReX.JlMultiFabAllocated}
+    const psi0::Vector{AMReX.JlMultiFabAllocated}
+    const rhs_Bx::Vector{AMReX.JlMultiFabAllocated}
+    const rhs_By::Vector{AMReX.JlMultiFabAllocated}
+    const rhs_Bz::Vector{AMReX.JlMultiFabAllocated}
+    const rhs_psi::Vector{AMReX.JlMultiFabAllocated}
 end
 
 function DGHybridFields(grid::DGGrid{ND}; has_B0::Bool = false, has_cgl::Bool = false) where {ND}

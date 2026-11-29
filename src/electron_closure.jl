@@ -93,6 +93,30 @@ function _fill_electron_velocity!(
     return nothing
 end
 
+@inline function _advect_axis!(
+        rhs_A::AMReX.JlMultiFab,
+        A::AMReX.JlMultiFab,
+        ue_mf::AMReX.JlMultiFab,
+        d_tmp::AMReX.JlMultiFab,
+        basis::GLLBasis{P, Float64},
+        geom::AMReX.JlGeometry,
+        per::NTuple{3, Bool},
+        nn::Int,
+        vnd::Val{ND},
+        vax::Val{AX},
+    ) where {ND, AX, P}
+    spatial_derivative_mf!(d_tmp, A, basis, geom, vnd, vax; is_periodic = per, fill_ghosts = false)
+    AMReX.each_fab(rhs_A) do mfi, vbx, ra
+        da = AMReX.array4(d_tmp, mfi)
+        ua = AMReX.array4(ue_mf, mfi)
+        rx, ry, rz = AMReX.bounds(vbx)
+        @inbounds for c in 1:nn, k in rz, j in ry, i in rx
+            ra[i, j, k, c] -= ua[i, j, k, c] * da[i, j, k, c]
+        end
+    end
+    return nothing
+end
+
 # Compute -u_e · ∇A into rhs_A using SBP-SAT derivatives on MultiFabs
 function _advect_scalar_rhs!(
         rhs_A::AMReX.JlMultiFab,
@@ -108,18 +132,9 @@ function _advect_scalar_rhs!(
     nn = P^ND
     fill_field_ghosts!(A, geom, P, Val(ND); is_periodic = per)
     AMReX.set_val!(rhs_A, 0.0)
-    for ax in 1:ND
-        spatial_derivative_mf!(d_tmp, A, basis, geom, Val(ND), Val(ax); is_periodic = per, fill_ghosts = false)
-        ue_mf = ax == 1 ? uex : (ax == 2 ? uey : uez)
-        AMReX.each_fab(rhs_A) do mfi, vbx, ra
-            da = AMReX.array4(d_tmp, mfi)
-            ua = AMReX.array4(ue_mf, mfi)
-            rx, ry, rz = AMReX.bounds(vbx)
-            @inbounds for c in 1:nn, k in rz, j in ry, i in rx
-                ra[i, j, k, c] -= ua[i, j, k, c] * da[i, j, k, c]
-            end
-        end
-    end
+    _advect_axis!(rhs_A, A, uex, d_tmp, basis, geom, per, nn, Val(ND), Val(1))
+    ND >= 2 && _advect_axis!(rhs_A, A, uey, d_tmp, basis, geom, per, nn, Val(ND), Val(2))
+    ND >= 3 && _advect_axis!(rhs_A, A, uez, d_tmp, basis, geom, per, nn, Val(ND), Val(3))
     return nothing
 end
 
@@ -156,9 +171,14 @@ function advance_electron_pressure_pe!(
     # Precompute ∇ · u_e
     div_ue = allocate_field_mf(grid, lev, nn, 1)
     d_tmp = fields.d1[L]
-    for ax in 1:ND
-        ue_mf = ax == 1 ? uex : (ax == 2 ? uey : uez)
-        spatial_derivative_mf!(d_tmp, ue_mf, basis, geom, Val(ND), Val(ax); is_periodic = per)
+    spatial_derivative_mf!(d_tmp, uex, basis, geom, Val(ND), Val(1); is_periodic = per)
+    AMReX.saxpy!(div_ue, 1.0, d_tmp, 0, 0, nn, 0)
+    if ND >= 2
+        spatial_derivative_mf!(d_tmp, uey, basis, geom, Val(ND), Val(2); is_periodic = per)
+        AMReX.saxpy!(div_ue, 1.0, d_tmp, 0, 0, nn, 0)
+    end
+    if ND >= 3
+        spatial_derivative_mf!(d_tmp, uez, basis, geom, Val(ND), Val(3); is_periodic = per)
         AMReX.saxpy!(div_ue, 1.0, d_tmp, 0, 0, nn, 0)
     end
 
@@ -371,36 +391,40 @@ end
 
 # Helper: pack/unpack a single MultiFab's valid cells into a flat Vector{Float64} (for Krylov.jl)
 function _mf_to_vec!(v::AbstractVector{Float64}, mf::AMReX.JlMultiFab, nn::Int)
-    idx = 0
+    idx_ref = Ref(0)
     AMReX.each_fab(mf) do _, vbx, arr
         rx, ry, rz = AMReX.bounds(vbx)
+        k_idx = idx_ref[]
         @inbounds for k in rz, j in ry, i in rx, c in 1:nn
-            idx += 1
-            v[idx] = arr[i, j, k, c]
+            k_idx += 1
+            v[k_idx] = arr[i, j, k, c]
         end
+        idx_ref[] = k_idx
     end
     return v
 end
 
 function _vec_to_mf!(mf::AMReX.JlMultiFab, v::AbstractVector{Float64}, nn::Int)
-    idx = 0
+    idx_ref = Ref(0)
     AMReX.each_fab(mf) do _, vbx, arr
         rx, ry, rz = AMReX.bounds(vbx)
+        k_idx = idx_ref[]
         @inbounds for k in rz, j in ry, i in rx, c in 1:nn
-            idx += 1
-            arr[i, j, k, c] = v[idx]
+            k_idx += 1
+            arr[i, j, k, c] = v[k_idx]
         end
+        idx_ref[] = k_idx
     end
     return mf
 end
 
 function _local_mf_len(mf::AMReX.JlMultiFab, nn::Int)::Int
-    tot = 0
+    tot_ref = Ref(0)
     AMReX.each_fab(mf) do _, vbx, _
         rx, ry, rz = AMReX.bounds(vbx)
-        tot += length(rx) * length(ry) * length(rz) * nn
+        tot_ref[] += length(rx) * length(ry) * length(rz) * nn
     end
-    return tot
+    return tot_ref[]
 end
 
 # Compute SBP-SAT Laplacian ∇²U into lapU on MultiFabs
@@ -418,9 +442,17 @@ function _sbp_laplacian_mf!(
     nn = P^ND
     AMReX.set_val!(lapU, 0.0)
     fill_field_ghosts!(U, geom, P, Val(ND); is_periodic = per)
-    for ax in 1:ND
-        spatial_derivative_mf!(tmp1, U, basis, geom, Val(ND), Val(ax); is_periodic = per, fill_ghosts = false)
-        spatial_derivative_mf!(tmp2, tmp1, basis, geom, Val(ND), Val(ax); is_periodic = per, fill_ghosts = true)
+    spatial_derivative_mf!(tmp1, U, basis, geom, Val(ND), Val(1); is_periodic = per, fill_ghosts = false)
+    spatial_derivative_mf!(tmp2, tmp1, basis, geom, Val(ND), Val(1); is_periodic = per, fill_ghosts = true)
+    AMReX.saxpy!(lapU, 1.0, tmp2, 0, 0, nn, 0)
+    if ND >= 2
+        spatial_derivative_mf!(tmp1, U, basis, geom, Val(ND), Val(2); is_periodic = per, fill_ghosts = false)
+        spatial_derivative_mf!(tmp2, tmp1, basis, geom, Val(ND), Val(2); is_periodic = per, fill_ghosts = true)
+        AMReX.saxpy!(lapU, 1.0, tmp2, 0, 0, nn, 0)
+    end
+    if ND >= 3
+        spatial_derivative_mf!(tmp1, U, basis, geom, Val(ND), Val(3); is_periodic = per, fill_ghosts = false)
+        spatial_derivative_mf!(tmp2, tmp1, basis, geom, Val(ND), Val(3); is_periodic = per, fill_ghosts = true)
         AMReX.saxpy!(lapU, 1.0, tmp2, 0, 0, nn, 0)
     end
     return nothing
@@ -458,15 +490,17 @@ function apply_inertial_screening!(
     function matvec!(y, x)
         _vec_to_mf!(u_mf, x, nn)
         _sbp_laplacian_mf!(lap_mf, u_mf, t1, t2, basis, grid, lev)
-        idx = 0
+        idx_ref = Ref(0)
         AMReX.each_fab(u_mf) do mfi, vbx, ua
             la = AMReX.array4(lap_mf, mfi)
             na = AMReX.array4(n_mf, mfi)
             rx, ry, rz = AMReX.bounds(vbx)
+            k_idx = idx_ref[]
             @inbounds for k in rz, j in ry, i in rx, c in 1:nn
-                idx += 1
-                y[idx] = ua[i, j, k, c] - (me / max(na[i, j, k, c], nf)) * la[i, j, k, c]
+                k_idx += 1
+                y[k_idx] = ua[i, j, k, c] - (me / max(na[i, j, k, c], nf)) * la[i, j, k, c]
             end
+            idx_ref[] = k_idx
         end
         return y
     end

@@ -17,28 +17,28 @@ Vlasov kernel reads the exterior face trace from `f_bc[dir]`, which is populated
 by `exchange_vlasov_ghosts!` via AMReX `fill_boundary!`.
 """
 mutable struct PhasePatch{ND, FT <: AbstractFloat}
-    gid::Int
-    rx::UnitRange{Int}
-    ry::UnitRange{Int}
-    rz::UnitRange{Int}
-    P::Int
-    Pv::Int
-    Nv::NTuple{3, Int}
-    sparse::Bool
+    const gid::Int
+    const rx::UnitRange{Int}
+    const ry::UnitRange{Int}
+    const rz::UnitRange{Int}
+    const P::Int
+    const Pv::Int
+    const Nv::NTuple{3, Int}
+    const sparse::Bool
     n_active::Int
-    max_blocks::Int
+    const max_blocks::Int
     f::Array{FT, 5}              # (Pv, Pv, Pv, P^ND, max_blocks)
     f0::Array{FT, 5}             # (Pv, Pv, Pv, P^ND, max_blocks)
     rhs::Array{FT, 5}            # (Pv, Pv, Pv, P^ND, max_blocks) or empty if low_storage
-    block_coords::Matrix{Int32}  # (6, max_blocks): (i, j, k, ivx, ivy, ivz)
-    neighbors::Matrix{Int32}     # (2*(ND+3), max_blocks): (±x[,±y[,±z]], ±vx, ±vy, ±vz)
+    const block_coords::Matrix{Int32}  # (6, max_blocks): (i, j, k, ivx, ivy, ivz)
+    const neighbors::Matrix{Int32}     # (2*(ND+3), max_blocks): (±x[,±y[,±z]], ±vx, ±vy, ±vz)
     # Exterior face trace buffers for patch boundaries:
     # 1D: (xm, xp), 2D: (xm, xp, ym, yp), 3D: (xm, xp, ym, yp, zm, zp)
     # Shape: (Pv, Pv, Pv, P^(ND-1), n_face_spatial_cells, Nvx*Nvy*Nvz)
-    f_bc::Vector{Array{FT, 6}}
+    const f_bc::Vector{Array{FT, 6}}
     # Cached lists of active block indices touching lo/hi faces along each spatial axis:
     # boundary_blocks[2*ax - 1] => blocks at plo, boundary_blocks[2*ax] => blocks at phi
-    boundary_blocks::Vector{Vector{Int}}
+    const boundary_blocks::Vector{Vector{Int}}
 end
 
 @inline function _v_linear(ivx::Integer, ivy::Integer, ivz::Integer, Nv::NTuple{3, Int})::Int
@@ -246,7 +246,7 @@ along with a precomputed `MPIGhostPlan` for direct face-only non-blocking MPI
 exchanges (`MPI_Irecv`/`MPI_Isend`/`MPI_Waitall`) overlapped with multi-threaded
 intra-rank face copies.
 """
-mutable struct PhaseSpaceLevel{ND, FT <: AbstractFloat}
+struct PhaseSpaceLevel{ND, FT <: AbstractFloat}
     lev::Int
     patches::Dict{Int, PhasePatch{ND, FT}}
     patch_list::Vector{PhasePatch{ND, FT}}
@@ -537,6 +537,29 @@ function _pack_mpi_send_face!(
     return nothing
 end
 
+const _MIN_FACE_BATCH = 512
+
+@inline function _pack_mpi_send_face_item!(
+        idx::Int, buf, f, coords, blist, fc_to_slot, full::Bool,
+        rx, ry, rz, Nv, vnd::Val{ND}, vax::Val{AX}, face_a::Int, P::Int, Pv::Int, nf::Int,
+    ) where {ND, AX}
+    @inbounds begin
+        b = blist[idx]
+        ci = Int(coords[1, b]); cj = Int(coords[2, b]); ck = Int(coords[3, b])
+        fc = _face_cell_for_axis(vax, ci, cj, ck, rx, ry, rz)
+        slot = full ? fc : fc_to_slot[fc]
+        slot == 0 && return nothing
+        iv = _v_linear(coords[4, b], coords[5, b], coords[6, b], Nv)
+        for s in 1:nf
+            sp = _vol_node_from_face(vnd, vax, face_a, s, P)
+            for δ in 1:Pv, γ in 1:Pv, β in 1:Pv
+                buf[β, γ, δ, s, slot, iv] = f[β, γ, δ, sp, b]
+            end
+        end
+    end
+    return nothing
+end
+
 function _pack_mpi_send_face_ax!(
         sf::MPISendFace{FT},
         src::PhasePatch{ND, FT},
@@ -559,20 +582,13 @@ function _pack_mpi_send_face_ax!(
     full = sf.full_face
     fc_to_slot = sf.fc_to_slot
 
-    @_cpu_batch for idx in 1:n_b
-        @inbounds begin
-            b = blist[idx]
-            ci = Int(coords[1, b]); cj = Int(coords[2, b]); ck = Int(coords[3, b])
-            fc = _face_cell_for_axis(vax, ci, cj, ck, rx, ry, rz)
-            slot = full ? fc : fc_to_slot[fc]
-            slot == 0 && continue
-            iv = _v_linear(coords[4, b], coords[5, b], coords[6, b], Nv)
-            for s in 1:nf
-                sp = _vol_node_from_face(vnd, vax, face_a, s, P)
-                for δ in 1:Pv, γ in 1:Pv, β in 1:Pv
-                    buf[β, γ, δ, s, slot, iv] = f[β, γ, δ, sp, b]
-                end
-            end
+    if n_b >= _MIN_FACE_BATCH
+        @_cpu_batch for idx in 1:n_b
+            _pack_mpi_send_face_item!(idx, buf, f, coords, blist, fc_to_slot, full, rx, ry, rz, Nv, vnd, vax, face_a, P, Pv, nf)
+        end
+    else
+        @inbounds for idx in 1:n_b
+            _pack_mpi_send_face_item!(idx, buf, f, coords, blist, fc_to_slot, full, rx, ry, rz, Nv, vnd, vax, face_a, P, Pv, nf)
         end
     end
     return nothing
@@ -587,8 +603,17 @@ function _unpack_mpi_recv_face!(
     ) where {FT}
     n_ov = length(dst_fc)
     nv_tot = size(buf, 6)
-    @_cpu_batch for iv in 1:nv_tot
-        @inbounds for slot in 1:n_ov
+    if nv_tot * n_ov >= _MIN_FACE_BATCH
+        @_cpu_batch for iv in 1:nv_tot
+            @inbounds for slot in 1:n_ov
+                fc = dst_fc[slot]
+                for s in 1:nf, δ in 1:Pv, γ in 1:Pv, β in 1:Pv
+                    dst_bc[β, γ, δ, s, fc, iv] = buf[β, γ, δ, s, slot, iv]
+                end
+            end
+        end
+    else
+        @inbounds for iv in 1:nv_tot, slot in 1:n_ov
             fc = dst_fc[slot]
             for s in 1:nf, δ in 1:Pv, γ in 1:Pv, β in 1:Pv
                 dst_bc[β, γ, δ, s, fc, iv] = buf[β, γ, δ, s, slot, iv]
@@ -645,11 +670,39 @@ function _exchange_vlasov_ghosts_local!(
         end
     end
 
-    for ax in 1:ND
+    _exchange_axis_local!(
+        patch_list, vnd, Val(1), P, Pv, nf,
+        dom_lo[1], dom_hi[1], grid.is_periodic[1], bc_type, single_rank,
+    )
+    if ND >= 2
         _exchange_axis_local!(
-            patch_list, vnd, Val(ax), P, Pv, nf,
-            dom_lo[ax], dom_hi[ax], grid.is_periodic[ax], bc_type, single_rank,
+            patch_list, vnd, Val(2), P, Pv, nf,
+            dom_lo[2], dom_hi[2], grid.is_periodic[2], bc_type, single_rank,
         )
+    end
+    if ND >= 3
+        _exchange_axis_local!(
+            patch_list, vnd, Val(3), P, Pv, nf,
+            dom_lo[3], dom_hi[3], grid.is_periodic[3], bc_type, single_rank,
+        )
+    end
+    return nothing
+end
+
+@inline function _copy_face_direct_item!(
+        idx::Int, dst_bc, f, coords, blist, Nv, rx, ry, rz, vnd::Val{ND}, vax::Val{AX}, face_a::Int, P::Int, Pv::Int, nf::Int,
+    ) where {ND, AX}
+    @inbounds begin
+        b = blist[idx]
+        ci = Int(coords[1, b]); cj = Int(coords[2, b]); ck = Int(coords[3, b])
+        iv = _v_linear(coords[4, b], coords[5, b], coords[6, b], Nv)
+        fc = _face_cell_for_axis(vax, ci, cj, ck, rx, ry, rz)
+        for s in 1:nf
+            sp = _vol_node_from_face(vnd, vax, face_a, s, P)
+            for δ in 1:Pv, γ in 1:Pv, β in 1:Pv
+                dst_bc[β, γ, δ, s, fc, iv] = f[β, γ, δ, sp, b]
+            end
+        end
     end
     return nothing
 end
@@ -671,17 +724,49 @@ function _copy_face_direct!(
         nf::Int,
     ) where {ND, AX, FT}
     n_b = length(blist)
-    @_cpu_batch for idx in 1:n_b
-        @inbounds begin
-            b = blist[idx]
-            ci = Int(coords[1, b]); cj = Int(coords[2, b]); ck = Int(coords[3, b])
-            iv = _v_linear(coords[4, b], coords[5, b], coords[6, b], Nv)
-            fc = _face_cell_for_axis(vax, ci, cj, ck, rx, ry, rz)
-            for s in 1:nf
-                sp = _vol_node_from_face(vnd, vax, face_a, s, P)
-                for δ in 1:Pv, γ in 1:Pv, β in 1:Pv
-                    dst_bc[β, γ, δ, s, fc, iv] = f[β, γ, δ, sp, b]
-                end
+    if n_b >= _MIN_FACE_BATCH
+        @_cpu_batch for idx in 1:n_b
+            _copy_face_direct_item!(idx, dst_bc, f, coords, blist, Nv, rx, ry, rz, vnd, vax, face_a, P, Pv, nf)
+        end
+    else
+        @inbounds for idx in 1:n_b
+            _copy_face_direct_item!(idx, dst_bc, f, coords, blist, Nv, rx, ry, rz, vnd, vax, face_a, P, Pv, nf)
+        end
+    end
+    return nothing
+end
+
+@inline function _copy_face_multipatch_item!(
+        idx::Int,
+        patch_list,
+        f,
+        coords,
+        blist,
+        Nv::NTuple{3, Int},
+        target_ax::Int,
+        dst_bc_idx::Int,
+        vnd::Val{ND},
+        vax::Val{AX},
+        face_a::Int,
+        P::Int,
+        Pv::Int,
+        nf::Int,
+    ) where {ND, AX}
+    @inbounds begin
+        b = blist[idx]
+        ci = Int(coords[1, b]); cj = Int(coords[2, b]); ck = Int(coords[3, b])
+        ti = AX == 1 ? target_ax : ci
+        tj = AX == 2 ? target_ax : cj
+        tk = AX == 3 ? target_ax : ck
+        dst = _find_local_patch(patch_list, ti, tj, tk)
+        dst === nothing && return nothing
+        dst_bc = dst.f_bc[dst_bc_idx]
+        iv = _v_linear(coords[4, b], coords[5, b], coords[6, b], Nv)
+        fc = _face_cell_for_axis(vax, ti, tj, tk, dst.rx, dst.ry, dst.rz)
+        for s in 1:nf
+            sp = _vol_node_from_face(vnd, vax, face_a, s, P)
+            for δ in 1:Pv, γ in 1:Pv, β in 1:Pv
+                dst_bc[β, γ, δ, s, fc, iv] = f[β, γ, δ, sp, b]
             end
         end
     end
@@ -704,45 +789,13 @@ function _copy_face_multipatch!(
         nf::Int,
     ) where {ND, AX, FT}
     n_b = length(blist)
-    if Threads.nthreads() > 1 && n_b > 1
-        Threads.@threads :static for idx in 1:n_b
-            @inbounds begin
-                b = blist[idx]
-                ci = Int(coords[1, b]); cj = Int(coords[2, b]); ck = Int(coords[3, b])
-                ti = AX == 1 ? target_ax : ci
-                tj = AX == 2 ? target_ax : cj
-                tk = AX == 3 ? target_ax : ck
-                dst = _find_local_patch(patch_list, ti, tj, tk)
-                dst === nothing && continue
-                dst_bc = dst.f_bc[dst_bc_idx]
-                iv = _v_linear(coords[4, b], coords[5, b], coords[6, b], Nv)
-                fc = _face_cell_for_axis(vax, ti, tj, tk, dst.rx, dst.ry, dst.rz)
-                for s in 1:nf
-                    sp = _vol_node_from_face(vnd, vax, face_a, s, P)
-                    for δ in 1:Pv, γ in 1:Pv, β in 1:Pv
-                        dst_bc[β, γ, δ, s, fc, iv] = f[β, γ, δ, sp, b]
-                    end
-                end
-            end
+    if n_b >= _MIN_FACE_BATCH
+        @_cpu_batch for idx in 1:n_b
+            _copy_face_multipatch_item!(idx, patch_list, f, coords, blist, Nv, target_ax, dst_bc_idx, vnd, vax, face_a, P, Pv, nf)
         end
     else
-        @inbounds for idx in 1:n_b
-            b = blist[idx]
-            ci = Int(coords[1, b]); cj = Int(coords[2, b]); ck = Int(coords[3, b])
-            ti = AX == 1 ? target_ax : ci
-            tj = AX == 2 ? target_ax : cj
-            tk = AX == 3 ? target_ax : ck
-            dst = _find_local_patch(patch_list, ti, tj, tk)
-            dst === nothing && continue
-            dst_bc = dst.f_bc[dst_bc_idx]
-            iv = _v_linear(coords[4, b], coords[5, b], coords[6, b], Nv)
-            fc = _face_cell_for_axis(vax, ti, tj, tk, dst.rx, dst.ry, dst.rz)
-            for s in 1:nf
-                sp = _vol_node_from_face(vnd, vax, face_a, s, P)
-                for δ in 1:Pv, γ in 1:Pv, β in 1:Pv
-                    dst_bc[β, γ, δ, s, fc, iv] = f[β, γ, δ, sp, b]
-                end
-            end
+        for idx in 1:n_b
+            _copy_face_multipatch_item!(idx, patch_list, f, coords, blist, Nv, target_ax, dst_bc_idx, vnd, vax, face_a, P, Pv, nf)
         end
     end
     return nothing

@@ -311,37 +311,32 @@ function compute_ohm_electric_field!(
     alpha_e = Float64(electron_mass) * Float64(nu_en)
     unx, uny, unz = Float64(un[1]), Float64(un[2]), Float64(un[3])
 
-    has_grad_pe = false
+    has_grad_pe = (electron_model === :cgl) || (electron_model === :pe) || (Te_f > 0.0)
     if electron_model === :cgl
         cgl_pressure_divergence!(fields.d1[L], fields.d2[L], fields.d3[L], fields, basis, grid, lev)
-        has_grad_pe = true
-    else
-        use_pe = (electron_model === :pe) || (Te_f > 0.0)
-        if use_pe
-            has_grad_pe = true
-            if electron_model !== :pe
-                is_adi = electron_model === :adiabatic
-                AMReX.each_fab(fields.Pe[L]) do mfi, vbx, pe_arr
-                    n_arr = AMReX.array4(fields.n[L], mfi)
-                    rx, ry, rz = AMReX.bounds(vbx)
-                    @inbounds for c in 1:nn, k in rz, j in ry, i in rx
-                        nv = max(n_arr[i, j, k, c], nf_f)
-                        pe_arr[i, j, k, c] = is_adi ? (Te_f * nv^ge_f) : (Te_f * nv)
-                    end
+    elseif has_grad_pe
+        if electron_model !== :pe
+            is_adi = electron_model === :adiabatic
+            AMReX.each_fab(fields.Pe[L]) do mfi, vbx, pe_arr
+                n_arr = AMReX.array4(fields.n[L], mfi)
+                rx, ry, rz = AMReX.bounds(vbx)
+                @inbounds for c in 1:nn, k in rz, j in ry, i in rx
+                    nv = max(n_arr[i, j, k, c], nf_f)
+                    pe_arr[i, j, k, c] = is_adi ? (Te_f * nv^ge_f) : (Te_f * nv)
                 end
             end
-            fill_field_ghosts!(fields.Pe[L], geom, P, Val(ND); is_periodic = per)
-            spatial_derivative_mf!(fields.d1[L], fields.Pe[L], basis, geom, Val(ND), Val(1); is_periodic = per, fill_ghosts = false)
-            if ND >= 2
-                spatial_derivative_mf!(fields.d2[L], fields.Pe[L], basis, geom, Val(ND), Val(2); is_periodic = per, fill_ghosts = false)
-            else
-                AMReX.set_val!(fields.d2[L], 0.0)
-            end
-            if ND >= 3
-                spatial_derivative_mf!(fields.d3[L], fields.Pe[L], basis, geom, Val(ND), Val(3); is_periodic = per, fill_ghosts = false)
-            else
-                AMReX.set_val!(fields.d3[L], 0.0)
-            end
+        end
+        fill_field_ghosts!(fields.Pe[L], geom, P, Val(ND); is_periodic = per)
+        spatial_derivative_mf!(fields.d1[L], fields.Pe[L], basis, geom, Val(ND), Val(1); is_periodic = per, fill_ghosts = false)
+        if ND >= 2
+            spatial_derivative_mf!(fields.d2[L], fields.Pe[L], basis, geom, Val(ND), Val(2); is_periodic = per, fill_ghosts = false)
+        else
+            AMReX.set_val!(fields.d2[L], 0.0)
+        end
+        if ND >= 3
+            spatial_derivative_mf!(fields.d3[L], fields.Pe[L], basis, geom, Val(ND), Val(3); is_periodic = per, fill_ghosts = false)
+        else
+            AMReX.set_val!(fields.d3[L], 0.0)
         end
     end
 
@@ -461,6 +456,29 @@ end
     return nothing
 end
 
+function _eval_rpsi_2d!(rPsi, d1, d2, psi, nn::Int, ch2::Float64, damp::Float64)
+    AMReX.each_fab(rPsi) do mfi, vbx, rp_arr
+        d1a = AMReX.array4(d1, mfi)
+        d2a = AMReX.array4(d2, mfi)
+        pa = AMReX.array4(psi, mfi)
+        rx, ry, rz = AMReX.bounds(vbx)
+        _rpsi_fab_loop_2d!(rp_arr, d1a, d2a, pa, rx, ry, rz, nn, ch2, damp)
+    end
+    return nothing
+end
+
+function _eval_rpsi_3d!(rPsi, d1, d2, d3, psi, nn::Int, ch2::Float64, damp::Float64)
+    AMReX.each_fab(rPsi) do mfi, vbx, rp_arr
+        d1a = AMReX.array4(d1, mfi)
+        d2a = AMReX.array4(d2, mfi)
+        d3a = AMReX.array4(d3, mfi)
+        pa = AMReX.array4(psi, mfi)
+        rx, ry, rz = AMReX.bounds(vbx)
+        _rpsi_fab_loop_3d!(rp_arr, d1a, d2a, d3a, pa, rx, ry, rz, nn, ch2, damp)
+    end
+    return nothing
+end
+
 "Evaluate the Faraday–Dedner GLM right-hand side `(∂t B, ∂t ψ)` on AMR level `lev`."
 function faraday_glm_rhs!(
         fields::DGHybridFields{ND},
@@ -510,13 +528,7 @@ function faraday_glm_rhs!(
             spatial_derivative_mf!(d2, By, basis, geom, Val(2), Val(2); is_periodic = per, fill_ghosts = false)
             ch2 = grid.ch^2
             damp = grid.cp > 0.0 ? (ch2 / grid.cp^2) : 0.0
-            AMReX.each_fab(rPsi) do mfi, vbx, rp_arr
-                d1a = AMReX.array4(d1, mfi)
-                d2a = AMReX.array4(d2, mfi)
-                pa = AMReX.array4(psi, mfi)
-                rx, ry, rz = AMReX.bounds(vbx)
-                _rpsi_fab_loop_2d!(rp_arr, d1a, d2a, pa, rx, ry, rz, nn, ch2, damp)
-            end
+            _eval_rpsi_2d!(rPsi, d1, d2, psi, nn, ch2, damp)
         else
             AMReX.set_val!(rPsi, 0.0)
         end
@@ -550,14 +562,7 @@ function faraday_glm_rhs!(
             spatial_derivative_mf!(d3, Bz, basis, geom, Val(3), Val(3); is_periodic = per, fill_ghosts = false)
             ch2 = grid.ch^2
             damp = grid.cp > 0.0 ? (ch2 / grid.cp^2) : 0.0
-            AMReX.each_fab(rPsi) do mfi, vbx, rp_arr
-                d1a = AMReX.array4(d1, mfi)
-                d2a = AMReX.array4(d2, mfi)
-                d3a = AMReX.array4(d3, mfi)
-                pa = AMReX.array4(psi, mfi)
-                rx, ry, rz = AMReX.bounds(vbx)
-                _rpsi_fab_loop_3d!(rp_arr, d1a, d2a, d3a, pa, rx, ry, rz, nn, ch2, damp)
-            end
+            _eval_rpsi_3d!(rPsi, d1, d2, d3, psi, nn, ch2, damp)
         else
             AMReX.set_val!(rPsi, 0.0)
         end
@@ -605,7 +610,7 @@ function compute_faraday_nsub(sim, dt::Real; c_sub::Real = 0.6, min_nsub::Int = 
     k1 = sum(d -> k_fac * inv_dx[d], 1:ND)
     k2 = sum(d -> (k_fac * inv_dx[d])^2, 1:ND)
 
-    loc_bmax = 0.0; loc_umax = 0.0; loc_nmin = Inf
+    loc_bmax = Ref(0.0); loc_umax = Ref(0.0); loc_nmin = Ref(Inf)
     has_B0 = sim.fields.has_B0
     for lev in 0:finest_level(grid)
         L = lev + 1
@@ -617,20 +622,22 @@ function compute_faraday_nsub(sim, dt::Real; c_sub::Real = 0.6, min_nsub::Int = 
             ux = AMReX.array4(sim.fields.ux[L], mfi); uy = AMReX.array4(sim.fields.uy[L], mfi); uz = AMReX.array4(sim.fields.uz[L], mfi)
             na = AMReX.array4(sim.fields.n[L], mfi)
             rx, ry, rz = AMReX.bounds(vbx)
+            bmax_f = loc_bmax[]; umax_f = loc_umax[]; nmin_f = loc_nmin[]
             @inbounds for c in 1:nn, k in rz, j in ry, i in rx
                 btx = bx[i, j, k, c] + (has_B0 ? b0x[i, j, k, c] : 0.0)
                 bty = by[i, j, k, c] + (has_B0 ? b0y[i, j, k, c] : 0.0)
                 btz = bz[i, j, k, c] + (has_B0 ? b0z[i, j, k, c] : 0.0)
-                loc_bmax = max(loc_bmax, sqrt(btx * btx + bty * bty + btz * btz))
-                loc_umax = max(loc_umax, sqrt(ux[i, j, k, c]^2 + uy[i, j, k, c]^2 + uz[i, j, k, c]^2))
-                loc_nmin = min(loc_nmin, na[i, j, k, c])
+                bmax_f = max(bmax_f, sqrt(btx * btx + bty * bty + btz * btz))
+                umax_f = max(umax_f, sqrt(ux[i, j, k, c]^2 + uy[i, j, k, c]^2 + uz[i, j, k, c]^2))
+                nmin_f = min(nmin_f, na[i, j, k, c])
             end
+            loc_bmax[] = bmax_f; loc_umax[] = umax_f; loc_nmin[] = nmin_f
         end
     end
 
-    bmax = Float64(AMReX.parallel_reduce_max_real(loc_bmax))
-    umax = Float64(AMReX.parallel_reduce_max_real(loc_umax))
-    nmin = Float64(AMReX.parallel_reduce_min_real(loc_nmin))
+    bmax = Float64(AMReX.parallel_reduce_max_real(loc_bmax[]))
+    umax = Float64(AMReX.parallel_reduce_max_real(loc_umax[]))
+    nmin = Float64(AMReX.parallel_reduce_min_real(loc_nmin[]))
 
     inv_n = inv(max(nmin, sim.n_floor))
     denom_iner = (sim.electron_model === :inertial && sim.electron_mass > 0.0) ? (1.0 + sim.electron_mass * inv_n * k2) : 1.0

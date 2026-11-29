@@ -23,7 +23,7 @@ Oxygen() = IonSpecies(:oxygen, 1.0 / 16.0, 1.0, 16.0)
 Stores per-species `PhaseSpaceLevel` hierarchies and per-species moment `MultiFab`s
 (`n_s, ux_s, uy_s, uz_s`) across AMR levels.
 """
-mutable struct MultiSpeciesState{ND, FT <: AbstractFloat}
+struct MultiSpeciesState{ND, FT <: AbstractFloat}
     species::Vector{IonSpecies}
     phases::Vector{Vector{PhaseSpaceLevel{ND, FT}}}
     n_s::Vector{Vector{AMReX.JlMultiFabAllocated}}

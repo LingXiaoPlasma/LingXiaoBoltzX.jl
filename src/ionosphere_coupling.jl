@@ -40,13 +40,13 @@ FAC extraction, MPI reduction across AMReX ranks, and dipole-mapped ``\\mathbf{E
 injection on interior `MultiFab` nodes.
 """
 mutable struct IonosphereCoupler{FT <: AbstractFloat, C <: AbstractConductanceModel}
-    solver::IonosphereSolver{FT, C}
-    r_ib::FT
-    r_fac::FT
-    r_core::FT
-    u_max::FT
-    damp_radial_B1::Bool
-    couple_every::Int
+    const solver::IonosphereSolver{FT, C}
+    const r_ib::FT
+    const r_fac::FT
+    const r_core::FT
+    const u_max::FT
+    const damp_radial_B1::Bool
+    const couple_every::Int
     step_counter::Int
     initialized::Bool
 end

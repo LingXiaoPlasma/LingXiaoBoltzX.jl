@@ -1424,8 +1424,8 @@ function _apply_coarse_reflux_face!(
     vmin = SVector{3, FT}(grid.vmin)
     dv = SVector{3, FT}(grid.dv)
     ξv = basis_v.ξ
-    dest = getfield(pc, dest_field)
-    fsrc = getfield(pc, src_field)
+    dest = _patch_buf(pc, dest_field)
+    fsrc = _patch_buf(pc, src_field)
 
     # side == 1 (fine lo face) => coarse +AX face (face_a = P, sign = -1, nbr_idx = 2*AX - 1, bc_c_idx = 2*AX)
     # side == 2 (fine hi face) => coarse -AX face (face_a = 1, sign = +1, nbr_idx = 2*AX,     bc_c_idx = 2*AX - 1)
@@ -1615,11 +1615,10 @@ function reflux_coarse_fine_vlasov!(
                     n_uc == 0 && continue
 
                     # Pack restricted mortar fluxes on fine rank `fr`
-                    mortar_buf = nothing
                     if fr == myproc
                         pf = ps_fine.patches[fg]
                         fmap = fmaps[fg]
-                        fsrc_f = getfield(pf, src_field)
+                        fsrc_f = _patch_buf(pf, src_field)
                         bc_f = pf.f_bc[bc_idx]
                         mortar_buf = zeros(FT, Pv, Pv, Pv, nf, n_uc, nv_tot)
 
@@ -1652,22 +1651,21 @@ function reflux_coarse_fine_vlasov!(
                                 _face_flux_restrict!(mortar_buf, slot, iv, f_ch_work, basis_x, Pv, Val(ND))
                             end
                         end
-                    end
 
-                    if fr == myproc && cr == myproc
-                        _apply_coarse_reflux_face!(
-                            ps_coarse.patches[cg], cmaps[cg], dest_field, src_field,
-                            mortar_buf, unique_c, side, vax,
-                            basis_x, basis_v, grid, inv_dx_c[ax], cdt,
-                        )
+                        if cr == myproc
+                            _apply_coarse_reflux_face!(
+                                ps_coarse.patches[cg], cmaps[cg], dest_field, src_field,
+                                mortar_buf, unique_c, side, vax,
+                                basis_x, basis_v, grid, inv_dx_c[ax], cdt,
+                            )
+                        else
+                            tag = Cint((((fg * max(nc_boxes, 1) + cg) * 6 + bc_idx)) % 32760 + 1)
+                            push!(send_bufs, (cr, tag, mortar_buf))
+                        end
                     else
                         tag = Cint((((fg * max(nc_boxes, 1) + cg) * 6 + bc_idx)) % 32760 + 1)
-                        if fr == myproc
-                            push!(send_bufs, (cr, tag, mortar_buf))
-                        else
-                            rbuf = Array{FT, 6}(undef, Pv, Pv, Pv, nf, n_uc, nv_tot)
-                            push!(recv_items, (cg, ax, side, tag, unique_c, rbuf))
-                        end
+                        rbuf = Array{FT, 6}(undef, Pv, Pv, Pv, nf, n_uc, nv_tot)
+                        push!(recv_items, (cg, ax, side, tag, unique_c, rbuf))
                     end
                 end
             end
@@ -2009,7 +2007,7 @@ end
 
 # Accumulate time-integrated Vlasov numerical flux mismatch (fine - coarse) on uncovered coarse faces
 # Keyed by (cg, ax, side) -> (unique_c, flux_diff::Array{FT, 6})
-mutable struct SubcycleVlasovFluxReg{FT <: AbstractFloat}
+struct SubcycleVlasovFluxReg{FT <: AbstractFloat}
     # Stored on coarse owning rank: (cg, ax, side) => (unique_c, accum_diff)
     # where accum_diff accumulates: +w_f * F_mortar_fine - w_c * F_orig_coarse
     entries::Dict{Tuple{Int, Int, Int}, Tuple{Vector{NTuple{3, Int}}, Array{FT, 6}}}
@@ -2162,7 +2160,7 @@ function _accumulate_subcycle_vlasov_flux!(
                         # Coarse side: subtract wt * F_orig on owning coarse rank
                         pc = ps_coarse.patches[cg]
                         cmap = cmaps[cg]
-                        fsrc_c = getfield(pc, src_field)
+                        fsrc_c = _patch_buf(pc, src_field)
                         coarse_face_a = side == 1 ? P : 1
                         nbr_face_a = side == 1 ? 1 : P
                         nbr_idx = side == 1 ? (2 * ax - 1) : (2 * ax)
@@ -2197,11 +2195,10 @@ function _accumulate_subcycle_vlasov_flux!(
                         end
                     else
                         # Fine side: compute wt * R(F_fine) on fr, add into coarse register on cr
-                        mortar_buf = nothing
                         if fr == myproc
                             pf = ps_fine.patches[fg]
                             fmap = fmaps[fg]
-                            fsrc_f = getfield(pf, src_field)
+                            fsrc_f = _patch_buf(pf, src_field)
                             bc_f = pf.f_bc[bc_idx]
                             mortar_buf = zeros(FT, Pv, Pv, Pv, nf, n_uc, nv_tot)
                             @inbounds for (slot, ckey) in enumerate(unique_c)
@@ -2232,22 +2229,21 @@ function _accumulate_subcycle_vlasov_flux!(
                                 end
                             end
                             mortar_buf .*= wt
-                        end
-                        if fr == myproc && cr == myproc
-                            key = (cg, ax, side)
-                            if !haskey(reg.entries, key)
-                                reg.entries[key] = (unique_c, zeros(FT, Pv, Pv, Pv, nf, n_uc, nv_tot))
+                            if cr == myproc
+                                key = (cg, ax, side)
+                                if !haskey(reg.entries, key)
+                                    reg.entries[key] = (unique_c, zeros(FT, Pv, Pv, Pv, nf, n_uc, nv_tot))
+                                end
+                                _, accum = reg.entries[key]
+                                accum .+= mortar_buf
+                            else
+                                tag = Cint((((fg * max(nc_boxes, 1) + cg) * 6 + bc_idx)) % 32760 + 1)
+                                push!(send_bufs, (cr, tag, mortar_buf))
                             end
-                            _, accum = reg.entries[key]
-                            accum .+= mortar_buf
                         else
                             tag = Cint((((fg * max(nc_boxes, 1) + cg) * 6 + bc_idx)) % 32760 + 1)
-                            if fr == myproc
-                                push!(send_bufs, (cr, tag, mortar_buf))
-                            else
-                                rbuf = Array{FT, 6}(undef, Pv, Pv, Pv, nf, n_uc, nv_tot)
-                                push!(recv_items, (cg, ax, side, tag, unique_c, rbuf))
-                            end
+                            rbuf = Array{FT, 6}(undef, Pv, Pv, Pv, nf, n_uc, nv_tot)
+                            push!(recv_items, (cg, ax, side, tag, unique_c, rbuf))
                         end
                     end
                 end
@@ -2317,6 +2313,30 @@ function _apply_subcycle_vlasov_reflux!(
     return nothing
 end
 
+@inline function _solve_level_fields!(sim, dt_eval::Float64, lev::Int, n_sub::Int, post_ohm)
+    grid = sim.grid
+    if sim.field_solver === :implicit_midpoint
+        solve_fields_implicit_midpoint!(
+            sim.fields, sim.basis_f64, grid, dt_eval, lev;
+            Te = sim.Te, gamma_e = sim.gamma_e, electron_model = sim.electron_model,
+            electron_mass = sim.electron_mass, nu_en = sim.nu_en, un = sim.un,
+            eta = sim.eta, eta_h = sim.eta_h, upwind_fields = sim.upwind_fields,
+            n_floor = sim.n_floor,
+        )
+        post_ohm !== nothing && post_ohm(lev)
+    else
+        solve_fields_subcycled!(
+            sim.fields, sim.basis_f64, grid, dt_eval, lev;
+            n_sub = n_sub, post_ohm_fn = post_ohm,
+            Te = sim.Te, gamma_e = sim.gamma_e, electron_model = sim.electron_model,
+            electron_mass = sim.electron_mass, nu_en = sim.nu_en, un = sim.un,
+            eta = sim.eta, eta_h = sim.eta_h, upwind_fields = sim.upwind_fields,
+            n_floor = sim.n_floor,
+        )
+    end
+    return nothing
+end
+
 function _advance_single_level_hybrid!(
         sim, lev::Int, t_lev::Float64, dt_lev::Float64;
         parent_old_fields = nothing,
@@ -2333,15 +2353,8 @@ function _advance_single_level_hybrid!(
     n_sp = ms === nothing ? 1 : length(ms.species)
     n_sub = sim.n_subcycles > 0 ? sim.n_subcycles : compute_faraday_nsub(sim, dt_lev)
     n_half = max(1, cld(n_sub, 2))
-    kw = (;
-        Te = sim.Te, gamma_e = sim.gamma_e, electron_model = sim.electron_model,
-        electron_mass = sim.electron_mass, nu_en = sim.nu_en, un = sim.un,
-        eta = sim.eta, eta_h = sim.eta_h, upwind_fields = sim.upwind_fields,
-        n_floor = sim.n_floor,
-    )
-    post_ohm = (sim.obstacle !== nothing && sim.obstacle_masks !== nothing) ?
-        (l -> apply_obstacle_fields!(sim.fields, sim.obstacle, sim.obstacle_masks[l + 1], sim.basis_f64, grid, l)) :
-        nothing
+    obs = sim.obstacle
+    masks = sim.obstacle_masks
 
     # Helper to refresh time-interpolated coarse–fine field ghosts when lev > 0
     function refresh_cf_fields!(t_eval::Float64)
@@ -2353,11 +2366,10 @@ function _advance_single_level_hybrid!(
 
     # 1. First Faraday half-step on level `lev`
     refresh_cf_fields!(t_lev)
-    if sim.field_solver === :implicit_midpoint
-        solve_fields_implicit_midpoint!(sim.fields, sim.basis_f64, grid, 0.5 * dt_lev, lev; kw...)
-        post_ohm !== nothing && post_ohm(lev)
+    if obs !== nothing && masks !== nothing
+        _solve_level_fields!(sim, 0.5 * dt_lev, lev, n_half, _ObstaclePostOhm(sim.fields, obs, masks, sim.basis_f64, grid))
     else
-        solve_fields_subcycled!(sim.fields, sim.basis_f64, grid, 0.5 * dt_lev, lev; n_sub = n_half, post_ohm_fn = post_ohm, kw...)
+        _solve_level_fields!(sim, 0.5 * dt_lev, lev, n_half, nothing)
     end
     if sim.electron_model === :pe
         advance_electron_pressure_pe!(sim.fields, sim.basis_f64, grid, 0.5 * dt_lev, lev; gamma_e = sim.gamma_e, n_floor = sim.n_floor)
@@ -2369,7 +2381,7 @@ function _advance_single_level_hybrid!(
     # Save f0 = f^n on level `lev`
     for s in 1:n_sp
         ps = ms === nothing ? sim.phase[L] : ms.phases[s][L]
-        _copy_patch_field!(ps, :f0, :f)
+        _copy_patch_f_to_f0!(ps)
     end
 
     # 2. 3-stage SSP-RK3 Vlasov step on level `lev`
@@ -2413,7 +2425,7 @@ function _advance_single_level_hybrid!(
                 cb, cs, cdt; dest_field = :rhs, src_field = :f, base_field = :f0,
                 qm_override = qm_s, cell_type_imf = ct_imf,
             )
-            _copy_patch_field!(ps, :f, :rhs)
+            _swap_patch_f_rhs!(ps)
             if sim.use_limiter
                 apply_limiter!(ps, sim.basis_x, sim.basis_v, grid; mode = sim.limiter_mode)
             end
@@ -2435,11 +2447,10 @@ function _advance_single_level_hybrid!(
 
     # 3. Second Faraday half-step on level `lev`
     refresh_cf_fields!(t_lev + 0.5 * dt_lev)
-    if sim.field_solver === :implicit_midpoint
-        solve_fields_implicit_midpoint!(sim.fields, sim.basis_f64, grid, 0.5 * dt_lev, lev; kw...)
-        post_ohm !== nothing && post_ohm(lev)
+    if obs !== nothing && masks !== nothing
+        _solve_level_fields!(sim, 0.5 * dt_lev, lev, n_half, _ObstaclePostOhm(sim.fields, obs, masks, sim.basis_f64, grid))
     else
-        solve_fields_subcycled!(sim.fields, sim.basis_f64, grid, 0.5 * dt_lev, lev; n_sub = n_half, post_ohm_fn = post_ohm, kw...)
+        _solve_level_fields!(sim, 0.5 * dt_lev, lev, n_half, nothing)
     end
     if sim.electron_model === :pe
         advance_electron_pressure_pe!(sim.fields, sim.basis_f64, grid, 0.5 * dt_lev, lev; gamma_e = sim.gamma_e, n_floor = sim.n_floor)
@@ -2467,12 +2478,25 @@ function _advance_amr_level_recursive!(
     n_sp = ms === nothing ? 1 : length(ms.species)
     has_finer = lev < lmax
 
-    old_fields = has_finer ? _snapshot_field_level(sim, lev) : nothing
-    old_vlasov = has_finer ? [
-            _snapshot_vlasov_level(ms === nothing ? sim.phase[lev + 1] : ms.phases[s][lev + 1])
+    if !has_finer
+        _advance_single_level_hybrid!(
+            sim, lev, t, dt_lev;
+            parent_old_fields = parent_old_fields,
+            parent_old_vlasov = parent_old_vlasov,
+            t_parent = t_parent,
+            dt_parent = dt_parent,
+            crse_flux_regs = nothing,
+            parent_flux_regs = parent_flux_regs,
+        )
+        return nothing
+    end
+
+    old_fields = _snapshot_field_level(sim, lev)
+    old_vlasov = [
+        _snapshot_vlasov_level(ms === nothing ? sim.phase[lev + 1] : ms.phases[s][lev + 1])
             for s in 1:n_sp
-        ] : nothing
-    crse_flux_regs = has_finer ? [SubcycleVlasovFluxReg{FT}() for _ in 1:n_sp] : nothing
+    ]
+    crse_flux_regs = [SubcycleVlasovFluxReg{FT}() for _ in 1:n_sp]
 
     # Advance current level `lev` by `dt_lev`
     _advance_single_level_hybrid!(
@@ -2485,43 +2509,41 @@ function _advance_amr_level_recursive!(
         parent_flux_regs = parent_flux_regs,
     )
 
-    if has_finer
-        r_sub = AMReX.ref_ratio_tuple(grid.amr, lev)[1]
-        dt_fine = dt_lev / r_sub
-        for k in 0:(r_sub - 1)
-            _advance_amr_level_recursive!(
-                sim, lev + 1, t + k * dt_fine, dt_fine;
-                parent_old_fields = old_fields,
-                parent_old_vlasov = old_vlasov,
-                t_parent = t,
-                dt_parent = dt_lev,
-                parent_flux_regs = crse_flux_regs,
-            )
-        end
-
-        # Synchronize level `lev + 1` -> `lev`: conservative reflux + L² restriction
-        phase_lists = ms !== nothing ? ms.phases : (sim.phase,)
-        for s in 1:n_sp
-            _apply_subcycle_vlasov_reflux!(crse_flux_regs[s], phase_lists[s][lev + 1], sim.basis_x, grid)
-            average_down_dg_vlasov!(phase_lists[s][lev + 1], phase_lists[s][lev + 2], sim.basis_x, grid)
-        end
-        for fv in _all_synced_field_vecs(sim.fields)
-            average_down_dg_fields!(fv[lev + 1], fv[lev + 2], sim.basis_f64, grid, lev)
-        end
-        if ms !== nothing
-            compute_multispecies_moments!(sim.fields, ms, sim.basis_v, grid, lev; n_floor = sim.n_floor)
-        else
-            compute_moments!(sim.fields, sim.phase[lev + 1], sim.basis_v, grid; n_floor = sim.n_floor)
-        end
-        compute_ohm_electric_field!(
-            sim.fields, sim.basis_f64, grid, lev;
-            Te = sim.Te, gamma_e = sim.gamma_e, electron_model = sim.electron_model,
-            electron_mass = sim.electron_mass, nu_en = sim.nu_en, un = sim.un,
-            eta = sim.eta, n_floor = sim.n_floor,
+    r_sub = AMReX.ref_ratio_tuple(grid.amr, lev)[1]
+    dt_fine = dt_lev / r_sub
+    for k in 0:(r_sub - 1)
+        _advance_amr_level_recursive!(
+            sim, lev + 1, t + k * dt_fine, dt_fine;
+            parent_old_fields = old_fields,
+            parent_old_vlasov = old_vlasov,
+            t_parent = t,
+            dt_parent = dt_lev,
+            parent_flux_regs = crse_flux_regs,
         )
-        for fv in _all_synced_field_vecs(sim.fields)
-            fill_coarse_fine_mortar_fields!(fv[lev + 2], fv[lev + 1], sim.basis_f64, grid, lev + 1)
-        end
+    end
+
+    # Synchronize level `lev + 1` -> `lev`: conservative reflux + L² restriction
+    phase_lists = ms !== nothing ? ms.phases : (sim.phase,)
+    for s in 1:n_sp
+        _apply_subcycle_vlasov_reflux!(crse_flux_regs[s], phase_lists[s][lev + 1], sim.basis_x, grid)
+        average_down_dg_vlasov!(phase_lists[s][lev + 1], phase_lists[s][lev + 2], sim.basis_x, grid)
+    end
+    for fv in _all_synced_field_vecs(sim.fields)
+        average_down_dg_fields!(fv[lev + 1], fv[lev + 2], sim.basis_f64, grid, lev)
+    end
+    if ms !== nothing
+        compute_multispecies_moments!(sim.fields, ms, sim.basis_v, grid, lev; n_floor = sim.n_floor)
+    else
+        compute_moments!(sim.fields, sim.phase[lev + 1], sim.basis_v, grid; n_floor = sim.n_floor)
+    end
+    compute_ohm_electric_field!(
+        sim.fields, sim.basis_f64, grid, lev;
+        Te = sim.Te, gamma_e = sim.gamma_e, electron_model = sim.electron_model,
+        electron_mass = sim.electron_mass, nu_en = sim.nu_en, un = sim.un,
+        eta = sim.eta, n_floor = sim.n_floor,
+    )
+    for fv in _all_synced_field_vecs(sim.fields)
+        fill_coarse_fine_mortar_fields!(fv[lev + 2], fv[lev + 1], sim.basis_f64, grid, lev + 1)
     end
     return nothing
 end

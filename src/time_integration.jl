@@ -53,14 +53,21 @@ function compute_vlasov_dt(sim; c_cfl::Real = sim.cfl)::Float64
     return (Float64(c_cfl) / (2 * p + 1)) / denom
 end
 
-function _copy_patch_field!(ps::PhaseSpaceLevel, dst_sym::Symbol, src_sym::Symbol)
+function _copy_patch_f_to_f0!(ps::PhaseSpaceLevel)
     for patch in values(ps.patches)
         n_act = patch.n_active
         n_act == 0 && continue
-        dst = getfield(patch, dst_sym)
-        src = getfield(patch, src_sym)
+        dst = patch.f0
+        src = patch.f
         stride = length(dst) ÷ size(dst, 5)
         copyto!(dst, 1, src, 1, stride * n_act)
+    end
+    return nothing
+end
+
+function _swap_patch_f_rhs!(ps::PhaseSpaceLevel)
+    for patch in values(ps.patches)
+        patch.f, patch.rhs = patch.rhs, patch.f
     end
     return nothing
 end
@@ -193,10 +200,22 @@ function _sync_amr_em_fields!(sim)
     return nothing
 end
 
-@noinline function _advance_fields_half_obstacle!(sim, dt_half::Float64, n_half::Int)
+struct _ObstaclePostOhm{ND, O <: AbstractObstacle, B}
+    fields::DGHybridFields{ND}
+    obs::O
+    masks::Vector{AMReX.JliMultiFabAllocated}
+    basis::B
+    grid::DGGrid{ND}
+end
+@inline (p::_ObstaclePostOhm)(l::Int) = apply_obstacle_fields!(p.fields, p.obs, p.masks[l + 1], p.basis, p.grid, l)
+
+@noinline function _advance_fields_half_obstacle!(
+        sim, obs::AbstractObstacle, masks::Vector{AMReX.JliMultiFabAllocated},
+        dt_half::Float64, n_half::Int,
+    )
     grid = sim.grid
     nlev = n_levels(grid)
-    post_ohm = l -> apply_obstacle_fields!(sim.fields, sim.obstacle, sim.obstacle_masks[l + 1], sim.basis_f64, grid, l)
+    post_ohm = _ObstaclePostOhm(sim.fields, obs, masks, sim.basis_f64, grid)
     if nlev > 1 && sim.field_solver !== :implicit_midpoint && n_half > 1
         dt_sub = dt_half / n_half
         for _ in 1:n_half
@@ -246,8 +265,10 @@ end
 end
 
 function _advance_fields_half!(sim, dt_half::Float64, n_half::Int)
-    if sim.obstacle !== nothing && sim.obstacle_masks !== nothing
-        return _advance_fields_half_obstacle!(sim, dt_half, n_half)
+    obs = sim.obstacle
+    masks = sim.obstacle_masks
+    if obs !== nothing && masks !== nothing
+        return _advance_fields_half_obstacle!(sim, obs, masks, dt_half, n_half)
     end
     grid = sim.grid
     nlev = n_levels(grid)
@@ -345,7 +366,7 @@ function ssp_rk3_hybrid_step!(sim, dt::Real)
     n_sp = ms === nothing ? 1 : length(ms.species)
     for s in 1:n_sp, lev in 0:(nlev - 1)
         ps = ms === nothing ? sim.phase[lev + 1] : ms.phases[s][lev + 1]
-        _copy_patch_field!(ps, :f0, :f)
+        _copy_patch_f_to_f0!(ps)
     end
 
     # 2. Full 3-stage SSP-RK3 Vlasov step
@@ -373,7 +394,7 @@ function ssp_rk3_hybrid_step!(sim, dt::Real)
                 end
                 for lev in 0:(nlev - 1)
                     ps = pl[lev + 1]
-                    _copy_patch_field!(ps, :f, :rhs)
+                    _swap_patch_f_rhs!(ps)
                     if sim.use_limiter
                         apply_limiter!(ps, sim.basis_x, sim.basis_v, grid; mode = sim.limiter_mode)
                     end
