@@ -176,6 +176,43 @@ try
         @test isapprox(d1_rest.kinetic_energy, d1_cont.kinetic_energy; rtol = 1.0e-12)
         @test isapprox(d1_rest.magnetic_energy, d1_cont.magnetic_energy; rtol = 1.0e-12)
 
+        # M3B.3: 2-Rank Insulating Obstacle Laplace Solve (∇²E = 0 across rank boundary)
+        obs_mpi = SphericalObstacle(; center = (4.1, 3.9, 0.0), radius = 1.6, field_bc = :insulating)
+        sim_obs_mpi = Simulation(;
+            dim = 2, N_cells = (8, 8), x_bounds = ((0.0, 8.0), (0.0, 8.0)),
+            Nv = (2, 2, 2), P = 3, Pv = 2, max_grid_size = (4, 4, 1),
+            obstacle = obs_mpi,
+        )
+        g_m = AMReX.geometry(sim_obs_mpi.grid, 0)
+        plo_m = AMReX.prob_lo_tuple(g_m); dx_m = AMReX.cell_sizes(g_m)
+        ex_h(x, y) = 0.5 + 0.3 * x - 0.7 * y
+        ez_h(x, y) = x^2 - y^2
+        AMReX.each_fab(sim_obs_mpi.fields.Ex[1]) do mfi, vbx, ex_a
+            ey_a = AMReX.array4(sim_obs_mpi.fields.Ey[1], mfi)
+            ez_a = AMReX.array4(sim_obs_mpi.fields.Ez[1], mfi)
+            rx, ry, rz = AMReX.bounds(vbx)
+            for k in rz, j in ry, i in rx, sp in 1:(3^2)
+                x, y, _ = LingXiaoBoltzX._spatial_coords_of_node(i, j, k, sp, 3, sim_obs_mpi.basis_f64.ξ, plo_m, dx_m, Val(2))
+                if obstacle_distance(obs_mpi, x, y, 0.0) < 0.0
+                    ex_a[i, j, k, sp] = -50.0; ey_a[i, j, k, sp] = 20.0; ez_a[i, j, k, sp] = -30.0
+                else
+                    ex_a[i, j, k, sp] = ex_h(x, y); ey_a[i, j, k, sp] = 1.25; ez_a[i, j, k, sp] = ez_h(x, y)
+                end
+            end
+        end
+        apply_obstacle_fields!(sim_obs_mpi.fields, obs_mpi, sim_obs_mpi.obstacle_masks[1], sim_obs_mpi.basis_f64, sim_obs_mpi.grid, 0)
+        loc_err = 0.0
+        AMReX.each_fab(sim_obs_mpi.fields.Ex[1]) do mfi, vbx, ex_a
+            ey_a = AMReX.array4(sim_obs_mpi.fields.Ey[1], mfi)
+            ez_a = AMReX.array4(sim_obs_mpi.fields.Ez[1], mfi)
+            rx, ry, rz = AMReX.bounds(vbx)
+            for k in rz, j in ry, i in rx, sp in 1:(3^2)
+                x, y, _ = LingXiaoBoltzX._spatial_coords_of_node(i, j, k, sp, 3, sim_obs_mpi.basis_f64.ξ, plo_m, dx_m, Val(2))
+                loc_err = max(loc_err, abs(ex_a[i, j, k, sp] - ex_h(x, y)), abs(ey_a[i, j, k, sp] - 1.25), abs(ez_a[i, j, k, sp] - ez_h(x, y)))
+            end
+        end
+        @test AMReX.parallel_reduce_max_real(loc_err) < 1.0e-9
+
         if myproc == 0
             println("MPI_1D3V_RESULT ", d1.mass, " ", d1.kinetic_energy, " ", d1.magnetic_energy)
             println("MPI_2D3V_RESULT ", d2_1.mass, " ", d2_1.kinetic_energy, " ", d2_1.magnetic_energy)

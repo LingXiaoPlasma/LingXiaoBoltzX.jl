@@ -46,7 +46,11 @@ mutable struct IonosphereCoupler{FT <: AbstractFloat, C <: AbstractConductanceMo
     const r_core::FT
     const u_max::FT
     const damp_radial_B1::Bool
+    const particle_bc::Symbol
+    const n_ib::FT
+    const T_ib::FT
     const couple_every::Int
+    const update_per_stage::Bool
     step_counter::Int
     initialized::Bool
 end
@@ -101,7 +105,11 @@ function IonosphereCoupler(
         r_co,
         FT(cfg.u_max),
         cfg.damp_radial_B1,
+        cfg.particle_bc,
+        FT(cfg.n_ib),
+        FT(cfg.T_ib),
         cfg.couple_every,
+        cfg.update_per_stage,
         0,
         false,
     )
@@ -392,6 +400,268 @@ function apply_ionosphere_fields_3d!(
                     bx_a[i, j, k, sp] -= c_br * rx_u
                     by_a[i, j, k, sp] -= c_br * ry_u
                     bz_a[i, j, k, sp] -= c_br * rz_u
+                end
+            end
+        end
+    end
+    return nothing
+end
+
+function _fill_tilted_1d!(
+        g::Matrix{Float64},
+        v_nodes::Matrix{Float64},
+        active_mask::BitVector,
+        u_d::Float64,
+        dv_d::Float64,
+        T_ib::Float64,
+        wv::SVector{Pv, Float64},
+    ) where {Pv}
+    T_eff = max(T_ib, 0.15 * (dv_d / Pv)^2)
+    inv_2Teff = inv(2.0 * T_eff)
+    nv_loc = size(g, 2)
+    v_lo = Inf
+    v_hi = -Inf
+    @inbounds for iv in 1:nv_loc
+        active_mask[iv] || continue
+        for β in 1:Pv
+            v = v_nodes[β, iv]
+            v_lo = min(v_lo, v)
+            v_hi = max(v_hi, v)
+            d = v - u_d
+            g[β, iv] = exp(-(d * d) * inv_2Teff)
+        end
+    end
+    if u_d > v_lo && u_d < v_hi
+        max_span = max(abs(v_hi - u_d), abs(u_d - v_lo), eps(Float64))
+        step_lim = inv(max_span)
+        λ = 0.0
+        for _ in 1:30
+            m0 = 0.0; m1 = 0.0; m2 = 0.0
+            @inbounds for iv in 1:nv_loc
+                active_mask[iv] || continue
+                for β in 1:Pv
+                    dv_k = v_nodes[β, iv] - u_d
+                    w = wv[β] * g[β, iv] * exp(clamp(λ * dv_k, -40.0, 40.0))
+                    m0 += w
+                    m1 += w * dv_k
+                    m2 += w * dv_k * dv_k
+                end
+            end
+            m0 <= floatmin(Float64) && break
+            mean_err = m1 / m0
+            abs(mean_err) <= 1.0e-12 && break
+            var_v = m2 / m0 - mean_err * mean_err
+            var_v <= floatmin(Float64) && break
+            λ -= clamp(mean_err / var_v, -step_lim, step_lim)
+        end
+        @inbounds for iv in 1:nv_loc
+            active_mask[iv] || continue
+            for β in 1:Pv
+                g[β, iv] *= exp(clamp(λ * (v_nodes[β, iv] - u_d), -40.0, 40.0))
+            end
+        end
+    end
+    return nothing
+end
+
+"""
+    apply_ionosphere_particles_3d!(ps, iono, basis_x, basis_v, grid, lev=0)
+
+Enforce the ionospheric inner-boundary particle condition inside `r < iono.r_ib` across
+AMR level `lev`:
+- `:absorbing`: zero `f` inside `r < iono.r_ib`.
+- `:ionosphere`: inject a tilted discrete Maxwellian with exact discrete density
+  `iono.n_ib`, temperature `iono.T_ib`, and dipole-mapped ``\\mathbf{E}_{\\text{IB}} \\times \\mathbf{B}_0 / |\\mathbf{B}_0|^2``
+  bulk drift (with analytic 3D corotation).
+"""
+function apply_ionosphere_particles_3d!(
+        ps::PhaseSpaceLevel{3, FT_f},
+        iono::IonosphereCoupler{FT},
+        basis_x::GLLBasis{P},
+        basis_v::GLLBasis{Pv},
+        grid::DGGrid{3},
+        lev::Int = 0,
+    ) where {FT_f, FT, P, Pv}
+    sol = iono.solver
+    frame = sol.frame
+    view = ionosphere_field_view(sol)
+    omega_corot = view.omega_corot
+    has_corot = !iszero(omega_corot)
+    r_ib = Float64(iono.r_ib)
+    r_ib_sq = r_ib * r_ib
+    r_core = Float64(iono.r_core)
+    r_taper_hi = min(r_ib, r_core + 0.25 * r_ib)
+    r_iono = frame.r_iono
+    u_max = Float64(iono.u_max)
+    n_ib = Float64(iono.n_ib)
+    T_ib = Float64(iono.T_ib)
+
+    geom = AMReX.geometry(grid, lev)
+    plo = AMReX.prob_lo_tuple(geom)
+    dx = AMReX.cell_sizes(geom)
+    ξx = basis_x.ξ
+    nn = P^3
+    cx0, cy0, cz0 = Float64(frame.center[1]), Float64(frame.center[2]), Float64(frame.center[3])
+
+    if iono.particle_bc === :absorbing
+        for patch in values(ps.patches)
+            patch.n_active == 0 && continue
+            coords = patch.block_coords
+            f = patch.f
+            @inbounds for b in 1:patch.n_active
+                ci, cj, ck = Int(coords[1, b]), Int(coords[2, b]), Int(coords[3, b])
+                x0 = plo[1] + ci * dx[1]
+                y0 = plo[2] + cj * dx[2]
+                z0 = plo[3] + ck * dx[3]
+                dx_c = clamp(cx0, x0, x0 + dx[1]) - cx0
+                dy_c = clamp(cy0, y0, y0 + dx[2]) - cy0
+                dz_c = clamp(cz0, z0, z0 + dx[3]) - cz0
+                (dx_c * dx_c + dy_c * dy_c + dz_c * dz_c) >= r_ib_sq && continue
+                for sp in 1:nn
+                    x, y, z = _spatial_coords_of_node(ci, cj, ck, sp, P, ξx, plo, dx, Val(3))
+                    ((x - cx0)^2 + (y - cy0)^2 + (z - cz0)^2) < r_ib_sq || continue
+                    for δ in 1:Pv, γ in 1:Pv, β in 1:Pv
+                        f[β, γ, δ, sp, b] = zero(FT_f)
+                    end
+                end
+            end
+        end
+        return nothing
+    end
+
+    nvx, nvy, nvz = grid.Nv
+    ξv = basis_v.ξ
+    wv = SVector{Pv, Float64}(basis_v.w)
+    dv1, dv2, dv3 = Float64(grid.dv[1]), Float64(grid.dv[2]), Float64(grid.dv[3])
+    vmin1, vmin2, vmin3 = Float64(grid.vmin[1]), Float64(grid.vmin[2]), Float64(grid.vmin[3])
+    Jv = (0.5 * dv1) * (0.5 * dv2) * (0.5 * dv3)
+
+    vx_nodes = zeros(Float64, Pv, max(1, nvx))
+    vy_nodes = zeros(Float64, Pv, max(1, nvy))
+    vz_nodes = zeros(Float64, Pv, max(1, nvz))
+    @inbounds for ivx in 1:nvx, β in 1:Pv
+        vx_nodes[β, ivx] = vmin1 + dv1 * ((ivx - 1) + 0.5 * (Float64(ξv[β]) + 1.0))
+    end
+    @inbounds for ivy in 1:nvy, γ in 1:Pv
+        vy_nodes[γ, ivy] = vmin2 + dv2 * ((ivy - 1) + 0.5 * (Float64(ξv[γ]) + 1.0))
+    end
+    @inbounds for ivz in 1:nvz, δ in 1:Pv
+        vz_nodes[δ, ivz] = vmin3 + dv3 * ((ivz - 1) + 0.5 * (Float64(ξv[δ]) + 1.0))
+    end
+
+    gx = zeros(Float64, Pv, max(1, nvx))
+    gy = zeros(Float64, Pv, max(1, nvy))
+    gz = zeros(Float64, Pv, max(1, nvz))
+    act_x = falses(max(1, nvx))
+    act_y = falses(max(1, nvy))
+    act_z = falses(max(1, nvz))
+
+    for patch in values(ps.patches)
+        patch.n_active == 0 && continue
+        rx, ry, rz = patch.rx, patch.ry, patch.rz
+        ilo, jlo, klo = first(rx), first(ry), first(rz)
+        nx, ny = length(rx), length(ry)
+        offsets = patch.cell_offsets
+        blocks = patch.cell_blocks
+        coords = patch.block_coords
+        f = patch.f
+
+        @inbounds for ck in rz, cj in ry, ci in rx
+            ic = (ci - ilo) + nx * ((cj - jlo) + ny * (ck - klo)) + 1
+            r0 = offsets[ic]; r1 = offsets[ic + 1] - 1
+            r0 > r1 && continue
+
+            x0 = plo[1] + ci * dx[1]
+            y0 = plo[2] + cj * dx[2]
+            z0 = plo[3] + ck * dx[3]
+            dx_c = clamp(cx0, x0, x0 + dx[1]) - cx0
+            dy_c = clamp(cy0, y0, y0 + dx[2]) - cy0
+            dz_c = clamp(cz0, z0, z0 + dx[3]) - cz0
+            (dx_c * dx_c + dy_c * dy_c + dz_c * dz_c) >= r_ib_sq && continue
+
+            fill!(act_x, false); fill!(act_y, false); fill!(act_z, false)
+            for idx_b in r0:r1
+                b = blocks[idx_b]
+                act_x[Int(coords[4, b])] = true
+                act_y[Int(coords[5, b])] = true
+                act_z[Int(coords[6, b])] = true
+            end
+
+            for sp in 1:nn
+                x, y, z = _spatial_coords_of_node(ci, cj, ck, sp, P, ξx, plo, dx, Val(3))
+                pos = SVector{3, FT}(FT(x), FT(y), FT(z))
+                rv = pos - frame.center
+                r = Float64(norm(rv))
+                r >= r_ib && continue
+
+                w_core = if r <= r_core || r <= 1.0e-12
+                    0.0
+                elseif r >= r_taper_hi || r_taper_hi <= r_core
+                    1.0
+                else
+                    s = (r - r_core) / (r_taper_hi - r_core)
+                    0.5 * (1.0 - cos(pi * s))
+                end
+
+                ux = 0.0; uy = 0.0; uz = 0.0
+                if w_core > 0.0 && r > 1.0e-12
+                    r_hat = rv / FT(r)
+                    r_eff = max(FT(r), r_iono)
+                    pos_eff = frame.center + r_eff * r_hat
+                    E_conv = eval_ionosphere_E(view, pos_eff)
+                    B0 = dipole_B0(frame, pos)
+                    E_cor = if has_corot
+                        u_cor = cross(omega_corot, rv)
+                        -cross(u_cor, B0)
+                    else
+                        zero(SVector{3, FT})
+                    end
+                    E_vec = FT(w_core) * (E_conv + E_cor)
+                    b2 = Float64(dot(B0, B0))
+                    if b2 > 1.0e-30
+                        u_vec = cross(E_vec, B0) / FT(b2)
+                        ux, uy, uz = Float64(u_vec[1]), Float64(u_vec[2]), Float64(u_vec[3])
+                        um = hypot(ux, uy, uz)
+                        if um > u_max
+                            s_u = u_max / um
+                            ux *= s_u; uy *= s_u; uz *= s_u
+                        end
+                    end
+                end
+
+                _fill_tilted_1d!(gx, vx_nodes, act_x, ux, dv1, T_ib, wv)
+                _fill_tilted_1d!(gy, vy_nodes, act_y, uy, dv2, T_ib, wv)
+                _fill_tilted_1d!(gz, vz_nodes, act_z, uz, dv3, T_ib, wv)
+
+                n_disc = 0.0
+                for idx_b in r0:r1
+                    b = blocks[idx_b]
+                    ivx, ivy, ivz = Int(coords[4, b]), Int(coords[5, b]), Int(coords[6, b])
+                    for δ in 1:Pv
+                        wzd = wv[δ] * gz[δ, ivz]
+                        for γ in 1:Pv
+                            wyz = wv[γ] * gy[γ, ivy] * wzd
+                            for β in 1:Pv
+                                n_disc += wv[β] * gx[β, ivx] * wyz
+                            end
+                        end
+                    end
+                end
+                n_disc *= Jv
+                scale = n_disc > 1.0e-12 ? (n_ib / n_disc) : 0.0
+
+                for idx_b in r0:r1
+                    b = blocks[idx_b]
+                    ivx, ivy, ivz = Int(coords[4, b]), Int(coords[5, b]), Int(coords[6, b])
+                    for δ in 1:Pv
+                        gz_v = gz[δ, ivz] * scale
+                        for γ in 1:Pv
+                            gyz_v = gy[γ, ivy] * gz_v
+                            for β in 1:Pv
+                                f[β, γ, δ, sp, b] = FT_f(gx[β, ivx] * gyz_v)
+                            end
+                        end
+                    end
                 end
             end
         end

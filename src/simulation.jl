@@ -335,6 +335,7 @@ function LingXiaoBase.reallocate_fields!(sim::Simulation{ND, FT}) where {ND, FT}
     end
     empty!(sim.amr_mortar_plans)
     empty!(sim.fields.closure_ws.slots)
+    empty!(sim.fields.closure_ws.obstacle_laplace)
     if ms !== nothing
         for s in 1:length(ms.species)
             for sv in (ms.n_s[s], ms.ux_s[s], ms.uy_s[s], ms.uz_s[s])

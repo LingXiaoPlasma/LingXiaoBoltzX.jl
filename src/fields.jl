@@ -2,12 +2,17 @@
 # AMReX MultiFab-Backed DG Hybrid Electromagnetic Fields & Moments
 # ==============================================================================
 
-"Persistent per-level scratch `MultiFab` cache for electron pressure (`:pe`, `:cgl`) and `:inertial` CG closures."
+"Persistent per-level scratch `MultiFab` cache for electron pressure (`:pe`, `:cgl`), `:inertial` CG, and `:insulating` obstacle Laplace solves."
 struct ElectronClosureWorkspace
     slots::Dict{Int, Vector{AMReX.JlMultiFabAllocated}}
     dot_buf::Base.RefValue{Float64}
+    obstacle_laplace::Dict{Int, Any}
 end
-ElectronClosureWorkspace() = ElectronClosureWorkspace(Dict{Int, Vector{AMReX.JlMultiFabAllocated}}(), Ref(0.0))
+ElectronClosureWorkspace() = ElectronClosureWorkspace(
+    Dict{Int, Vector{AMReX.JlMultiFabAllocated}}(),
+    Ref(0.0),
+    Dict{Int, Any}(),
+)
 
 """
     DGHybridFields{ND}

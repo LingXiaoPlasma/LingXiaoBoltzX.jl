@@ -187,6 +187,13 @@ function _apply_boundary_hooks_after_vlasov!(sim, dt_f::Float64)
         end
         sim.ionosphere.step_counter += 1
         for lev in 0:(nlev - 1)
+            if sim.multispecies !== nothing
+                for s in 1:length(sim.multispecies.species)
+                    apply_ionosphere_particles_3d!(sim.multispecies.phases[s][lev + 1], sim.ionosphere, sim.basis_x, sim.basis_v, grid, lev)
+                end
+            else
+                apply_ionosphere_particles_3d!(sim.phase[lev + 1], sim.ionosphere, sim.basis_x, sim.basis_v, grid, lev)
+            end
             apply_ionosphere_fields_3d!(sim.fields, sim.ionosphere, sim.basis_f64, grid, lev)
         end
     end

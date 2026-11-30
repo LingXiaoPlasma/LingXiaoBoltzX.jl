@@ -560,6 +560,7 @@ end
         vx = p.vx_ref .+ (vmin[1] + dv[1] * FT(ivx - 1))
         vy_v = p.vy_ref .+ (vmin[2] + dv[2] * FT(ivy - 1))
         vz_v = p.vz_ref .+ (vmin[3] + dv[3] * FT(ivz - 1))
+        is_cut = ct_arr !== nothing && ct_arr[ci, cj, ck, 1] == Int32(1)
 
         for az in 1:P, ay in 1:P, ax in 1:P
             sp = node_index_3d(ax, ay, az, P)
@@ -611,34 +612,49 @@ end
                     Lvz = Lvz .- _upwind(a_z, nbr, own) .* winvv[1]
                 end
 
-                Lx = z; Ly = z; Lz = z
-                for m in 1:P
-                    Lx = Lx .+ Dwx[ax, m] .* _vrow(f, γ, δ, node_index_3d(m, ay, az, P), b, Val(Pv))
-                    Ly = Ly .+ Dwx[ay, m] .* _vrow(f, γ, δ, node_index_3d(ax, m, az, P), b, Val(Pv))
-                    Lz = Lz .+ Dwx[az, m] .* _vrow(f, γ, δ, node_index_3d(ax, ay, m, P), b, Val(Pv))
-                end
-                Lx = Lx .* vx; Ly = Ly .* vy; Lz = Lz .* vz
+                # Spatial x, y & z (switches to conservative GLL sub-cell upwind FV on obstacle cut cells)
+                if is_cut
+                    fl_x = ax == 1 ? (n_xm > 0 ? _vrow(f, γ, δ, node_index_3d(P, ay, az, P), n_xm, Val(Pv)) : (n_xm < 0 ? _bcrow(bc_xm, γ, δ, sx, fc_x, iv, Val(Pv)) : z)) : _vrow(f, γ, δ, node_index_3d(ax - 1, ay, az, P), b, Val(Pv))
+                    fr_x = ax == P ? (n_xp > 0 ? _vrow(f, γ, δ, node_index_3d(1, ay, az, P), n_xp, Val(Pv)) : (n_xp < 0 ? _bcrow(bc_xp, γ, δ, sx, fc_x, iv, Val(Pv)) : z)) : _vrow(f, γ, δ, node_index_3d(ax + 1, ay, az, P), b, Val(Pv))
+                    Lx = (_upwind(vx, own, fr_x) .- _upwind(vx, fl_x, own)) .* winvx[ax]
 
-                if ax == P
-                    nbr = n_xp > 0 ? _vrow(f, γ, δ, node_index_3d(1, ay, az, P), n_xp, Val(Pv)) : (n_xp < 0 ? _bcrow(bc_xp, γ, δ, sx, fc_x, iv, Val(Pv)) : z)
-                    Lx = Lx .+ _upwind(vx, own, nbr) .* winvx[P]
-                elseif ax == 1
-                    nbr = n_xm > 0 ? _vrow(f, γ, δ, node_index_3d(P, ay, az, P), n_xm, Val(Pv)) : (n_xm < 0 ? _bcrow(bc_xm, γ, δ, sx, fc_x, iv, Val(Pv)) : z)
-                    Lx = Lx .- _upwind(vx, nbr, own) .* winvx[1]
-                end
-                if ay == P
-                    nbr = n_yp > 0 ? _vrow(f, γ, δ, node_index_3d(ax, 1, az, P), n_yp, Val(Pv)) : (n_yp < 0 ? _bcrow(bc_yp, γ, δ, sy, fc_y, iv, Val(Pv)) : z)
-                    Ly = Ly .+ _upwind(vyv, own, nbr) .* winvx[P]
-                elseif ay == 1
-                    nbr = n_ym > 0 ? _vrow(f, γ, δ, node_index_3d(ax, P, az, P), n_ym, Val(Pv)) : (n_ym < 0 ? _bcrow(bc_ym, γ, δ, sy, fc_y, iv, Val(Pv)) : z)
-                    Ly = Ly .- _upwind(vyv, nbr, own) .* winvx[1]
-                end
-                if az == P
-                    nbr = n_zp > 0 ? _vrow(f, γ, δ, node_index_3d(ax, ay, 1, P), n_zp, Val(Pv)) : (n_zp < 0 ? _bcrow(bc_zp, γ, δ, sz, fc_z, iv, Val(Pv)) : z)
-                    Lz = Lz .+ _upwind(vzv, own, nbr) .* winvx[P]
-                elseif az == 1
-                    nbr = n_zm > 0 ? _vrow(f, γ, δ, node_index_3d(ax, ay, P, P), n_zm, Val(Pv)) : (n_zm < 0 ? _bcrow(bc_zm, γ, δ, sz, fc_z, iv, Val(Pv)) : z)
-                    Lz = Lz .- _upwind(vzv, nbr, own) .* winvx[1]
+                    fl_y = ay == 1 ? (n_ym > 0 ? _vrow(f, γ, δ, node_index_3d(ax, P, az, P), n_ym, Val(Pv)) : (n_ym < 0 ? _bcrow(bc_ym, γ, δ, sy, fc_y, iv, Val(Pv)) : z)) : _vrow(f, γ, δ, node_index_3d(ax, ay - 1, az, P), b, Val(Pv))
+                    fr_y = ay == P ? (n_yp > 0 ? _vrow(f, γ, δ, node_index_3d(ax, 1, az, P), n_yp, Val(Pv)) : (n_yp < 0 ? _bcrow(bc_yp, γ, δ, sy, fc_y, iv, Val(Pv)) : z)) : _vrow(f, γ, δ, node_index_3d(ax, ay + 1, az, P), b, Val(Pv))
+                    Ly = (_upwind(vyv, own, fr_y) .- _upwind(vyv, fl_y, own)) .* winvx[ay]
+
+                    fl_z = az == 1 ? (n_zm > 0 ? _vrow(f, γ, δ, node_index_3d(ax, ay, P, P), n_zm, Val(Pv)) : (n_zm < 0 ? _bcrow(bc_zm, γ, δ, sz, fc_z, iv, Val(Pv)) : z)) : _vrow(f, γ, δ, node_index_3d(ax, ay, az - 1, P), b, Val(Pv))
+                    fr_z = az == P ? (n_zp > 0 ? _vrow(f, γ, δ, node_index_3d(ax, ay, 1, P), n_zp, Val(Pv)) : (n_zp < 0 ? _bcrow(bc_zp, γ, δ, sz, fc_z, iv, Val(Pv)) : z)) : _vrow(f, γ, δ, node_index_3d(ax, ay, az + 1, P), b, Val(Pv))
+                    Lz = (_upwind(vzv, own, fr_z) .- _upwind(vzv, fl_z, own)) .* winvx[az]
+                else
+                    Lx = z; Ly = z; Lz = z
+                    for m in 1:P
+                        Lx = Lx .+ Dwx[ax, m] .* _vrow(f, γ, δ, node_index_3d(m, ay, az, P), b, Val(Pv))
+                        Ly = Ly .+ Dwx[ay, m] .* _vrow(f, γ, δ, node_index_3d(ax, m, az, P), b, Val(Pv))
+                        Lz = Lz .+ Dwx[az, m] .* _vrow(f, γ, δ, node_index_3d(ax, ay, m, P), b, Val(Pv))
+                    end
+                    Lx = Lx .* vx; Ly = Ly .* vy; Lz = Lz .* vz
+
+                    if ax == P
+                        nbr = n_xp > 0 ? _vrow(f, γ, δ, node_index_3d(1, ay, az, P), n_xp, Val(Pv)) : (n_xp < 0 ? _bcrow(bc_xp, γ, δ, sx, fc_x, iv, Val(Pv)) : z)
+                        Lx = Lx .+ _upwind(vx, own, nbr) .* winvx[P]
+                    elseif ax == 1
+                        nbr = n_xm > 0 ? _vrow(f, γ, δ, node_index_3d(P, ay, az, P), n_xm, Val(Pv)) : (n_xm < 0 ? _bcrow(bc_xm, γ, δ, sx, fc_x, iv, Val(Pv)) : z)
+                        Lx = Lx .- _upwind(vx, nbr, own) .* winvx[1]
+                    end
+                    if ay == P
+                        nbr = n_yp > 0 ? _vrow(f, γ, δ, node_index_3d(ax, 1, az, P), n_yp, Val(Pv)) : (n_yp < 0 ? _bcrow(bc_yp, γ, δ, sy, fc_y, iv, Val(Pv)) : z)
+                        Ly = Ly .+ _upwind(vyv, own, nbr) .* winvx[P]
+                    elseif ay == 1
+                        nbr = n_ym > 0 ? _vrow(f, γ, δ, node_index_3d(ax, P, az, P), n_ym, Val(Pv)) : (n_ym < 0 ? _bcrow(bc_ym, γ, δ, sy, fc_y, iv, Val(Pv)) : z)
+                        Ly = Ly .- _upwind(vyv, nbr, own) .* winvx[1]
+                    end
+                    if az == P
+                        nbr = n_zp > 0 ? _vrow(f, γ, δ, node_index_3d(ax, ay, 1, P), n_zp, Val(Pv)) : (n_zp < 0 ? _bcrow(bc_zp, γ, δ, sz, fc_z, iv, Val(Pv)) : z)
+                        Lz = Lz .+ _upwind(vzv, own, nbr) .* winvx[P]
+                    elseif az == 1
+                        nbr = n_zm > 0 ? _vrow(f, γ, δ, node_index_3d(ax, ay, P, P), n_zm, Val(Pv)) : (n_zm < 0 ? _bcrow(bc_zm, γ, δ, sz, fc_z, iv, Val(Pv)) : z)
+                        Lz = Lz .- _upwind(vzv, nbr, own) .* winvx[1]
+                    end
                 end
 
                 rhs_v = .-(cx .* Lx .+ cy .* Ly .+ cz .* Lz .+ cvx .* Lvx .+ cvy .* Lvy .+ cvz .* Lvz)

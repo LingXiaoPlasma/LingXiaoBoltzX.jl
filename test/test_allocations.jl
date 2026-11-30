@@ -72,4 +72,18 @@ end
             end
         end
     end
+
+    @testset "Obstacle field BCs scratch reuse (:conducting, :dielectric, :insulating)" begin
+        for fbc in (:conducting, :dielectric, :insulating)
+            obs = SphericalObstacle(; center = (4.15, 3.9, 0.0), radius = 1.5, field_bc = fbc)
+            so = Simulation(;
+                dim = 2, N_cells = (8, 8), x_bounds = ((0.0, 8.0), (0.0, 8.0)),
+                Nv = (2, 2, 2), P = 3, Pv = 2, obstacle = obs,
+            )
+            init_alfven_wave_2d!(so; dB = 0.05, vth = 0.5)
+            obs_fn() = apply_obstacle_fields!(so.fields, so.obstacle, so.obstacle_masks[1], so.basis_f64, so.grid, 0)
+            obs_fn()
+            @test warm_and_measure(obs_fn) == 0
+        end
+    end
 end

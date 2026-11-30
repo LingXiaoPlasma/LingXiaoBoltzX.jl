@@ -86,7 +86,7 @@ export IonSpecies, Proton, Alpha, Oxygen, MultiSpeciesState, compute_multispecie
 export AbstractConductanceModel, UniformConductance, SolarEUVConductance,
     MoenBrekkeEUVConductance, AuroralConductance, CustomConductance,
     IonosphereConfig, IonosphereSolver, IonosphereCoupler,
-    update_ionosphere!, apply_ionosphere_fields_3d!,
+    update_ionosphere!, apply_ionosphere_fields_3d!, apply_ionosphere_particles_3d!,
     solve_ionosphere!, reset_ionosphere!, ionosphere_field_view,
     eval_ionosphere_E, eval_ionosphere_u_exb, dipole_B0, cross_polar_cap_potential
 export ElectronClosureWorkspace, electron_mobility_tensor, initialize_electron_pressure!,

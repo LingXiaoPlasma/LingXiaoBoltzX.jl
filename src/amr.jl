@@ -2009,6 +2009,7 @@ function regrid_simulation!(sim, tag_fn::Function)
 
     empty!(sim.amr_mortar_plans)
     empty!(sim.fields.closure_ws.slots)
+    empty!(sim.fields.closure_ws.obstacle_laplace)
     if sim.obstacle !== nothing
         sim.obstacle_masks = build_obstacle_masks(sim.obstacle, sim.basis_f64, grid)
     end
@@ -3082,7 +3083,7 @@ function subcycle_amr_step!(
         pre_ohm_fn = pre_ohm_fn, post_ohm_fn = post_ohm_fn, pin_phase_fn = pin_phase_fn,
     )
     _apply_physics_hooks_after_vlasov!(sim, dt0)
-    if sim.collisions !== nothing || sim.ion_source !== nothing || sim.obstacle !== nothing
+    if sim.collisions !== nothing || sim.ion_source !== nothing || sim.obstacle !== nothing || sim.ionosphere !== nothing
         ms = sim.multispecies
         for lev in 0:finest_level(sim.grid)
             if ms !== nothing
