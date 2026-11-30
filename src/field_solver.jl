@@ -746,17 +746,20 @@ function solve_fields_subcycled!(
     Bx, By, Bz, psi = fields.Bx[L], fields.By[L], fields.Bz[L], fields.psi[L]
     Bx0, By0, Bz0, psi0 = fields.Bx0[L], fields.By0[L], fields.Bz0[L], fields.psi0[L]
     rBx, rBy, rBz, rPsi = fields.rhs_Bx[L], fields.rhs_By[L], fields.rhs_Bz[L], fields.rhs_psi[L]
+    inertial = electron_model === :inertial && Float64(electron_mass) > 0.0
+    ohm_model = inertial ? :isothermal : electron_model
 
     for _ in 1:n_sub
         # Stage 1: save B0 and advance B <- B0 + dt_sub * L(B0)
         pre_ohm_fn !== nothing && pre_ohm_fn(lev)
         compute_ohm_electric_field!(
             fields, basis, grid, lev;
-            Te = Te, gamma_e = gamma_e, electron_model = electron_model,
+            Te = Te, gamma_e = gamma_e, electron_model = ohm_model,
             electron_mass = electron_mass, nu_en = nu_en, un = un, eta = eta, n_floor = n_floor
         )
         post_ohm_fn !== nothing && post_ohm_fn(lev)
         faraday_glm_rhs!(fields, basis, grid, lev; eta_h = eta_h, upwind_fields = upwind_fields)
+        inertial && _solve_inertial_helmholtz!(fields, basis, grid, lev, electron_mass; n_floor = n_floor)
         stage_flux_fn !== nothing && stage_flux_fn(lev, dt_sub / 6.0)
         _fused_field_rk_update!(Bx, By, Bz, psi, Bx0, By0, Bz0, psi0, rBx, rBy, rBz, rPsi, nn, Val(ND), 1, dt_sub)
 
@@ -764,11 +767,12 @@ function solve_fields_subcycled!(
         pre_ohm_fn !== nothing && pre_ohm_fn(lev)
         compute_ohm_electric_field!(
             fields, basis, grid, lev;
-            Te = Te, gamma_e = gamma_e, electron_model = electron_model,
+            Te = Te, gamma_e = gamma_e, electron_model = ohm_model,
             electron_mass = electron_mass, nu_en = nu_en, un = un, eta = eta, n_floor = n_floor
         )
         post_ohm_fn !== nothing && post_ohm_fn(lev)
         faraday_glm_rhs!(fields, basis, grid, lev; eta_h = eta_h, upwind_fields = upwind_fields)
+        inertial && _solve_inertial_helmholtz!(fields, basis, grid, lev, electron_mass; n_floor = n_floor)
         stage_flux_fn !== nothing && stage_flux_fn(lev, dt_sub / 6.0)
         _fused_field_rk_update!(Bx, By, Bz, psi, Bx0, By0, Bz0, psi0, rBx, rBy, rBz, rPsi, nn, Val(ND), 2, dt_sub)
 
@@ -776,11 +780,12 @@ function solve_fields_subcycled!(
         pre_ohm_fn !== nothing && pre_ohm_fn(lev)
         compute_ohm_electric_field!(
             fields, basis, grid, lev;
-            Te = Te, gamma_e = gamma_e, electron_model = electron_model,
+            Te = Te, gamma_e = gamma_e, electron_model = ohm_model,
             electron_mass = electron_mass, nu_en = nu_en, un = un, eta = eta, n_floor = n_floor
         )
         post_ohm_fn !== nothing && post_ohm_fn(lev)
         faraday_glm_rhs!(fields, basis, grid, lev; eta_h = eta_h, upwind_fields = upwind_fields)
+        inertial && _solve_inertial_helmholtz!(fields, basis, grid, lev, electron_mass; n_floor = n_floor)
         stage_flux_fn !== nothing && stage_flux_fn(lev, (2.0 / 3.0) * dt_sub)
         _fused_field_rk_update!(Bx, By, Bz, psi, Bx0, By0, Bz0, psi0, rBx, rBy, rBz, rPsi, nn, Val(ND), 3, dt_sub)
     end
@@ -788,9 +793,13 @@ function solve_fields_subcycled!(
     pre_ohm_fn !== nothing && pre_ohm_fn(lev)
     compute_ohm_electric_field!(
         fields, basis, grid, lev;
-        Te = Te, gamma_e = gamma_e, electron_model = electron_model,
+        Te = Te, gamma_e = gamma_e, electron_model = ohm_model,
         electron_mass = electron_mass, nu_en = nu_en, un = un, eta = eta, n_floor = n_floor
     )
+    if inertial
+        faraday_glm_rhs!(fields, basis, grid, lev; eta_h = eta_h, upwind_fields = upwind_fields)
+        _solve_inertial_helmholtz!(fields, basis, grid, lev, electron_mass; n_floor = n_floor)
+    end
     post_ohm_fn !== nothing && post_ohm_fn(lev)
     return nothing
 end
@@ -831,8 +840,10 @@ function solve_fields_implicit_midpoint!(
     n_fields = ND == 1 ? 2 : 4
     n_tot = n_fields * n1
 
+    inertial = electron_model === :inertial && Float64(electron_mass) > 0.0
+    ohm_model = inertial ? :isothermal : electron_model
     ohm_kw = (;
-        Te = Te, gamma_e = gamma_e, electron_model = electron_model,
+        Te = Te, gamma_e = gamma_e, electron_model = ohm_model,
         electron_mass = electron_mass, nu_en = nu_en, un = un, eta = eta, n_floor = n_floor,
     )
     far_kw = (; eta_h = eta_h, upwind_fields = upwind_fields)
@@ -859,6 +870,7 @@ function solve_fields_implicit_midpoint!(
         compute_ohm_electric_field!(fields, basis, grid, lev; ohm_kw...)
         post_ohm_fn !== nothing && post_ohm_fn(lev)
         faraday_glm_rhs!(fields, basis, grid, lev; far_kw...)
+        inertial && _solve_inertial_helmholtz!(fields, basis, grid, lev, electron_mass; n_floor = n_floor)
         return pack_state(rhs_mfs)
     end
 
@@ -896,6 +908,10 @@ function solve_fields_implicit_midpoint!(
     unpack_state!(state_mfs, B_next)
     pre_ohm_fn !== nothing && pre_ohm_fn(lev)
     compute_ohm_electric_field!(fields, basis, grid, lev; ohm_kw...)
+    if inertial
+        faraday_glm_rhs!(fields, basis, grid, lev; far_kw...)
+        _solve_inertial_helmholtz!(fields, basis, grid, lev, electron_mass; n_floor = n_floor)
+    end
     post_ohm_fn !== nothing && post_ohm_fn(lev)
     return nothing
 end

@@ -42,4 +42,34 @@ end
 
     _check_alloc_suite("1D3V", s1)
     _check_alloc_suite("2D3V", s2)
+
+    @testset "Steady-state :pe / :cgl / :inertial closure scratch reuse" begin
+        for em in (:pe, :cgl, :inertial)
+            sc = Simulation(;
+                dim = 1, N_cells = (8,), x_bounds = ((0.0, 2π),),
+                Nv = (2, 2, 2), P = 3, electron_model = em,
+                electron_mass = 0.1, Te = 0.5, eta = 0.05,
+                cgl_isotropization_rate = 0.5,
+                v_bounds = ((-2.0, 2.0), (-2.0, 2.0), (-2.0, 2.0)),
+            )
+            @test isempty(sc.fields.closure_ws.slots)
+            init_alfven_wave_1d!(sc; dB = 0.05, vth = 0.5)
+            initialize_electron_pressure!(sc.fields, sc.grid, 0.5; electron_model = em)
+            sub_fn() = solve_fields_subcycled!(
+                sc.fields, sc.basis_f64, sc.grid, 1.0e-4, 0;
+                n_sub = 2, electron_model = em, electron_mass = sc.electron_mass,
+                Te = sc.Te, eta = sc.eta,
+            )
+            sub_fn()
+            if em === :pe
+                pe_fn() = advance_electron_pressure_pe!(sc.fields, sc.basis_f64, sc.grid, 1.0e-4, 0; eta = sc.eta)
+                @test warm_and_measure(pe_fn) == 0
+            elseif em === :cgl
+                cgl_fn() = advance_electron_pressure_cgl!(sc.fields, sc.basis_f64, sc.grid, 1.0e-4, 0; isotropization_rate = sc.cgl_isotropization_rate)
+                @test warm_and_measure(cgl_fn) == 0
+            else
+                @test warm_and_measure(sub_fn) == 0
+            end
+        end
+    end
 end

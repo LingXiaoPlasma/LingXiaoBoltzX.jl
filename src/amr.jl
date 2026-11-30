@@ -2008,6 +2008,7 @@ function regrid_simulation!(sim, tag_fn::Function)
     end
 
     empty!(sim.amr_mortar_plans)
+    empty!(sim.fields.closure_ws.slots)
     if sim.obstacle !== nothing
         sim.obstacle_masks = build_obstacle_masks(sim.obstacle, sim.basis_f64, grid)
     end
@@ -2845,9 +2846,9 @@ function _advance_single_level_hybrid!(
     refresh_cf_fields!(t_lev)
     _solve_level_fields!(sim, 0.5 * dt_lev, lev, n_half, pre_ohm_fn, post_ohm_eff, stage_flux_fn)
     if sim.electron_model === :pe
-        advance_electron_pressure_pe!(sim.fields, sim.basis_f64, grid, 0.5 * dt_lev, lev; gamma_e = sim.gamma_e, n_floor = sim.n_floor)
+        advance_electron_pressure_pe!(sim.fields, sim.basis_f64, grid, 0.5 * dt_lev, lev; gamma_e = sim.gamma_e, eta = sim.eta, n_floor = sim.n_floor)
     elseif sim.electron_model === :cgl
-        advance_electron_pressure_cgl!(sim.fields, sim.basis_f64, grid, 0.5 * dt_lev, lev; n_floor = sim.n_floor, isotropization_rate = sim.cgl_isotropization_rate)
+        advance_electron_pressure_cgl!(sim.fields, sim.basis_f64, grid, 0.5 * dt_lev, lev; n_floor = sim.n_floor, isotropization_rate = sim.cgl_isotropization_rate, isotropization_mode = sim.cgl_isotropization_mode)
     end
     refresh_cf_fields!(t_lev + 0.5 * dt_lev)
 
@@ -2928,9 +2929,9 @@ function _advance_single_level_hybrid!(
     refresh_cf_fields!(t_lev + 0.5 * dt_lev)
     _solve_level_fields!(sim, 0.5 * dt_lev, lev, n_half, pre_ohm_fn, post_ohm_eff, stage_flux_fn)
     if sim.electron_model === :pe
-        advance_electron_pressure_pe!(sim.fields, sim.basis_f64, grid, 0.5 * dt_lev, lev; gamma_e = sim.gamma_e, n_floor = sim.n_floor)
+        advance_electron_pressure_pe!(sim.fields, sim.basis_f64, grid, 0.5 * dt_lev, lev; gamma_e = sim.gamma_e, eta = sim.eta, n_floor = sim.n_floor)
     elseif sim.electron_model === :cgl
-        advance_electron_pressure_cgl!(sim.fields, sim.basis_f64, grid, 0.5 * dt_lev, lev; n_floor = sim.n_floor, isotropization_rate = sim.cgl_isotropization_rate)
+        advance_electron_pressure_cgl!(sim.fields, sim.basis_f64, grid, 0.5 * dt_lev, lev; n_floor = sim.n_floor, isotropization_rate = sim.cgl_isotropization_rate, isotropization_mode = sim.cgl_isotropization_mode)
     end
     if sim.bcs !== nothing
         apply_domain_boundaries_fields!(sim.fields, grid, sim.bcs, lev)

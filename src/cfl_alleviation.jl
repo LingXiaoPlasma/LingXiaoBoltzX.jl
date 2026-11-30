@@ -1,5 +1,5 @@
 # ==============================================================================
-# CFL Alleviation Steppers: :imex_ark2, :lts (Velocity-Shell LTS), :boris_strang
+# CFL Alleviation Steppers: :imex_ark2 (ARS(2,2,2)), :lts (Heun), :boris_strang
 # ==============================================================================
 
 # ------------------------------------------------------------------------------
@@ -228,7 +228,7 @@ function copy_mf(src::AMReX.JlMultiFab, grid::DGGrid{ND}, lev::Int) where {ND}
 end
 
 # ------------------------------------------------------------------------------
-# 2. Velocity-Shell Local Time Stepping (:lts)
+# 2. 2nd-Order Multi-Rate Heun Velocity-Shell Local Time Stepping (:lts)
 # ------------------------------------------------------------------------------
 
 "Partition of active phase-space blocks into slow-core and fast-tail velocity shells for `:lts`."
@@ -261,124 +261,613 @@ function classify_velocity_shells(ps::PhaseSpaceLevel{ND}, grid::DGGrid{ND}; r_c
     return VelocityShells(Float64(r_core), core, tail)
 end
 
+function _copy_patch_blocks!(
+        ps::PhaseSpaceLevel,
+        block_lists::Dict{Int, Vector{Int}},
+        dst_sym::Symbol,
+        src_sym::Symbol,
+    )
+    for (gid, patch) in ps.patches
+        blist = block_lists[gid]
+        isempty(blist) && continue
+        dst = _patch_buf(patch, dst_sym)
+        src = _patch_buf(patch, src_sym)
+        stride = length(dst) ÷ size(dst, 5)
+        @inbounds for b in blist
+            base = stride * (b - 1)
+            for k in 1:stride
+                dst[base + k] = src[base + k]
+            end
+        end
+    end
+    return nothing
+end
+
+function _mid_patch_blocks!(
+        ps::PhaseSpaceLevel{ND, FT},
+        block_lists::Dict{Int, Vector{Int}},
+        dst_sym::Symbol,
+        a_sym::Symbol,
+        b_sym::Symbol,
+    ) where {ND, FT}
+    half = FT(0.5)
+    for (gid, patch) in ps.patches
+        blist = block_lists[gid]
+        isempty(blist) && continue
+        dst = _patch_buf(patch, dst_sym)
+        a = _patch_buf(patch, a_sym)
+        b_arr = _patch_buf(patch, b_sym)
+        stride = length(dst) ÷ size(dst, 5)
+        @inbounds for b in blist
+            base = stride * (b - 1)
+            for k in 1:stride
+                dst[base + k] = half * (a[base + k] + b_arr[base + k])
+            end
+        end
+    end
+    return nothing
+end
+
 """
     lts_hybrid_step!(sim, dt; r_core=sim.r_core)
 
-Velocity-shell Local Time Stepping: advances high-velocity tail blocks (`|v| > r_core`)
-with two substeps of `dt/2` and thermal core blocks (`|v| <= r_core`) with one macro
-step of `dt`, coupled via Strang-split Faraday subcycling.
+Second-order multi-rate Heun (SSP-RK2) Velocity-Shell Local Time Stepping:
+1. Core predictor `fc = f^n + Δt L(f^n)` and linear midpoint `f_core(t + Δt/2) = (f^n + fc)/2`.
+2. Two SSP-RK2 (Heun) tail substeps of `h = Δt / 2` with refreshed ghost traces, moments,
+   and Ohm's law electric field at each stage (seeing linearly interpolated core neighbors).
+3. Core SSP-RK2 corrector seeing the final tail state `tail(t + Δt)`.
+Coupled symmetrically via Strang-split Faraday subcycling.
 """
 function lts_hybrid_step!(sim, dt::Real; r_core::Real = sim.r_core)
     dt_f = Float64(dt)
+    h = 0.5 * dt_f
     grid = sim.grid
     nlev = n_levels(grid)
     n_sub = sim.n_subcycles > 0 ? sim.n_subcycles : compute_faraday_nsub(sim, dt_f)
     n_half = max(1, cld(n_sub, 2))
+    ms = sim.multispecies
+    n_sp = ms === nothing ? 1 : length(ms.species)
 
     _advance_fields_half!(sim, 0.5 * dt_f, n_half)
+    _sync_amr_levels!(sim)
 
-    for lev in 0:(nlev - 1)
-        ps = sim.phase[lev + 1]
-        shells = classify_velocity_shells(ps, grid; r_core = r_core)
-        _copy_patch_f_to_f0!(ps)
+    shells_by = [
+        [classify_velocity_shells((ms === nothing ? sim.phase : ms.phases[s])[l], grid; r_core = r_core) for l in 1:nlev]
+        for s in 1:n_sp
+    ]
 
-        # Save core blocks and run 2 substeps of dt/2 on tail + 1 macro step of dt on core
-        _exchange_all_vlasov_ghosts!(sim)
-        vlasov_stage_update!(ps, sim.fields, sim.basis_x, sim.basis_v, grid, 0.0, 1.0, dt_f; dest_field = :rhs, src_field = :f, base_field = :f0)
-        # Keep core macro update in a temporary copy
-        core_next = Dict{Int, Array{eltype(ps.patches[first(keys(ps.patches))].f), 5}}()
-        for (gid, patch) in ps.patches
-            core_next[gid] = copy(patch.rhs)
+    for s in 1:n_sp
+        pl = ms === nothing ? sim.phase : ms.phases[s]
+        for l in 1:nlev
+            _copy_patch_f_to_f0!(pl[l])
         end
-
-        # Substep 1 (dt/2) for tail blocks
-        vlasov_stage_update!(ps, sim.fields, sim.basis_x, sim.basis_v, grid, 0.0, 1.0, 0.5 * dt_f; dest_field = :rhs, src_field = :f, base_field = :f0)
-        for (gid, patch) in ps.patches
-            for b in shells.tail_blocks[gid]
-                patch.f[:, :, :, :, b] .= @view patch.rhs[:, :, :, :, b]
-            end
-        end
-        # Substep 2 (dt/2) for tail blocks
-        _exchange_all_vlasov_ghosts!(sim)
-        vlasov_stage_update!(ps, sim.fields, sim.basis_x, sim.basis_v, grid, 0.0, 1.0, 0.5 * dt_f; dest_field = :rhs, src_field = :f, base_field = :f)
-        for (gid, patch) in ps.patches
-            for b in shells.tail_blocks[gid]
-                patch.f[:, :, :, :, b] .= @view patch.rhs[:, :, :, :, b]
-            end
-            for b in shells.core_blocks[gid]
-                patch.f[:, :, :, :, b] .= @view core_next[gid][:, :, :, :, b]
-            end
-        end
-
-        sim.use_limiter && apply_limiter!(ps, sim.basis_x, sim.basis_v, grid; mode = sim.limiter_mode)
-        compute_moments!(sim.fields, ps, sim.basis_v, grid; n_floor = sim.n_floor)
     end
+
+    # 1. Core predictor into rhs[core] = fc, then f[core] = (f0 + fc)/2
+    _exchange_all_vlasov_ghosts!(sim)
+    for s in 1:n_sp
+        pl = ms === nothing ? sim.phase : ms.phases[s]
+        qm_s = ms === nothing ? nothing : ms.species[s].qm
+        for lev in 0:(nlev - 1)
+            ps = pl[lev + 1]
+            sh = shells_by[s][lev + 1]
+            ct_imf = sim.obstacle_masks === nothing ? nothing : sim.obstacle_masks[lev + 1]
+            vlasov_stage_update_subset!(
+                ps, sim.fields, sim.basis_x, sim.basis_v, grid,
+                0.0, 1.0, dt_f, sh.core_blocks;
+                dest_field = :rhs, src_field = :f, base_field = :f0,
+                qm_override = qm_s, cell_type_imf = ct_imf,
+            )
+            _mid_patch_blocks!(ps, sh.core_blocks, :f, :f0, :rhs)
+            # 2a. Tail first Heun predictor directly into f[tail] = tail(t) + h L(f0)
+            vlasov_stage_update_subset!(
+                ps, sim.fields, sim.basis_x, sim.basis_v, grid,
+                0.0, 1.0, h, sh.tail_blocks;
+                dest_field = :f, src_field = :f0, base_field = :f0,
+                qm_override = qm_s, cell_type_imf = ct_imf,
+            )
+        end
+    end
+    _recompute_all_moments!(sim)
+    _refresh_ohm!(sim)
+    _sync_amr_levels!(sim)
+
+    # 2b. Tail first Heun corrector at t + h -> rhs[tail], copy to f[tail]
+    _exchange_all_vlasov_ghosts!(sim)
+    for s in 1:n_sp
+        pl = ms === nothing ? sim.phase : ms.phases[s]
+        qm_s = ms === nothing ? nothing : ms.species[s].qm
+        for lev in 0:(nlev - 1)
+            ps = pl[lev + 1]
+            sh = shells_by[s][lev + 1]
+            ct_imf = sim.obstacle_masks === nothing ? nothing : sim.obstacle_masks[lev + 1]
+            vlasov_stage_update_subset!(
+                ps, sim.fields, sim.basis_x, sim.basis_v, grid,
+                0.5, 0.5, 0.5 * h, sh.tail_blocks;
+                dest_field = :rhs, src_field = :f, base_field = :f0,
+                qm_override = qm_s, cell_type_imf = ct_imf,
+            )
+            _copy_patch_blocks!(ps, sh.tail_blocks, :f, :rhs)
+        end
+    end
+    _recompute_all_moments!(sim)
+    _refresh_ohm!(sim)
+    _sync_amr_levels!(sim)
+
+    # 3a. Tail second Heun predictor into rhs[tail] (rhs[core] still holds fc!)
+    _exchange_all_vlasov_ghosts!(sim)
+    for s in 1:n_sp
+        pl = ms === nothing ? sim.phase : ms.phases[s]
+        qm_s = ms === nothing ? nothing : ms.species[s].qm
+        for lev in 0:(nlev - 1)
+            ps = pl[lev + 1]
+            sh = shells_by[s][lev + 1]
+            ct_imf = sim.obstacle_masks === nothing ? nothing : sim.obstacle_masks[lev + 1]
+            vlasov_stage_update_subset!(
+                ps, sim.fields, sim.basis_x, sim.basis_v, grid,
+                0.0, 1.0, h, sh.tail_blocks;
+                dest_field = :rhs, src_field = :f, base_field = :f,
+                qm_override = qm_s, cell_type_imf = ct_imf,
+            )
+            # Swap f <-> rhs so f holds (tail_pred_2, fc) and rhs holds (tail(t+h), core_mid)
+            _swap_patch_f_rhs!(ps)
+        end
+    end
+    _recompute_all_moments!(sim)
+    _refresh_ohm!(sim)
+    _sync_amr_levels!(sim)
+
+    # 3b. Tail second Heun corrector into rhs[tail] using base=:rhs, src=:f
+    _exchange_all_vlasov_ghosts!(sim)
+    for s in 1:n_sp
+        pl = ms === nothing ? sim.phase : ms.phases[s]
+        qm_s = ms === nothing ? nothing : ms.species[s].qm
+        for lev in 0:(nlev - 1)
+            ps = pl[lev + 1]
+            sh = shells_by[s][lev + 1]
+            ct_imf = sim.obstacle_masks === nothing ? nothing : sim.obstacle_masks[lev + 1]
+            vlasov_stage_update_subset!(
+                ps, sim.fields, sim.basis_x, sim.basis_v, grid,
+                0.5, 0.5, 0.5 * h, sh.tail_blocks;
+                dest_field = :rhs, src_field = :f, base_field = :rhs,
+                qm_override = qm_s, cell_type_imf = ct_imf,
+            )
+            # Copy fc (in f[core]) into rhs[core], then swap f <-> rhs so f holds (tail(t+dt), fc)
+            _copy_patch_blocks!(ps, sh.core_blocks, :rhs, :f)
+            _swap_patch_f_rhs!(ps)
+        end
+    end
+    _recompute_all_moments!(sim)
+    _refresh_ohm!(sim)
+    _sync_amr_levels!(sim)
+
+    # 4. Core corrector seeing final tail(t+dt)
+    _exchange_all_vlasov_ghosts!(sim)
+    for s in 1:n_sp
+        pl = ms === nothing ? sim.phase : ms.phases[s]
+        qm_s = ms === nothing ? nothing : ms.species[s].qm
+        for lev in 0:(nlev - 1)
+            ps = pl[lev + 1]
+            sh = shells_by[s][lev + 1]
+            ct_imf = sim.obstacle_masks === nothing ? nothing : sim.obstacle_masks[lev + 1]
+            vlasov_stage_update_subset!(
+                ps, sim.fields, sim.basis_x, sim.basis_v, grid,
+                0.5, 0.5, 0.5 * dt_f, sh.core_blocks;
+                dest_field = :rhs, src_field = :f, base_field = :f0,
+                qm_override = qm_s, cell_type_imf = ct_imf,
+            )
+            _copy_patch_blocks!(ps, sh.core_blocks, :f, :rhs)
+            sim.use_limiter && apply_limiter!(ps, sim.basis_x, sim.basis_v, grid; mode = sim.limiter_mode)
+        end
+    end
+
+    _recompute_all_moments!(sim)
+    _refresh_ohm!(sim)
+    _sync_amr_levels!(sim)
     _advance_fields_half!(sim, 0.5 * dt_f, n_half)
+    if sim.bcs !== nothing
+        for lev in 0:(nlev - 1)
+            apply_domain_boundaries_fields!(sim.fields, grid, sim.bcs, lev)
+        end
+    end
+    _sync_amr_levels!(sim)
     return nothing
 end
 
 # ------------------------------------------------------------------------------
-# 3. IMEX-ARK2 Stepper (:imex_ark2, ARS(2,2,2))
+# 3. Per-Node Decoupled IMEX-ARK2 Stepper (:imex_ark2, ARS(2,2,2))
 # ------------------------------------------------------------------------------
 
-"""
-    imex_ark2_hybrid_step!(sim, dt; rtol=1e-7)
-
-2nd-order L-stable ARS(2,2,2) IMEX-ARK hybrid stepper:
-- Explicit spatial advection (`-v · ∇_x f`)
-- Implicit velocity-space Lorentz acceleration (`-a · ∇_v f`) solved matrix-free
-  per patch via `Krylov.gmres`, alleviating stiff gyro-frequency CFL limits.
-"""
-function imex_ark2_hybrid_step!(sim, dt::Real; rtol::Real = 1.0e-7)
-    dt_f = Float64(dt)
-    grid = sim.grid
-    nlev = n_levels(grid)
-    n_sub = sim.n_subcycles > 0 ? sim.n_subcycles : compute_faraday_nsub(sim, dt_f)
-    n_half = max(1, cld(n_sub, 2))
-    γ = 1.0 - 1.0 / sqrt(2.0)
-
-    _advance_fields_half!(sim, 0.5 * dt_f, n_half)
-
-    # Evaluate explicit spatial-only RHS (setting qm_override = 0.0!) and implicit velocity-only RHS
-    for lev in 0:(nlev - 1)
-        ps = sim.phase[lev + 1]
-        _copy_patch_f_to_f0!(ps)
-        _exchange_all_vlasov_ghosts!(sim)
-
-        # Explicit spatial advection Euler predictor: f_exp = f^n + dt * L_x(f^n)
-        vlasov_stage_update!(ps, sim.fields, sim.basis_x, sim.basis_v, grid, 0.0, 1.0, dt_f; dest_field = :rhs, src_field = :f, base_field = :f0, qm_override = 0.0)
-
-        # Solve (I - γ dt L_v) f_next = f_exp via matrix-free GMRES (2-stage ARS(2,2,2) / implicit-velocity solve)
-        _solve_implicit_velocity_level!(ps, sim.fields, sim.basis_x, sim.basis_v, grid, γ * dt_f; rtol = rtol)
-        # Second explicit spatial correction + implicit velocity stage
-        _exchange_all_vlasov_ghosts!(sim)
-        vlasov_stage_update!(ps, sim.fields, sim.basis_x, sim.basis_v, grid, 0.5, 0.5, 0.5 * dt_f; dest_field = :rhs, src_field = :f, base_field = :f0, qm_override = 0.0)
-        _solve_implicit_velocity_level!(ps, sim.fields, sim.basis_x, sim.basis_v, grid, (1.0 - γ) * dt_f; rtol = rtol)
-
-        sim.use_limiter && apply_limiter!(ps, sim.basis_x, sim.basis_v, grid; mode = sim.limiter_mode)
-        compute_moments!(sim.fields, ps, sim.basis_v, grid; n_floor = sim.n_floor)
-    end
-
-    _advance_fields_half!(sim, 0.5 * dt_f, n_half)
-    return nothing
+"Implicit-Explicit Additive Runge–Kutta Butcher tableau."
+struct ARKTableau{FT, S, S2}
+    s::Int
+    order::Int
+    A_exp::SMatrix{S, S, FT, S2}
+    b_exp::SVector{S, FT}
+    c_exp::SVector{S, FT}
+    A_imp::SMatrix{S, S, FT, S2}
+    b_imp::SVector{S, FT}
+    c_imp::SVector{S, FT}
+    stiffly_accurate::Bool
 end
 
-function _solve_implicit_velocity_level!(
+function ARKTableau{FT}(
+        s::Integer,
+        order::Integer,
+        A_exp::AbstractMatrix,
+        b_exp::AbstractVector,
+        c_exp::AbstractVector,
+        A_imp::AbstractMatrix,
+        b_imp::AbstractVector,
+        c_imp::AbstractVector,
+        stiffly_accurate::Bool,
+    ) where {FT}
+    S = Int(s)
+    return ARKTableau{FT, S, S * S}(
+        S, Int(order),
+        SMatrix{S, S, FT, S * S}(A_exp), SVector{S, FT}(b_exp), SVector{S, FT}(c_exp),
+        SMatrix{S, S, FT, S * S}(A_imp), SVector{S, FT}(b_imp), SVector{S, FT}(c_imp),
+        stiffly_accurate,
+    )
+end
+
+"""
+    ars222(; FT=Float64)
+
+Ascher–Ruuth–Spiteri 2nd-order 3-stage stiffly accurate L-stable IMEX-ARK scheme (`ARS(2,2,2)`).
+"""
+function ars222(; FT::Type = Float64)
+    γ = FT(1.0 - 1.0 / sqrt(2.0))
+    δ = FT(1.0 - 1.0 / (2.0 * γ))
+    z = zero(FT)
+    o = one(FT)
+    A_exp = SMatrix{3, 3, FT, 9}(z, γ, δ, z, z, o - δ, z, z, z)
+    b_exp = SVector{3, FT}(δ, o - δ, z)
+    c_exp = SVector{3, FT}(z, γ, o)
+    A_imp = SMatrix{3, 3, FT, 9}(z, z, z, z, γ, o - γ, z, z, γ)
+    b_imp = SVector{3, FT}(z, o - γ, γ)
+    c_imp = SVector{3, FT}(z, γ, o)
+    return ARKTableau{FT, 3, 9}(3, 2, A_exp, b_exp, c_exp, A_imp, b_imp, c_imp, true)
+end
+
+"""
+    ars443(; FT=Float64)
+
+Ascher–Ruuth–Spiteri 3rd-order 4-stage stiffly accurate L-stable IMEX-ARK scheme (`ARS(3,4,3)`).
+"""
+function ars443(; FT::Type = Float64)
+    γ = FT(0.435866521508458999416019)
+    b1 = FT(-1.5 * γ^2 + 4.0 * γ - 0.25)
+    b2 = FT(1.5 * γ^2 - 5.0 * γ + 1.25)
+    b3 = γ
+    z = zero(FT)
+    half_mg = FT(0.5) * (one(FT) - γ)
+    A_exp = SMatrix{4, 4, FT, 16}(z, γ, half_mg, z, z, z, half_mg, b1, z, z, z, b2, z, z, z, z)
+    b_exp = SVector{4, FT}(z, b1, b2, z)
+    A_imp = SMatrix{4, 4, FT, 16}(z, z, z, z, z, γ, one(FT) - FT(2) * γ, b1, z, z, γ, b2, z, z, z, b3)
+    b_imp = SVector{4, FT}(z, b1, b2, b3)
+    c_exp = SVector{4, FT}(ntuple(i -> sum(A_exp[i, j] for j in 1:4), 4))
+    c_imp = SVector{4, FT}(ntuple(i -> sum(A_imp[i, j] for j in 1:4), 4))
+    return ARKTableau{FT, 4, 16}(4, 3, A_exp, b_exp, c_exp, A_imp, b_imp, c_imp, true)
+end
+
+"""
+    IMEXWorkspace{FT}
+
+Reusable per-patch stage registers, per-cell `(Pv^3 × Pv^3)` LAPACK block-LU buffers,
+and Krylov GMRES workspaces for `imex_ark2_hybrid_step!`.
+"""
+mutable struct IMEXWorkspace{FT <: AbstractFloat}
+    const stages::Dict{NTuple{3, Int}, NTuple{5, Array{FT, 5}}}  # (s, lev, gid) => (f_n, f_star, f_stage, k1_exp, k2_exp)
+    lu_mats::Array{FT, 3}
+    lu_ipiv::Matrix{LinearAlgebra.BlasInt}
+    const b_rhs::Vector{FT}
+    const x_sol::Vector{FT}
+    blk_local::Vector{Int}
+    nbr_local::Matrix{Int}
+    const cell_bufs::Dict{Int, NTuple{3, Array{FT, 4}}}  # n_blk => (x_cell, y_cell, rhs_cell)
+    const gmres_ws::Dict{Int, Any}
+    const gmres_rhs::Dict{Int, Vector{FT}}
+    const krylov_memory::Int
+end
+
+function create_imex_workspace(sim; krylov_memory::Int = 20)
+    FT = eltype(sim.phase[1].patches[first(keys(sim.phase[1].patches))].f)
+    Pv = sim.grid.Pv
+    P3 = Pv * Pv * Pv
+    Nv_max = sim.grid.Nv[1] * sim.grid.Nv[2] * sim.grid.Nv[3]
+    stages = Dict{NTuple{3, Int}, NTuple{5, Array{FT, 5}}}()
+    ms = sim.multispecies
+    n_sp = ms === nothing ? 1 : length(ms.species)
+    nlev = n_levels(sim.grid)
+    max_act = 1
+    for s in 1:n_sp
+        pl = ms === nothing ? sim.phase : ms.phases[s]
+        for lev in 0:(nlev - 1), (gid, patch) in pl[lev + 1].patches
+            max_act = max(max_act, size(patch.f, 5))
+            stages[(s, lev, gid)] = (
+                similar(patch.f), similar(patch.f), similar(patch.f), similar(patch.f), similar(patch.f),
+            )
+        end
+    end
+    return IMEXWorkspace{FT}(
+        stages,
+        zeros(FT, P3, P3, Nv_max),
+        zeros(LinearAlgebra.BlasInt, P3, Nv_max),
+        zeros(FT, P3),
+        zeros(FT, P3),
+        zeros(Int, max_act),
+        zeros(Int, 6, Nv_max),
+        Dict{Int, NTuple{3, Array{FT, 4}}}(),
+        Dict{Int, Any}(),
+        Dict{Int, Vector{FT}}(),
+        krylov_memory,
+    )
+end
+
+function _ensure_imex_stage_bufs!(ws::IMEXWorkspace{FT}, s::Int, lev::Int, gid::Int, patch::PhasePatch{ND, FT}) where {ND, FT}
+    key = (s, lev, gid)
+    bufs = get(ws.stages, key, nothing)
+    if bufs === nothing || size(bufs[1]) != size(patch.f)
+        bufs = (similar(patch.f), similar(patch.f), similar(patch.f), similar(patch.f), similar(patch.f))
+        ws.stages[key] = bufs
+    end
+    if length(ws.blk_local) < size(patch.f, 5)
+        ws.blk_local = zeros(Int, size(patch.f, 5))
+    end
+    return bufs
+end
+
+function _ensure_imex_cell_slots!(ws::IMEXWorkspace{FT}, Pv::Int, n_blk::Int) where {FT}
+    P3 = Pv * Pv * Pv
+    if size(ws.lu_mats, 3) < n_blk
+        ws.lu_mats = zeros(FT, P3, P3, n_blk)
+        ws.lu_ipiv = zeros(LinearAlgebra.BlasInt, P3, n_blk)
+        ws.nbr_local = zeros(Int, 6, n_blk)
+    end
+    cb = get(ws.cell_bufs, n_blk, nothing)
+    if cb === nothing
+        cb = (
+            zeros(FT, Pv, Pv, Pv, n_blk),
+            zeros(FT, Pv, Pv, Pv, n_blk),
+            zeros(FT, Pv, Pv, Pv, n_blk),
+        )
+        ws.cell_bufs[n_blk] = cb
+    end
+    return cb
+end
+
+@inline function _imex_acc(qm::FT, ex::FT, ey::FT, ez::FT, bx::FT, by::FT, bz::FT, vx::FT, vy::FT, vz::FT) where {FT}
+    return (
+        qm * (ex + vy * bz - vz * by),
+        qm * (ey + vz * bx - vx * bz),
+        qm * (ez + vx * by - vy * bx),
+    )
+end
+
+@inline function _imex_local_matrix!(
+        A::AbstractMatrix{FT},
+        basis_v::GLLBasis{Pv, FT},
+        grid::DGGrid,
+        ivx::Int32, ivy::Int32, ivz::Int32,
+        qm::FT,
+        ex::FT, ey::FT, ez::FT, bx::FT, by::FT, bz::FT,
+        c_dt::FT,
+    ) where {Pv, FT}
+    Dw = basis_v.D_weak
+    winv = basis_v.w_inv
+    ξ = basis_v.ξ
+    half = FT(0.5)
+    Pv2 = Pv * Pv
+    s2_vx = c_dt * FT(2) * FT(grid.dv_inv[1])
+    s2_vy = c_dt * FT(2) * FT(grid.dv_inv[2])
+    s2_vz = c_dt * FT(2) * FT(grid.dv_inv[3])
+    vmin = (FT(grid.vmin[1]), FT(grid.vmin[2]), FT(grid.vmin[3]))
+    dv = (FT(grid.dv[1]), FT(grid.dv[2]), FT(grid.dv[3]))
+
+    fill!(A, zero(FT))
+    @inbounds for i in 1:size(A, 1)
+        A[i, i] = one(FT)
+    end
+    @inbounds for δ in 1:Pv, γ in 1:Pv, β in 1:Pv
+        row = β + Pv * (γ - 1) + Pv2 * (δ - 1)
+        vx = vmin[1] + dv[1] * (FT(ivx - 1) + (ξ[β] + one(FT)) * half)
+        vy = vmin[2] + dv[2] * (FT(ivy - 1) + (ξ[γ] + one(FT)) * half)
+        vz = vmin[3] + dv[3] * (FT(ivz - 1) + (ξ[δ] + one(FT)) * half)
+        ax, ay, az = _imex_acc(qm, ex, ey, ez, bx, by, bz, vx, vy, vz)
+
+        c_ax = s2_vx * ax; c_ay = s2_vy * ay; c_az = s2_vz * az
+        base_y = Pv * (γ - 1) + Pv2 * (δ - 1)
+        for m in 1:Pv
+            A[row, m + base_y] += c_ax * Dw[β, m]
+        end
+        base_z = β + Pv2 * (δ - 1)
+        for m in 1:Pv
+            A[row, base_z + Pv * (m - 1)] += c_ay * Dw[γ, m]
+        end
+        base_xy = β + Pv * (γ - 1)
+        for m in 1:Pv
+            A[row, base_xy + Pv2 * (m - 1)] += c_az * Dw[δ, m]
+        end
+
+        if β == Pv && ax > zero(FT)
+            A[row, row] += c_ax * winv[Pv]
+        elseif β == 1 && ax < zero(FT)
+            A[row, row] -= c_ax * winv[1]
+        end
+        if γ == Pv && ay > zero(FT)
+            A[row, row] += c_ay * winv[Pv]
+        elseif γ == 1 && ay < zero(FT)
+            A[row, row] -= c_ay * winv[1]
+        end
+        if δ == Pv && az > zero(FT)
+            A[row, row] += c_az * winv[Pv]
+        elseif δ == 1 && az < zero(FT)
+            A[row, row] -= c_az * winv[1]
+        end
+    end
+    return A
+end
+
+function _imex_bgs_sweep_cell!(
+        y_cell::Array{FT, 4},
+        x_cell::Array{FT, 4},
+        rhs_cell::Union{Nothing, Array{FT, 4}},
+        lu_mats::Array{FT, 3},
+        lu_ipiv::Matrix{LinearAlgebra.BlasInt},
+        b_rhs::Vector{FT},
+        x_sol::Vector{FT},
+        nbr_local::Matrix{Int},
+        coords::Matrix{Int32},
+        cblocks::Vector{Int},
+        b_start::Int,
+        n_blk::Int,
+        basis_v::GLLBasis{Pv, FT},
+        grid::DGGrid,
+        qm::FT,
+        ex::FT, ey::FT, ez::FT, bx::FT, by::FT, bz::FT,
+        c_dt::FT,
+    )::FT where {Pv, FT <: LinearAlgebra.BlasReal}
+    winv = basis_v.w_inv
+    ξ = basis_v.ξ
+    half = FT(0.5)
+    Pv2 = Pv * Pv
+    vmin = (FT(grid.vmin[1]), FT(grid.vmin[2]), FT(grid.vmin[3]))
+    dv = (FT(grid.dv[1]), FT(grid.dv[2]), FT(grid.dv[3]))
+    s2_vx = c_dt * FT(2) * FT(grid.dv_inv[1])
+    s2_vy = c_dt * FT(2) * FT(grid.dv_inv[2])
+    s2_vz = c_dt * FT(2) * FT(grid.dv_inv[3])
+    change = zero(FT)
+
+    @inbounds for k in 1:n_blk
+        b = cblocks[b_start + k - 1]
+        ivx, ivy, ivz = coords[4, b], coords[5, b], coords[6, b]
+        nb_px = nbr_local[1, k]; nb_mx = nbr_local[2, k]
+        nb_py = nbr_local[3, k]; nb_my = nbr_local[4, k]
+        nb_pz = nbr_local[5, k]; nb_mz = nbr_local[6, k]
+
+        for δ in 1:Pv
+            vz = vmin[3] + dv[3] * (FT(ivz - 1) + (ξ[δ] + one(FT)) * half)
+            for γ in 1:Pv
+                vy = vmin[2] + dv[2] * (FT(ivy - 1) + (ξ[γ] + one(FT)) * half)
+                ax = _imex_acc(qm, ex, ey, ez, bx, by, bz, zero(FT), vy, vz)[1]
+                for β in 1:Pv
+                    row = β + Pv * (γ - 1) + Pv2 * (δ - 1)
+                    val = rhs_cell === nothing ? zero(FT) : rhs_cell[β, γ, δ, k]
+                    vx = vmin[1] + dv[1] * (FT(ivx - 1) + (ξ[β] + one(FT)) * half)
+                    _, ay, az = _imex_acc(qm, ex, ey, ez, bx, by, bz, vx, vy, vz)
+
+                    if β == Pv && ax < zero(FT) && nb_px > 0
+                        val -= s2_vx * ax * x_cell[1, γ, δ, nb_px] * winv[Pv]
+                    elseif β == 1 && ax > zero(FT) && nb_mx > 0
+                        val += s2_vx * ax * x_cell[Pv, γ, δ, nb_mx] * winv[1]
+                    end
+                    if γ == Pv && ay < zero(FT) && nb_py > 0
+                        val -= s2_vy * ay * x_cell[β, 1, δ, nb_py] * winv[Pv]
+                    elseif γ == 1 && ay > zero(FT) && nb_my > 0
+                        val += s2_vy * ay * x_cell[β, Pv, δ, nb_my] * winv[1]
+                    end
+                    if δ == Pv && az < zero(FT) && nb_pz > 0
+                        val -= s2_vz * az * x_cell[β, γ, 1, nb_pz] * winv[Pv]
+                    elseif δ == 1 && az > zero(FT) && nb_mz > 0
+                        val += s2_vz * az * x_cell[β, γ, Pv, nb_mz] * winv[1]
+                    end
+                    b_rhs[row] = val
+                end
+            end
+        end
+
+        copyto!(x_sol, b_rhs)
+        LAPACK.getrs!('N', @view(lu_mats[:, :, k]), @view(lu_ipiv[:, k]), x_sol)
+
+        for δ in 1:Pv, γ in 1:Pv, β in 1:Pv
+            xv = x_sol[β + Pv * (γ - 1) + Pv2 * (δ - 1)]
+            change = max(change, abs(xv - x_cell[β, γ, δ, k]))
+            y_cell[β, γ, δ, k] = xv
+        end
+    end
+    return change
+end
+
+struct _ImexCellBgsOp{FT <: LinearAlgebra.BlasReal, Pv}
+    y_cell::Array{FT, 4}
+    x_cell::Array{FT, 4}
+    lu_mats::Array{FT, 3}
+    lu_ipiv::Matrix{LinearAlgebra.BlasInt}
+    b_rhs::Vector{FT}
+    x_sol::Vector{FT}
+    nbr_local::Matrix{Int}
+    coords::Matrix{Int32}
+    cblocks::Vector{Int}
+    b_start::Int
+    n_blk::Int
+    basis_v::GLLBasis{Pv, FT}
+    grid::DGGrid
+    qm::FT
+    ex::FT
+    ey::FT
+    ez::FT
+    bx::FT
+    by::FT
+    bz::FT
+    c_dt::FT
+    n::Int
+end
+Base.size(op::_ImexCellBgsOp) = (op.n, op.n)
+Base.size(op::_ImexCellBgsOp, d::Integer) = d <= 2 ? op.n : 1
+Base.eltype(::_ImexCellBgsOp{FT}) where {FT} = FT
+
+function LinearAlgebra.mul!(y::AbstractVector{FT}, op::_ImexCellBgsOp{FT}, x::AbstractVector{FT}) where {FT}
+    copyto!(op.x_cell, x)
+    _imex_bgs_sweep_cell!(
+        op.y_cell, op.x_cell, nothing, op.lu_mats, op.lu_ipiv, op.b_rhs, op.x_sol,
+        op.nbr_local, op.coords, op.cblocks, op.b_start, op.n_blk,
+        op.basis_v, op.grid, op.qm, op.ex, op.ey, op.ez, op.bx, op.by, op.bz, op.c_dt,
+    )
+    copyto!(y, op.y_cell)
+    @inbounds for i in 1:op.n
+        y[i] = x[i] - y[i]
+    end
+    return y
+end
+
+function _run_imex_cell_gmres!(
+        gws::Krylov.GmresWorkspace{FT, FT, Vector{FT}},
+        op::_ImexCellBgsOp{FT},
+        grhs::Vector{FT},
+        atol_ft::FT,
+        rtol_ft::FT,
+        itmax::Int,
+    ) where {FT}
+    Krylov.gmres!(gws, op, grhs; atol = atol_ft, rtol = rtol_ft, itmax = itmax)
+    return gws.x
+end
+
+function _solve_imex_velocity_level!(
+        f_stage_map::Dict{Int, Array{FT, 5}},
+        f_star_map::Dict{Int, Array{FT, 5}},
         ps::PhaseSpaceLevel{ND, FT},
         fields::DGHybridFields{ND},
-        basis_x::GLLBasis{P, FT},
         basis_v::GLLBasis{Pv, FT},
         grid::DGGrid{ND},
-        alpha_dt::Float64;
-        rtol::Real = 1.0e-7,
-    ) where {ND, FT, P, Pv}
+        c_dt::FT,
+        qm::FT,
+        ws::IMEXWorkspace{FT},
+        solver::Symbol,
+        rtol::Float64,
+        itmax::Int,
+        n_sweeps::Int,
+        sweep_tol::Float64,
+    ) where {ND, FT <: LinearAlgebra.BlasReal, Pv}
     L = ps.lev + 1
-    inv_dx_zero = (0.0, 0.0, 0.0)
-    vmin = SVector{3, FT}(grid.vmin); dv = SVector{3, FT}(grid.dv); dvinv = SVector{3, FT}(grid.dv_inv)
-    qm = FT(grid.qm)
+    nn = fields.n_nodes
+    Pv3 = Pv * Pv * Pv
     has_B0 = fields.has_B0
+    v_off = 2 * ND
+    rtol_ft = FT(rtol)
+    atol_ft = zero(FT)
 
-    AMReX.each_fab(fields.Ex[L]) do mfi, vbx, ex_arr
+    AMReX.each_fab(fields.Ex[L]) do mfi, _, ex_arr
         gid = Int(AMReX.index(mfi))
         patch = ps.patches[gid]
         n_act = patch.n_active
@@ -393,35 +882,434 @@ function _solve_implicit_velocity_level!(
         b0y = has_B0 ? AMReX.array4(fields.B0y[L], mfi) : by_arr
         b0z = has_B0 ? AMReX.array4(fields.B0z[L], mfi) : bz_arr
 
-        stride = length(patch.f) ÷ size(patch.f, 5)
-        n_tot = stride * n_act
-        rhs_v = Float64.(vec(@view patch.rhs[:, :, :, :, 1:n_act]))
-        f_trial = zeros(FT, size(patch.f)...)
-        f_out = zeros(FT, size(patch.f)...)
+        f_st = f_stage_map[gid]
+        f_sr = f_star_map[gid]
+        coords = patch.block_coords
+        nbrs = patch.neighbors
+        offsets = patch.cell_offsets
+        cblocks = patch.cell_blocks
+        n_cells = length(patch.rx) * length(patch.ry) * length(patch.rz)
 
-        function matvec!(y, x)
-            @inbounds for i in 1:n_tot
-                f_trial[i] = FT(x[i])
-            end
-            # Evaluate (I - alpha_dt * L_v) x using inv_dx = 0 (spatial terms disabled)
-            _vlasov_patch_stage!(
-                f_out, f_trial, f_trial, zero(FT), one(FT), FT(-alpha_dt),
-                ex_arr, ey_arr, ez_arr, bx_arr, by_arr, bz_arr,
-                patch, basis_x, basis_v, inv_dx_zero, vmin, dv, dvinv, qm,
-                Val(ND), Val(P), Val(Pv), nothing,
-                b0x, b0y, b0z, has_B0,
-            )
-            @inbounds for i in 1:n_tot
-                y[i] = Float64(f_out[i])
-            end
-            return y
-        end
+        @inbounds for ic in 1:n_cells
+            b_start = offsets[ic]
+            b_end = offsets[ic + 1] - 1
+            b_start > b_end && continue
+            n_blk = b_end - b_start + 1
+            n_dof = Pv3 * n_blk
 
-        op = _MatrixFreeOp(n_tot, matvec!)
-        sol, _ = Krylov.gmres(op, rhs_v; rtol = rtol, atol = 1.0e-12, itmax = 60)
-        @inbounds for i in 1:n_tot
-            patch.f[i] = FT(sol[i])
+            x_cell, y_cell, rhs_cell = _ensure_imex_cell_slots!(ws, Pv, n_blk)
+            b0 = cblocks[b_start]
+            ci, cj, ck = Int(coords[1, b0]), Int(coords[2, b0]), Int(coords[3, b0])
+
+            for k in 1:n_blk
+                ws.blk_local[cblocks[b_start + k - 1]] = k
+            end
+            for k in 1:n_blk
+                b = cblocks[b_start + k - 1]
+                for d in 1:6
+                    nb = Int(nbrs[v_off + d, b])
+                    ws.nbr_local[d, k] = nb > 0 ? ws.blk_local[nb] : 0
+                end
+            end
+
+            gws = nothing
+            grhs = nothing
+            if solver === :gmres
+                gws = get(ws.gmres_ws, n_dof, nothing)
+                if gws === nothing
+                    gws = Krylov.GmresWorkspace(n_dof, n_dof, Vector{FT}; memory = ws.krylov_memory)
+                    ws.gmres_ws[n_dof] = gws
+                end
+                grhs = get(ws.gmres_rhs, n_dof, nothing)
+                if grhs === nothing
+                    grhs = zeros(FT, n_dof)
+                    ws.gmres_rhs[n_dof] = grhs
+                end
+            end
+
+            for sp in 1:nn
+                ex = FT(ex_arr[ci, cj, ck, sp]); ey = FT(ey_arr[ci, cj, ck, sp]); ez = FT(ez_arr[ci, cj, ck, sp])
+                bx = FT(bx_arr[ci, cj, ck, sp]) + (has_B0 ? FT(b0x[ci, cj, ck, sp]) : zero(FT))
+                by = FT(by_arr[ci, cj, ck, sp]) + (has_B0 ? FT(b0y[ci, cj, ck, sp]) : zero(FT))
+                bz = FT(bz_arr[ci, cj, ck, sp]) + (has_B0 ? FT(b0z[ci, cj, ck, sp]) : zero(FT))
+
+                max_rhs = floatmin(FT)
+                for k in 1:n_blk
+                    b = cblocks[b_start + k - 1]
+                    for δ in 1:Pv, γ in 1:Pv, β in 1:Pv
+                        val = f_sr[β, γ, δ, sp, b]
+                        rhs_cell[β, γ, δ, k] = val
+                        max_rhs = max(max_rhs, abs(val))
+                    end
+                    A_v = @view ws.lu_mats[:, :, k]
+                    _imex_local_matrix!(A_v, basis_v, grid, coords[4, b], coords[5, b], coords[6, b], qm, ex, ey, ez, bx, by, bz, c_dt)
+                    LAPACK.getrf!(A_v, @view(ws.lu_ipiv[:, k]))
+                end
+
+                if solver === :gmres
+                    fill!(x_cell, zero(FT))
+                    _imex_bgs_sweep_cell!(
+                        y_cell, x_cell, rhs_cell, ws.lu_mats, ws.lu_ipiv, ws.b_rhs, ws.x_sol,
+                        ws.nbr_local, coords, cblocks, b_start, n_blk,
+                        basis_v, grid, qm, ex, ey, ez, bx, by, bz, c_dt,
+                    )
+                    copyto!(grhs, y_cell)
+                    op = _ImexCellBgsOp{FT, Pv}(
+                        y_cell, x_cell, ws.lu_mats, ws.lu_ipiv, ws.b_rhs, ws.x_sol,
+                        ws.nbr_local, coords, cblocks, b_start, n_blk,
+                        basis_v, grid, qm, ex, ey, ez, bx, by, bz, c_dt, n_dof,
+                    )
+                    sol = _run_imex_cell_gmres!(gws, op, grhs, atol_ft, rtol_ft, itmax)
+                    copyto!(x_cell, sol)
+                else
+                    copyto!(x_cell, rhs_cell)
+                    tol = FT(sweep_tol) * max_rhs
+                    for _ in 1:n_sweeps
+                        chg = _imex_bgs_sweep_cell!(
+                            x_cell, x_cell, rhs_cell, ws.lu_mats, ws.lu_ipiv, ws.b_rhs, ws.x_sol,
+                            ws.nbr_local, coords, cblocks, b_start, n_blk,
+                            basis_v, grid, qm, ex, ey, ez, bx, by, bz, c_dt,
+                        )
+                        chg <= tol && break
+                    end
+                end
+
+                for k in 1:n_blk
+                    b = cblocks[b_start + k - 1]
+                    for δ in 1:Pv, γ in 1:Pv, β in 1:Pv
+                        f_st[β, γ, δ, sp, b] = x_cell[β, γ, δ, k]
+                    end
+                end
+            end
+
+            for k in 1:n_blk
+                ws.blk_local[cblocks[b_start + k - 1]] = 0
+            end
         end
     end
+    return nothing
+end
+
+function _imex_copy_patch_arrs!(dst_map::Dict{Int, Array{FT, 5}}, src_sym::Symbol, ps::PhaseSpaceLevel{ND, FT}) where {ND, FT}
+    for (gid, patch) in ps.patches
+        src = _patch_buf(patch, src_sym)
+        dst = dst_map[gid]
+        n_tot = (length(src) ÷ size(src, 5)) * patch.n_active
+        n_tot > 0 && copyto!(dst, 1, src, 1, n_tot)
+    end
+    return nothing
+end
+
+function _imex_copy_to_patch!(ps::PhaseSpaceLevel{ND, FT}, dst_sym::Symbol, src_map::Dict{Int, Array{FT, 5}}) where {ND, FT}
+    for (gid, patch) in ps.patches
+        dst = _patch_buf(patch, dst_sym)
+        src = src_map[gid]
+        n_tot = (length(dst) ÷ size(dst, 5)) * patch.n_active
+        n_tot > 0 && copyto!(dst, 1, src, 1, n_tot)
+    end
+    return nothing
+end
+
+function _imex_eval_lv_patch!(
+        k_imp::Array{FT, 5},
+        f_arr::Array{FT, 5},
+        patch::PhasePatch{ND, FT},
+        ex_arr, ey_arr, ez_arr, bx_arr, by_arr, bz_arr,
+        b0x, b0y, b0z, has_B0::Bool,
+        basis_v::GLLBasis{Pv, FT},
+        grid::DGGrid{ND},
+        qm::FT,
+    ) where {ND, FT, Pv}
+    n_act = patch.n_active
+    n_act == 0 && return nothing
+    coords = patch.block_coords
+    nbrs = patch.neighbors
+    v_off = 2 * ND
+    nn = size(f_arr, 4)
+    Dw = basis_v.D_weak
+    winv = basis_v.w_inv
+    ξ = basis_v.ξ
+    half = FT(0.5)
+    vmin = (FT(grid.vmin[1]), FT(grid.vmin[2]), FT(grid.vmin[3]))
+    dv = (FT(grid.dv[1]), FT(grid.dv[2]), FT(grid.dv[3]))
+    c_vx = FT(2) * FT(grid.dv_inv[1])
+    c_vy = FT(2) * FT(grid.dv_inv[2])
+    c_vz = FT(2) * FT(grid.dv_inv[3])
+
+    @inbounds for b in 1:n_act
+        ci, cj, ck = Int(coords[1, b]), Int(coords[2, b]), Int(coords[3, b])
+        ivx, ivy, ivz = coords[4, b], coords[5, b], coords[6, b]
+        nb_px = Int(nbrs[v_off + 1, b]); nb_mx = Int(nbrs[v_off + 2, b])
+        nb_py = Int(nbrs[v_off + 3, b]); nb_my = Int(nbrs[v_off + 4, b])
+        nb_pz = Int(nbrs[v_off + 5, b]); nb_mz = Int(nbrs[v_off + 6, b])
+
+        for sp in 1:nn
+            ex = FT(ex_arr[ci, cj, ck, sp]); ey = FT(ey_arr[ci, cj, ck, sp]); ez = FT(ez_arr[ci, cj, ck, sp])
+            bx = FT(bx_arr[ci, cj, ck, sp]) + (has_B0 ? FT(b0x[ci, cj, ck, sp]) : zero(FT))
+            by = FT(by_arr[ci, cj, ck, sp]) + (has_B0 ? FT(b0y[ci, cj, ck, sp]) : zero(FT))
+            bz = FT(bz_arr[ci, cj, ck, sp]) + (has_B0 ? FT(b0z[ci, cj, ck, sp]) : zero(FT))
+
+            for δ in 1:Pv
+                vz = vmin[3] + dv[3] * (FT(ivz - 1) + (ξ[δ] + one(FT)) * half)
+                for γ in 1:Pv
+                    vy = vmin[2] + dv[2] * (FT(ivy - 1) + (ξ[γ] + one(FT)) * half)
+                    for β in 1:Pv
+                        vx = vmin[1] + dv[1] * (FT(ivx - 1) + (ξ[β] + one(FT)) * half)
+                        ax, ay, az = _imex_acc(qm, ex, ey, ez, bx, by, bz, vx, vy, vz)
+                        own = f_arr[β, γ, δ, sp, b]
+
+                        lvx = zero(FT); lvy = zero(FT); lvz = zero(FT)
+                        @muladd for m in 1:Pv
+                            lvx = lvx + Dw[β, m] * f_arr[m, γ, δ, sp, b]
+                            lvy = lvy + Dw[γ, m] * f_arr[β, m, δ, sp, b]
+                            lvz = lvz + Dw[δ, m] * f_arr[β, γ, m, sp, b]
+                        end
+                        lvx *= ax; lvy *= ay; lvz *= az
+
+                        if β == Pv
+                            nbr = nb_px == 0 ? zero(FT) : f_arr[1, γ, δ, sp, nb_px]
+                            lvx += (ax > zero(FT) ? ax * own : ax * nbr) * winv[Pv]
+                        elseif β == 1
+                            nbr = nb_mx == 0 ? zero(FT) : f_arr[Pv, γ, δ, sp, nb_mx]
+                            lvx -= (ax > zero(FT) ? ax * nbr : ax * own) * winv[1]
+                        end
+                        if γ == Pv
+                            nbr = nb_py == 0 ? zero(FT) : f_arr[β, 1, δ, sp, nb_py]
+                            lvy += (ay > zero(FT) ? ay * own : ay * nbr) * winv[Pv]
+                        elseif γ == 1
+                            nbr = nb_my == 0 ? zero(FT) : f_arr[β, Pv, δ, sp, nb_my]
+                            lvy -= (ay > zero(FT) ? ay * nbr : ay * own) * winv[1]
+                        end
+                        if δ == Pv
+                            nbr = nb_pz == 0 ? zero(FT) : f_arr[β, γ, 1, sp, nb_pz]
+                            lvz += (az > zero(FT) ? az * own : az * nbr) * winv[Pv]
+                        elseif δ == 1
+                            nbr = nb_mz == 0 ? zero(FT) : f_arr[β, γ, Pv, sp, nb_mz]
+                            lvz -= (az > zero(FT) ? az * nbr : az * own) * winv[1]
+                        end
+
+                        k_imp[β, γ, δ, sp, b] = -(c_vx * lvx + c_vy * lvy + c_vz * lvz)
+                    end
+                end
+            end
+        end
+    end
+    return nothing
+end
+
+function _imex_eval_lv_level!(
+        k_imp_map::Dict{Int, Array{FT, 5}},
+        f_src_map::Dict{Int, Array{FT, 5}},
+        ps::PhaseSpaceLevel{ND, FT},
+        fields::DGHybridFields{ND},
+        basis_v::GLLBasis{Pv, FT},
+        grid::DGGrid{ND},
+        qm::FT,
+    ) where {ND, FT, Pv}
+    L = ps.lev + 1
+    has_B0 = fields.has_B0
+    AMReX.each_fab(fields.Ex[L]) do mfi, _, ex_arr
+        gid = Int(AMReX.index(mfi))
+        patch = ps.patches[gid]
+        patch.n_active == 0 && return
+        _imex_eval_lv_patch!(
+            k_imp_map[gid], f_src_map[gid], patch,
+            ex_arr, AMReX.array4(fields.Ey[L], mfi), AMReX.array4(fields.Ez[L], mfi),
+            AMReX.array4(fields.Bx[L], mfi), AMReX.array4(fields.By[L], mfi), AMReX.array4(fields.Bz[L], mfi),
+            has_B0 ? AMReX.array4(fields.B0x[L], mfi) : ex_arr,
+            has_B0 ? AMReX.array4(fields.B0y[L], mfi) : ex_arr,
+            has_B0 ? AMReX.array4(fields.B0z[L], mfi) : ex_arr,
+            has_B0, basis_v, grid, qm,
+        )
+    end
+    return nothing
+end
+
+"""
+    imex_ark2_hybrid_step!(sim, dt; tableau=ars222(), solver=:gmres, rtol=1e-7, itmax=40, n_sweeps=20, sweep_tol=1e-10, ws=nothing)
+
+Stiffly accurate 2nd-order L-stable `ARS(2,2,2)` IMEX-ARK hybrid stepper:
+- Explicit spatial advection (`-v · ∇_x f`) evaluated with full patch/MPI face-trace exchange.
+- Implicit velocity-space Lorentz acceleration (`-a · ∇_v f`) decoupled per spatial node `(ic, sp)`
+  and solved via LAPACK `(Pv^3 × Pv^3)` block-LU preconditioned block-Gauss-Seidel GMRES (`:gmres`)
+  or pure block-Gauss-Seidel sweeps (`:gauss_seidel`), including split background `fields.B0`.
+- Predictor–corrector self-consistent electric field refresh at each implicit stage, Strang-coupled
+  to Faraday subcycling.
+"""
+function imex_ark2_hybrid_step!(
+        sim,
+        dt::Real;
+        tableau::ARKTableau = ars222(; FT = Float64),
+        solver::Symbol = :gmres,
+        rtol::Real = 1.0e-7,
+        itmax::Int = 40,
+        n_sweeps::Int = 20,
+        sweep_tol::Real = 1.0e-10,
+        ws::Union{Nothing, IMEXWorkspace} = nothing,
+    )
+    solver in (:gmres, :gauss_seidel) || throw(ArgumentError("solver must be :gmres or :gauss_seidel (got :$solver)"))
+    dt_f = Float64(dt)
+    grid = sim.grid
+    nlev = n_levels(grid)
+    n_sub = sim.n_subcycles > 0 ? sim.n_subcycles : compute_faraday_nsub(sim, dt_f)
+    n_half = max(1, cld(n_sub, 2))
+    ms = sim.multispecies
+    n_sp = ms === nothing ? 1 : length(ms.species)
+
+    first_patch = sim.phase[1].patches[first(keys(sim.phase[1].patches))]
+    FT = eltype(first_patch.f)
+    dt_ft = FT(dt_f)
+    γ = FT(tableau.A_imp[2, 2])
+    δ = FT(tableau.A_exp[3, 1])
+    ws_eff = ws === nothing ? create_imex_workspace(sim) : ws
+
+    _advance_fields_half!(sim, 0.5 * dt_f, n_half)
+    _sync_amr_levels!(sim)
+
+    # Map stage arrays per (s, lev, gid)
+    f_n_maps = [[Dict{Int, Array{FT, 5}}() for _ in 1:nlev] for _ in 1:n_sp]
+    f_star_maps = [[Dict{Int, Array{FT, 5}}() for _ in 1:nlev] for _ in 1:n_sp]
+    f_stage_maps = [[Dict{Int, Array{FT, 5}}() for _ in 1:nlev] for _ in 1:n_sp]
+    k1_exp_maps = [[Dict{Int, Array{FT, 5}}() for _ in 1:nlev] for _ in 1:n_sp]
+    k2_exp_maps = [[Dict{Int, Array{FT, 5}}() for _ in 1:nlev] for _ in 1:n_sp]
+
+    for s in 1:n_sp
+        pl = ms === nothing ? sim.phase : ms.phases[s]
+        for lev in 0:(nlev - 1), (gid, patch) in pl[lev + 1].patches
+            bufs = _ensure_imex_stage_bufs!(ws_eff, s, lev, gid, patch)
+            f_n_maps[s][lev + 1][gid] = bufs[1]
+            f_star_maps[s][lev + 1][gid] = bufs[2]
+            f_stage_maps[s][lev + 1][gid] = bufs[3]
+            k1_exp_maps[s][lev + 1][gid] = bufs[4]
+            k2_exp_maps[s][lev + 1][gid] = bufs[5]
+        end
+    end
+
+    # Stage 1: f_n = f^n, k1_exp = L_x(f^n)
+    _exchange_all_vlasov_ghosts!(sim)
+    for s in 1:n_sp
+        pl = ms === nothing ? sim.phase : ms.phases[s]
+        qm_s = FT(ms === nothing ? grid.qm : ms.species[s].qm)
+        for lev in 0:(nlev - 1)
+            L = lev + 1
+            ps = pl[L]
+            ct_imf = sim.obstacle_masks === nothing ? nothing : sim.obstacle_masks[L]
+            _imex_copy_patch_arrs!(f_n_maps[s][L], :f, ps)
+            vlasov_stage_update!(
+                ps, sim.fields, sim.basis_x, sim.basis_v, grid,
+                0.0, 0.0, 1.0; dest_field = :rhs, src_field = :f, base_field = :f,
+                qm_override = 0.0, cell_type_imf = ct_imf,
+            )
+            _imex_copy_patch_arrs!(k1_exp_maps[s][L], :rhs, ps)
+
+            # Stage 2 predictor: f* = f^n + γ dt k1_exp -> put into patch.f to refresh E
+            for (gid, patch) in ps.patches
+                n_tot = (length(patch.f) ÷ size(patch.f, 5)) * patch.n_active
+                fn = f_n_maps[s][L][gid]; fs_star = f_star_maps[s][L][gid]; k1 = k1_exp_maps[s][L][gid]
+                c_gdt = γ * dt_ft
+                @inbounds @muladd for i in 1:n_tot
+                    val = fn[i] + c_gdt * k1[i]
+                    fs_star[i] = val
+                    patch.f[i] = val
+                end
+            end
+        end
+    end
+
+    # Stage 2 implicit solve + predictor-corrector self-consistent E refresh
+    for pass in 1:2
+        _recompute_all_moments!(sim)
+        _refresh_ohm!(sim)
+        _sync_amr_levels!(sim)
+        for s in 1:n_sp
+            pl = ms === nothing ? sim.phase : ms.phases[s]
+            qm_s = FT(ms === nothing ? grid.qm : ms.species[s].qm)
+            for lev in 0:(nlev - 1)
+                L = lev + 1
+                ps = pl[L]
+                _solve_imex_velocity_level!(
+                    f_stage_maps[s][L], f_star_maps[s][L], ps, sim.fields, sim.basis_v, grid,
+                    γ * dt_ft, qm_s, ws_eff, solver, Float64(rtol), itmax, n_sweeps, Float64(sweep_tol),
+                )
+                _imex_copy_to_patch!(ps, :f, f_stage_maps[s][L])
+            end
+        end
+    end
+
+    # Evaluate k2_exp = L_x(f^(2)) and k2_imp = L_v(f^(2)) at consistent E^(2), B
+    _recompute_all_moments!(sim)
+    _refresh_ohm!(sim)
+    _sync_amr_levels!(sim)
+    _exchange_all_vlasov_ghosts!(sim)
+
+    for s in 1:n_sp
+        pl = ms === nothing ? sim.phase : ms.phases[s]
+        qm_s = FT(ms === nothing ? grid.qm : ms.species[s].qm)
+        for lev in 0:(nlev - 1)
+            L = lev + 1
+            ps = pl[L]
+            ct_imf = sim.obstacle_masks === nothing ? nothing : sim.obstacle_masks[L]
+            vlasov_stage_update!(
+                ps, sim.fields, sim.basis_x, sim.basis_v, grid,
+                0.0, 0.0, 1.0; dest_field = :rhs, src_field = :f, base_field = :f,
+                qm_override = 0.0, cell_type_imf = ct_imf,
+            )
+            _imex_copy_patch_arrs!(k2_exp_maps[s][L], :rhs, ps)
+
+            # Reuse f_star as temporary for k2_imp, then overwrite f_star with Stage 3 predictor!
+            _imex_eval_lv_level!(f_star_maps[s][L], f_stage_maps[s][L], ps, sim.fields, sim.basis_v, grid, qm_s)
+
+            w1 = dt_ft * δ
+            w2 = dt_ft * (one(FT) - δ)
+            w3 = dt_ft * (one(FT) - γ)
+            for (gid, patch) in ps.patches
+                n_tot = (length(patch.f) ÷ size(patch.f, 5)) * patch.n_active
+                fn = f_n_maps[s][L][gid]; fs_star = f_star_maps[s][L][gid]
+                k1 = k1_exp_maps[s][L][gid]; k2 = k2_exp_maps[s][L][gid]
+                @inbounds @muladd for i in 1:n_tot
+                    val = fn[i] + w1 * k1[i] + w2 * k2[i] + w3 * fs_star[i]
+                    fs_star[i] = val
+                    patch.f[i] = val
+                end
+            end
+        end
+    end
+
+    # Stage 3 implicit solve + predictor-corrector self-consistent E refresh
+    for pass in 1:2
+        _recompute_all_moments!(sim)
+        _refresh_ohm!(sim)
+        _sync_amr_levels!(sim)
+        for s in 1:n_sp
+            pl = ms === nothing ? sim.phase : ms.phases[s]
+            qm_s = FT(ms === nothing ? grid.qm : ms.species[s].qm)
+            for lev in 0:(nlev - 1)
+                L = lev + 1
+                ps = pl[L]
+                _solve_imex_velocity_level!(
+                    f_stage_maps[s][L], f_star_maps[s][L], ps, sim.fields, sim.basis_v, grid,
+                    γ * dt_ft, qm_s, ws_eff, solver, Float64(rtol), itmax, n_sweeps, Float64(sweep_tol),
+                )
+                _imex_copy_to_patch!(ps, :f, f_stage_maps[s][L])
+            end
+        end
+    end
+
+    for s in 1:n_sp
+        pl = ms === nothing ? sim.phase : ms.phases[s]
+        for lev in 0:(nlev - 1)
+            sim.use_limiter && apply_limiter!(pl[lev + 1], sim.basis_x, sim.basis_v, grid; mode = sim.limiter_mode)
+        end
+    end
+    _recompute_all_moments!(sim)
+    _refresh_ohm!(sim)
+    _sync_amr_levels!(sim)
+    _advance_fields_half!(sim, 0.5 * dt_f, n_half)
+    if sim.bcs !== nothing
+        for lev in 0:(nlev - 1)
+            apply_domain_boundaries_fields!(sim.fields, grid, sim.bcs, lev)
+        end
+    end
+    _sync_amr_levels!(sim)
     return nothing
 end

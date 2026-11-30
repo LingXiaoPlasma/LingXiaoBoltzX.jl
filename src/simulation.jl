@@ -35,6 +35,7 @@ mutable struct Simulation{ND, FT <: AbstractFloat, P, Pv, Mx, Mv, M64, U <: Abst
     const un::NTuple{3, Float64}
     const E0::NTuple{3, Float64}
     const cgl_isotropization_rate::Float64
+    const cgl_isotropization_mode::Symbol
     const eta::Float64
     const eta_h::Float64
     const upwind_fields::Bool
@@ -102,6 +103,7 @@ function Simulation(;
         un::NTuple{3, Real} = (0.0, 0.0, 0.0),
         E0::NTuple{3, Real} = (0.0, 0.0, 0.0),
         cgl_isotropization_rate::Real = 0.0,
+        cgl_isotropization_mode::Symbol = :marginal,
         eta::Real = 0.0,
         eta_h::Real = 0.0,
         upwind_fields::Bool = false,
@@ -140,6 +142,8 @@ function Simulation(;
         throw(ArgumentError("Unsupported field_solver :$field_solver"))
     electron_model in (:isothermal, :adiabatic, :pe, :cgl, :inertial) ||
         throw(ArgumentError("Unsupported electron_model :$electron_model"))
+    cgl_isotropization_mode in (:marginal, :isotropic) ||
+        throw(ArgumentError("Unsupported cgl_isotropization_mode :$cgl_isotropization_mode"))
     bc_type in (:outflow, :reflect, :reflect_odd) ||
         throw(ArgumentError("Unsupported bc_type :$bc_type"))
     max_blocks_per_cell >= 0 ||
@@ -189,7 +193,7 @@ function Simulation(;
     end
 
     nlev = n_levels(grid)
-    low_st = (stepper in (:lowstorage_rk2, :poisson_rk2, :quasineutral))
+    low_st = (stepper in (:lowstorage_rk2, :poisson_rk2, :quasineutral)) && collisions === nothing
     ms_state = species === nothing ? nothing : MultiSpeciesState(
         FT, species, grid;
         sparse = sparse, max_blocks_per_cell = max_blocks_per_cell,
@@ -221,6 +225,7 @@ function Simulation(;
         Float64(Te), Float64(gamma_e), electron_model, Float64(electron_mass),
         Float64(nu_en), (Float64(un[1]), Float64(un[2]), Float64(un[3])),
         (Float64(E0[1]), Float64(E0[2]), Float64(E0[3])), Float64(cgl_isotropization_rate),
+        cgl_isotropization_mode,
         Float64(eta), Float64(eta_h), upwind_fields, Float64(n_floor), Float64(n_bg),
         poisson_method, bc_type, bcs, obstacle, obs_masks, collisions, ion_source,
         ionosphere_eff, ms_state, sparse, adapt_sparse, Float64(f_spawn), Float64(f_prune),
@@ -299,7 +304,7 @@ function LingXiaoBase.reallocate_fields!(sim::Simulation{ND, FT}) where {ND, FT}
     append!(grid.geoms, cache_level_geometries(grid.amr))
     nlev = n_levels(grid)
     nn = sim.fields.n_nodes
-    low_st = (sim.stepper in (:lowstorage_rk2, :poisson_rk2, :quasineutral))
+    low_st = (sim.stepper in (:lowstorage_rk2, :poisson_rk2, :quasineutral)) && sim.collisions === nothing
 
     for fv in _all_field_vecs(sim.fields)
         resize!(fv, nlev)
@@ -329,6 +334,7 @@ function LingXiaoBase.reallocate_fields!(sim::Simulation{ND, FT}) where {ND, FT}
         end
     end
     empty!(sim.amr_mortar_plans)
+    empty!(sim.fields.closure_ws.slots)
     if ms !== nothing
         for s in 1:length(ms.species)
             for sv in (ms.n_s[s], ms.ux_s[s], ms.uy_s[s], ms.uz_s[s])

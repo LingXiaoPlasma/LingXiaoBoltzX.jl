@@ -23,7 +23,7 @@ using Exosphere: ExosphereProfile, exosphere_profile
 using JLD2: JLD2
 using KernelAbstractions
 using Krylov: Krylov
-using LinearAlgebra: LinearAlgebra, I, cross, dot, norm
+using LinearAlgebra: LAPACK, LinearAlgebra, I, Symmetric, cholesky, cross, dot, issuccess, norm
 using LingXiaoBase: @_cpu_batch, AbstractAMReXGrid, AbstractCallback, AbstractObstacle, AbstractPlasmaSimulation,
     AbstractPlasmaSpecies, AbstractPlasmaUnits, AbstractUnitSystem, CylinderShape, EllipsoidShape, GLLBasis, GLLMortar,
     HybridUnits, LingXiaoBase, NormalizedUnits, SphereShape, cell_node_coord, contains_point, cuda_backend, geo_shape,
@@ -76,8 +76,10 @@ export AbstractObstacle, SphericalObstacle, CylindricalObstacle, EllipsoidalObst
     is_inside_obstacle, obstacle_distance, obstacle_normal, build_obstacle_masks,
     apply_obstacle_fields!, apply_obstacle_particles!
 export AbstractCollisionOperator, BGKCollisionOperator, bgk_collision_step!,
-    DoughertyCollisionOperator, dougherty_collision_step!,
-    CoulombCollisionOperator, coulomb_collision_step!,
+    bgk_etd2rk_stage1!, bgk_etd2rk_stage2!,
+    DoughertyCollisionOperator, compute_dougherty_collisions!, dougherty_collision_step!,
+    compute_entropy, verify_h_theorem, measure_temperature_relaxation,
+    CoulombCollisionOperator, compute_coulomb_collisions!, coulomb_collision_step!,
     ExosphereProfile, exosphere_profile, IonNeutralSource, ion_source_step!
 export IonSpecies, Proton, Alpha, Oxygen, MultiSpeciesState, compute_multispecies_moments!,
     compute_pressure_moments!
@@ -87,8 +89,8 @@ export AbstractConductanceModel, UniformConductance, SolarEUVConductance,
     update_ionosphere!, apply_ionosphere_fields_3d!,
     solve_ionosphere!, reset_ionosphere!, ionosphere_field_view,
     eval_ionosphere_E, eval_ionosphere_u_exb, dipole_B0, cross_polar_cap_potential
-export electron_mobility_tensor, initialize_electron_pressure!,
-    advance_electron_pressure_pe!, advance_electron_pressure_cgl!,
+export ElectronClosureWorkspace, electron_mobility_tensor, initialize_electron_pressure!,
+    advance_electron_pressure_pe!, advance_electron_pressure_cgl!, isotropize_cgl_pressure!,
     cgl_pressure_divergence!, apply_inertial_screening!
 export PhasePatch, PhaseSpaceLevel, exchange_vlasov_ghosts!, active_block_ratio
 export activate_halo_blocks!, prune_empty_blocks!, set_cells_maxwellian!, reallocate_fields!, units,
@@ -100,7 +102,8 @@ export solve_poisson_1d!, solve_poisson_amrex!, solve_poisson!, solve_quasineutr
 export vlasov_stage_update!, compute_moments!, zhang_shu_limiter!,
     subcell_limiter!, moment_preserving_limiter!, apply_limiter!
 export VelocityShells, classify_velocity_shells, rodrigues_rotate,
-    boris_rotation_step!, boris_strang_hybrid_step!, lts_hybrid_step!, imex_ark2_hybrid_step!
+    boris_rotation_step!, boris_strang_hybrid_step!, lts_hybrid_step!,
+    ARKTableau, ars222, ars443, IMEXWorkspace, create_imex_workspace, imex_ark2_hybrid_step!
 export prolongate_dg_1d!, restrict_dg_1d!, prolongate_dg_2d!, restrict_dg_2d!,
     prolongate_dg_3d!, restrict_dg_3d!, prolongate_dg_child!,
     prolongate_dg_fields!, prolongate_vlasov_from_coarse!,

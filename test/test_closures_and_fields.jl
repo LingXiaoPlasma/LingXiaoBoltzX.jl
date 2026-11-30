@@ -156,4 +156,74 @@ using LingXiaoBoltzX
         step!(sim_qn; dt = 0.01)
         @test isfinite(compute_diagnostics(sim_qn).electric_energy)
     end
+
+    @testset "M3B.2: :pe Ohmic Heating, :cgl Marginal Isotropization & 2D Vector :inertial W-CG" begin
+        # 1. Dynamic :pe with resistive Ohmic heating (γ_e - 1) η |J|^2
+        sim_ohm = Simulation(;
+            dim = 1, N_cells = (8,), x_bounds = ((0.0, 2π),),
+            Nv = (2, 2, 2), v_bounds = ((-1.0, 1.0), (-1.0, 1.0), (-1.0, 1.0)),
+            P = 3, Te = 0.5, gamma_e = 5 / 3, electron_model = :pe, eta = 0.5,
+        )
+        init_alfven_wave_1d!(sim_ohm; dB = 0.2, vth = 0.5)
+        initialize_electron_pressure!(sim_ohm.fields, sim_ohm.grid, 0.5; electron_model = :pe)
+        AMReX.set_val!(sim_ohm.fields.ux[1], 0.0)
+        AMReX.set_val!(sim_ohm.fields.n[1], 1.0)
+        _mf_sum(mf, nn) = begin
+            s = 0.0
+            AMReX.each_fab(mf) do _, vbx, arr
+                rx, ry, rz = AMReX.bounds(vbx)
+                for c in 1:nn, k in rz, j in ry, i in rx
+                    s += arr[i, j, k, c]
+                end
+            end
+            s
+        end
+        pe_before = _mf_sum(sim_ohm.fields.Pe[1], sim_ohm.fields.n_nodes)
+        advance_electron_pressure_pe!(
+            sim_ohm.fields, sim_ohm.basis_f64, sim_ohm.grid, 0.05, 0;
+            gamma_e = sim_ohm.gamma_e, eta = sim_ohm.eta,
+        )
+        pe_after = _mf_sum(sim_ohm.fields.Pe[1], sim_ohm.fields.n_nodes)
+        @test pe_after > pe_before
+
+        # 2. Marginal :cgl firehose/mirror relaxation preserves Pe = (Ppar + 2 Pperp)/3
+        sim_m = Simulation(;
+            dim = 1, N_cells = (4,), x_bounds = ((0.0, 4.0),),
+            Nv = (2, 2, 2), P = 3, electron_model = :cgl,
+            cgl_isotropization_rate = 5.0, cgl_isotropization_mode = :marginal, Bx0 = 1.0,
+        )
+        AMReX.set_val!(sim_m.fields.Bx[1], 1.0)
+        AMReX.set_val!(sim_m.fields.By[1], 0.0)
+        AMReX.set_val!(sim_m.fields.Bz[1], 0.0)
+        # Firehose unstable: Ppar - Pperp = 1.5 > B^2 = 1.0
+        AMReX.set_val!(sim_m.fields.Pe_par[1], 2.0)
+        AMReX.set_val!(sim_m.fields.Pe_perp[1], 0.5)
+        AMReX.set_val!(sim_m.fields.Pe[1], 1.0)
+        isotropize_cgl_pressure!(sim_m.fields, sim_m.grid, 0.2, 0; rate = 5.0, mode = :marginal)
+        _mf_first(mf) = begin
+            val = 0.0
+            AMReX.each_fab(mf) do _, vbx, arr
+                rx, ry, rz = AMReX.bounds(vbx)
+                val = arr[first(rx), first(ry), first(rz), 1]
+            end
+            val
+        end
+        ppar1 = _mf_first(sim_m.fields.Pe_par[1])
+        pperp1 = _mf_first(sim_m.fields.Pe_perp[1])
+        @test ppar1 - pperp1 < 1.5
+        @test (ppar1 + 2.0 * pperp1) / 3.0 ≈ 1.0 atol = 1.0e-12
+
+        # 3. 2D Vector curl-curl :inertial W-CG
+        sim_2d = Simulation(;
+            dim = 2, N_cells = (6, 6), x_bounds = ((0.0, 2π), (0.0, 2π)),
+            Nv = (2, 2, 2), v_bounds = ((-1.0, 1.0), (-1.0, 1.0), (-1.0, 1.0)),
+            P = 3, electron_model = :inertial, electron_mass = 0.2,
+        )
+        init_alfven_wave_2d!(sim_2d; dB = 0.05, vth = 0.4)
+        solve_fields_subcycled!(
+            sim_2d.fields, sim_2d.basis_f64, sim_2d.grid, 0.02, 0;
+            n_sub = 4, electron_model = :inertial, electron_mass = 0.2,
+        )
+        @test isfinite(compute_diagnostics(sim_2d).magnetic_energy)
+    end
 end

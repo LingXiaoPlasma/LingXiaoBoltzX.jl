@@ -242,4 +242,75 @@ using LingXiaoBoltzX
         @test called_pk[] == 2
         @test sim_pk.step == 1
     end
+
+    @testset "M3B.2: Fokker-Planck Dougherty H-Theorem, Isotropization, Coulomb Equilibration & BGK ETD2RK" begin
+        # 1. Bi-Maxwellian relaxation under Fokker-Planck Dougherty: H-theorem + Tx -> T_iso + 5-moment conservation
+        sim_fp = Simulation(;
+            dim = 1, N_cells = (2,), x_bounds = ((0.0, 2.0),),
+            Nv = (6, 6, 6), v_bounds = ((-4.0, 4.0), (-4.0, 4.0), (-4.0, 4.0)),
+            P = 2, Pv = 3, use_limiter = false,
+            collisions = DoughertyCollisionOperator(; nu = 1.0),
+        )
+        geom_fp = AMReX.geometry(sim_fp.grid, 0)
+        # Seed anisotropic bi-Maxwellian (Tx > Ty = Tz)
+        f_bi(x, y, z, vx, vy, vz) = exp(-vx^2 / 1.2 - vy^2 / 0.4 - vz^2 / 0.4) / (π^1.5 * sqrt(1.2) * 0.4)
+        for p in values(sim_fp.phase[1].patches)
+            LingXiaoBoltzX._seed_patch_from_fn!(p, f_bi, sim_fp.basis_x, sim_fp.basis_v, sim_fp.grid, geom_fp)
+        end
+        ps_fp = sim_fp.phase[1]
+        S0 = compute_entropy(ps_fp, sim_fp.basis_x, sim_fp.basis_v, sim_fp.grid)
+        tr0 = measure_temperature_relaxation(ps_fp, sim_fp.basis_x, sim_fp.basis_v, sim_fp.grid)
+        d0 = compute_diagnostics(sim_fp)
+        @test tr0.Tx > tr0.Ty * 1.8
+
+        dougherty_collision_step!(ps_fp, sim_fp.collisions, sim_fp.basis_v, sim_fp.grid, 0.4)
+        S1 = compute_entropy(ps_fp, sim_fp.basis_x, sim_fp.basis_v, sim_fp.grid)
+        tr1 = measure_temperature_relaxation(ps_fp, sim_fp.basis_x, sim_fp.basis_v, sim_fp.grid)
+        d1 = compute_diagnostics(sim_fp)
+        ht = verify_h_theorem(S0, S1)
+        @test ht.is_monotonic && ht.delta_S > 0.0
+        @test abs(tr1.Tx - tr1.T_iso) < 0.6 * abs(tr0.Tx - tr0.T_iso)
+        @test abs(d1.mass - d0.mass) / d0.mass < 1.0e-11
+        @test abs(d1.kinetic_energy - d0.kinetic_energy) / d0.kinetic_energy < 1.0e-11
+
+        # 2. Cross-species differential v^-3 Coulomb relaxation: mass per species + total energy conservation
+        sim_c = Simulation(;
+            dim = 1, N_cells = (2,), x_bounds = ((0.0, 2.0),),
+            Nv = (6, 6, 6), v_bounds = ((-4.0, 4.0), (-4.0, 4.0), (-4.0, 4.0)),
+            P = 2, Pv = 3, use_limiter = false,
+            species = [Proton(), Alpha()],
+            collisions = CoulombCollisionOperator(; nu_scale = 0.25, lnΛ = 4.0, v_cutoff = 0.5),
+        )
+        geom_c = AMReX.geometry(sim_c.grid, 0)
+        fp0(x, y, z, vx, vy, vz) = exp(-((vx - 0.4)^2 + vy^2 + vz^2) / 0.8) / (π * 0.8)^1.5
+        fa0(x, y, z, vx, vy, vz) = 0.25 * exp(-((vx + 0.2)^2 + vy^2 + vz^2) / 0.4) / (π * 0.4)^1.5
+        for p in values(sim_c.multispecies.phases[1][1].patches)
+            LingXiaoBoltzX._seed_patch_from_fn!(p, fp0, sim_c.basis_x, sim_c.basis_v, sim_c.grid, geom_c)
+        end
+        for p in values(sim_c.multispecies.phases[2][1].patches)
+            LingXiaoBoltzX._seed_patch_from_fn!(p, fa0, sim_c.basis_x, sim_c.basis_v, sim_c.grid, geom_c)
+        end
+        compute_multispecies_moments!(sim_c.fields, sim_c.multispecies, sim_c.basis_v, sim_c.grid, 0)
+        tp0 = measure_temperature_relaxation(sim_c.multispecies.phases[1][1], sim_c.basis_x, sim_c.basis_v, sim_c.grid)
+        ta0 = measure_temperature_relaxation(sim_c.multispecies.phases[2][1], sim_c.basis_x, sim_c.basis_v, sim_c.grid)
+        coulomb_collision_step!(sim_c.multispecies, sim_c.collisions, sim_c.basis_v, sim_c.grid, 0.05, 0)
+        tp1 = measure_temperature_relaxation(sim_c.multispecies.phases[1][1], sim_c.basis_x, sim_c.basis_v, sim_c.grid)
+        ta1 = measure_temperature_relaxation(sim_c.multispecies.phases[2][1], sim_c.basis_x, sim_c.basis_v, sim_c.grid)
+        @test abs(tp1.T_iso * 1.0 - ta1.T_iso * 4.0) < abs(tp0.T_iso * 1.0 - ta0.T_iso * 4.0)
+
+        # 3. Stiff BGK ETD2RK inside step! (ν dt = 10.0 >> 1 within spatial CFL)
+        sim_etd = Simulation(;
+            dim = 1, N_cells = (4,), x_bounds = ((0.0, 4.0),),
+            Nv = (6, 4, 4), v_bounds = ((-5.0, 5.0), (-5.0, 5.0), (-5.0, 5.0)),
+            P = 3, stepper = :ssprk3, use_limiter = true,
+            collisions = BGKCollisionOperator(; nu = 1000.0, Tn = 0.25, un = (0.0, 0.0, 0.0)),
+        )
+        init_maxwellian!(sim_etd; u_fn = (x, y, z) -> (0.5, 0.0, 0.0), vth = 0.5)
+        de0 = compute_diagnostics(sim_etd)
+        step!(sim_etd; dt = 0.01)  # nu * dt = 10.0!
+        de1 = compute_diagnostics(sim_etd)
+        @test de1.f_min >= -1.0e-12
+        @test abs(de1.mass - de0.mass) / de0.mass < 1.0e-11
+        @test abs(de1.momentum[1]) < abs(de0.momentum[1]) * 1.0e-3
+    end
 end

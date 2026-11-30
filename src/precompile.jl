@@ -87,9 +87,10 @@ function _precompile_dim(::Val{ND}, ::Val{P}, ::Val{Pv}) where {ND, P, Pv}
     patch.f[1, 1, 1, 1, 1] = -0.05
     _zhang_shu_patch!(patch, bx.w, bv.w, 1.0e-12, 1.0 / (2.0^(ND + 3)), nn)
     patch.f[1, 1, 1, 1, 1] = -0.05
-    _subcell_patch!(patch, bv.modal_hi, bv.w, nn)
+    _subcell_patch!(patch, bx.w, bv.w, 1.0e-12)
     patch.f[1, 1, 1, 1, 1] = -0.05
-    _moment_preserving_patch!(patch, bv.ξ, bv.w, vmin, dv, 8.0, nn)
+    s_dv, c0 = _mp_normalize_dv2(dv, FT)
+    _moment_preserving_patch!(patch, bx.w, bv.ξ, bv.w, s_dv, c0, 1.0e-12)
     return nothing
 end
 

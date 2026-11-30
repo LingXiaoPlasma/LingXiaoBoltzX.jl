@@ -2,6 +2,13 @@
 # AMReX MultiFab-Backed DG Hybrid Electromagnetic Fields & Moments
 # ==============================================================================
 
+"Persistent per-level scratch `MultiFab` cache for electron pressure (`:pe`, `:cgl`) and `:inertial` CG closures."
+struct ElectronClosureWorkspace
+    slots::Dict{Int, Vector{AMReX.JlMultiFabAllocated}}
+    dot_buf::Base.RefValue{Float64}
+end
+ElectronClosureWorkspace() = ElectronClosureWorkspace(Dict{Int, Vector{AMReX.JlMultiFabAllocated}}(), Ref(0.0))
+
 """
     DGHybridFields{ND}
 
@@ -47,6 +54,18 @@ mutable struct DGHybridFields{ND}
     const rhs_By::Vector{AMReX.JlMultiFabAllocated}
     const rhs_Bz::Vector{AMReX.JlMultiFabAllocated}
     const rhs_psi::Vector{AMReX.JlMultiFabAllocated}
+    const closure_ws::ElectronClosureWorkspace
+end
+
+function _get_closure_scratch!(fields::DGHybridFields{ND}, grid::DGGrid{ND}, lev::Int, n_slots::Int)::Vector{AMReX.JlMultiFabAllocated} where {ND}
+    slots = get!(fields.closure_ws.slots, lev) do
+        AMReX.JlMultiFabAllocated[]
+    end
+    nn = fields.n_nodes
+    while length(slots) < n_slots
+        push!(slots, allocate_field_mf(grid, lev, nn, 1; init_val = 0.0))
+    end
+    return slots
 end
 
 function DGHybridFields(grid::DGGrid{ND}; has_B0::Bool = false, has_cgl::Bool = false) where {ND}
@@ -88,6 +107,7 @@ function DGHybridFields(grid::DGGrid{ND}; has_B0::Bool = false, has_cgl::Bool = 
         alloc_vec(0.0),
         alloc_vec(0.0),
         alloc_vec(0.0),
+        ElectronClosureWorkspace(),
     )
 end
 
