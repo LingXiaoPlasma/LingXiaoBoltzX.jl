@@ -20,7 +20,7 @@ module LingXiaoBoltzX
 using AMReX: AMReX, MPIDistVector, build_amrcore, cache_level_geometries, ensure_amrex_init,
     finest_level, n_levels, solve_cell_poisson_mlmg!
 using Exosphere: ExosphereProfile, exosphere_profile
-using JLD2: JLD2, jldsave, load
+using JLD2: JLD2
 using KernelAbstractions
 using Krylov: Krylov
 using LinearAlgebra: LinearAlgebra, I, cross, dot, norm

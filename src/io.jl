@@ -236,86 +236,180 @@ function write_dg_plotfile(filename::AbstractString, sim; hdf5::Bool = false)
         mfs[L] = mf
     end
 
-    rr = (2, ND >= 2 ? 2 : 1, ND >= 3 ? 2 : 1)
+    rrs = fill(2, max(0, nlev - 1))
     if hdf5
-        AMReX.write_plotfile_hdf5(String(filename), mfs, geoms; varnames = varnames, time = sim.t, step = sim.step, ref_ratio = rr)
+        LingXiaoIO.write_amrex_plotfile_hdf5(
+            String(filename), mfs, geoms;
+            varnames = varnames, time = sim.t, step = sim.step, ref_ratios = rrs,
+        )
     else
-        AMReX.write_plotfile(String(filename), mfs, geoms; varnames = varnames, time = sim.t, step = sim.step, ref_ratio = rr)
+        LingXiaoIO.write_amrex_plotfile(
+            String(filename), mfs, geoms;
+            varnames = varnames, time = sim.t, step = sim.step, ref_ratios = rrs,
+        )
     end
     return filename
 end
 
 # ==============================================================================
-# Native AMReX VisMF + JLD2 Checkpoint / Restart
+# Native AMReX VisMF + JLD2 Checkpoint / Restart (Rank-Independent)
 # ==============================================================================
+
+function _pack_phase_patch_dict(p::PhasePatch)
+    na = p.n_active
+    return Dict{String, Any}(
+        "n_active" => na,
+        "f" => Array(p.f[:, :, :, :, 1:na]),
+        "block_coords" => Array(p.block_coords[:, 1:na]),
+    )
+end
+
+function _unpack_phase_patch!(patch::PhasePatch, data::AbstractDict, periodic_v::Bool)
+    na = Int(data["n_active"])
+    na <= patch.max_blocks || throw(
+        ArgumentError("Checkpoint patch n_active=$na exceeds allocated max_blocks=$(patch.max_blocks)"),
+    )
+    patch.n_active = na
+    if na > 0
+        patch.f[:, :, :, :, 1:na] .= data["f"]
+        patch.f0[:, :, :, :, 1:na] .= data["f"]
+        patch.block_coords[:, 1:na] .= data["block_coords"]
+    end
+    _build_patch_neighbors!(patch, periodic_v)
+    return patch
+end
 
 """
     save_checkpoint(dir::AbstractString, sim)
 
-Save a full restart checkpoint to `dir`:
-- All macroscopic field `MultiFab`s (`Bx, By, Bz, psi, Ex, Ey, Ez, n, ux, uy, uz, Pe`)
-  are written using native AMReX `vismf_write` (parallel-safe).
-- Per-rank `PhasePatch` arrays and simulation metadata (`t, step, dt`) are saved via `JLD2`.
+Save a rank-independent full restart checkpoint to `dir`:
+- `AMRHierarchy` serialized via `LingXiaoIO.save_amr_hierarchy`.
+- Macroscopic field `MultiFab`s (`Bx, By, Bz, psi, Ex, Ey, Ez, n, ux, uy, uz, Pe`) written
+  via `LingXiaoIO.write_level_mfs!` (AMReX VisMF).
+- Per-box `PhasePatch` arrays (`phase_box_<gid>.jld2`) and metadata (`meta.jld2`) saved
+  atomically via `LingXiaoIO.save_checkpoint`.
 """
 function save_checkpoint(dir::AbstractString, sim)
-    mkpath(dir)
+    d = String(dir)
     nlev = n_levels(sim.grid)
+    LingXiaoIO.save_amr_hierarchy(d, sim.grid.amr; n_levels = nlev)
+
     field_names = (:Bx, :By, :Bz, :psi, :Ex, :Ey, :Ez, :n, :ux, :uy, :uz, :Pe)
-    for lev in 0:(nlev - 1)
-        L = lev + 1
-        ldir = joinpath(dir, "Level_$(lev)")
-        mkpath(ldir)
-        for fn in field_names
-            mf = getfield(sim.fields, fn)[L]
-            AMReX.vismf_write(mf, joinpath(ldir, String(fn)))
+    for fn in field_names
+        LingXiaoIO.write_level_mfs!(d, getfield(sim.fields, fn), String(fn))
+    end
+
+    ms = sim.multispecies
+    if ms === nothing
+        for lev in 0:(nlev - 1)
+            ldir = joinpath(d, "Level_$(lev)")
+            mkpath(ldir)
+            for (gid, p) in sim.phase[lev + 1].patches
+                LingXiaoIO.save_checkpoint(
+                    joinpath(ldir, "phase_box_$(gid).jld2"),
+                    _pack_phase_patch_dict(p),
+                )
+            end
+        end
+    else
+        for s in 1:length(ms.species), lev in 0:(nlev - 1)
+            ldir = joinpath(d, "Level_$(lev)")
+            mkpath(ldir)
+            for (gid, p) in ms.phases[s][lev + 1].patches
+                LingXiaoIO.save_checkpoint(
+                    joinpath(ldir, "phase_sp$(s)_box_$(gid).jld2"),
+                    _pack_phase_patch_dict(p),
+                )
+            end
         end
     end
 
-    rank = Int(AMReX.parallel_myproc())
-    patch_data = Vector{Dict{Int, NamedTuple}}(undef, nlev)
-    for lev in 0:(nlev - 1)
-        d = Dict{Int, NamedTuple}()
-        for (gid, p) in sim.phase[lev + 1].patches
-            d[gid] = (
-                n_active = p.n_active,
-                f = p.f[:, :, :, :, 1:p.n_active],
-                block_coords = p.block_coords[:, 1:p.n_active],
-            )
-        end
-        patch_data[lev + 1] = d
+    if AMReX.parallel_ioprocessor()
+        LingXiaoIO.save_checkpoint(
+            joinpath(d, "meta.jld2"),
+            "t" => sim.t,
+            "step" => sim.step,
+            "dt" => sim.dt,
+            "n_levels" => nlev,
+            "has_multispecies" => (ms !== nothing),
+            "n_species" => (ms === nothing ? 1 : length(ms.species)),
+        )
     end
-
-    jld_path = joinpath(dir, "phase_rank_$(rank).jld2")
-    JLD2.jldsave(jld_path; t = sim.t, step = sim.step, dt = sim.dt, patch_data = patch_data)
+    AMReX.parallel_barrier()
     return dir
 end
 
 """
-    load_checkpoint!(dir::AbstractString, sim)
+    load_checkpoint!(dir::AbstractString, sim; restore_hierarchy = true)
 
-Restore field `MultiFab`s via `AMReX.vismf_read!` and `PhasePatch` arrays + metadata
-from `JLD2` into an already-allocated `sim`.
+Restore AMR hierarchy (when present and `restore_hierarchy = true`), field `MultiFab`s via
+`LingXiaoIO.read_level_mfs!`, per-box `PhasePatch` arrays, and metadata into `sim`. Supports
+restarting across different MPI rank counts.
 """
-function load_checkpoint!(dir::AbstractString, sim)
-    nlev = n_levels(sim.grid)
+function load_checkpoint!(dir::AbstractString, sim; restore_hierarchy::Bool = true)
+    d = String(dir)
+    meta_path = joinpath(d, "meta.jld2")
     field_names = (:Bx, :By, :Bz, :psi, :Ex, :Ey, :Ez, :n, :ux, :uy, :uz, :Pe)
-    for lev in 0:(nlev - 1)
-        L = lev + 1
-        ldir = joinpath(dir, "Level_$(lev)")
-        for fn in field_names
-            mf = getfield(sim.fields, fn)[L]
-            AMReX.vismf_read!(mf, joinpath(ldir, String(fn)))
+
+    if isfile(meta_path)
+        meta = LingXiaoIO.load_checkpoint(meta_path)
+        saved_nlev = Int(meta["n_levels"])
+        if isfile(joinpath(d, "AMRHierarchy"))
+            if restore_hierarchy
+                restored_nlev = LingXiaoIO.restore_amr_hierarchy!(sim.grid.amr, d)
+                restored_nlev == saved_nlev || throw(
+                    ArgumentError("Restored n_levels=$restored_nlev != meta n_levels=$saved_nlev"),
+                )
+            end
+            reallocate_fields!(sim)
         end
+        nlev = n_levels(sim.grid)
+        nlev == saved_nlev || throw(ArgumentError("Checkpoint n_levels=$saved_nlev != grid n_levels=$nlev"))
+
+        for fn in field_names
+            LingXiaoIO.read_level_mfs!(getfield(sim.fields, fn), d, String(fn))
+        end
+
+        sim.t = Float64(meta["t"])
+        sim.step = Int(meta["step"])
+        sim.dt = Float64(meta["dt"])
+
+        ms = sim.multispecies
+        if ms === nothing
+            for lev in 0:(nlev - 1)
+                ps = sim.phase[lev + 1]
+                for (gid, patch) in ps.patches
+                    box_path = joinpath(d, "Level_$(lev)", "phase_box_$(gid).jld2")
+                    isfile(box_path) || throw(ArgumentError("Missing phase box checkpoint: $box_path"))
+                    pdata = LingXiaoIO.load_checkpoint(box_path)
+                    _unpack_phase_patch!(patch, pdata, sim.grid.periodic_v)
+                end
+            end
+        else
+            for s in 1:length(ms.species), lev in 0:(nlev - 1)
+                ps = ms.phases[s][lev + 1]
+                for (gid, patch) in ps.patches
+                    box_path = joinpath(d, "Level_$(lev)", "phase_sp$(s)_box_$(gid).jld2")
+                    isfile(box_path) || throw(ArgumentError("Missing phase box checkpoint: $box_path"))
+                    pdata = LingXiaoIO.load_checkpoint(box_path)
+                    _unpack_phase_patch!(patch, pdata, sim.grid.periodic_v)
+                end
+            end
+        end
+        return sim
     end
 
+    # Legacy per-rank checkpoint fallback
+    nlev = n_levels(sim.grid)
+    for fn in field_names
+        LingXiaoIO.read_level_mfs!(getfield(sim.fields, fn), d, String(fn))
+    end
     rank = Int(AMReX.parallel_myproc())
-    jld_path = joinpath(dir, "phase_rank_$(rank).jld2")
-    data = JLD2.load(jld_path)
+    data = LingXiaoIO.load_checkpoint(joinpath(d, "phase_rank_$(rank).jld2"))
     sim.t = Float64(data["t"])
     sim.step = Int(data["step"])
     sim.dt = Float64(data["dt"])
     patch_data = data["patch_data"]
-
     for lev in 0:(nlev - 1)
         ps = sim.phase[lev + 1]
         for (gid, pdata) in patch_data[lev + 1]
@@ -364,77 +458,94 @@ function write_vtk_vdf(filename::AbstractString, sim; cell::NTuple{3, Int} = (0,
         end
     end
 
-    out = WriteVTK.vtk_grid(String(filename), vx_coords, vy_coords, vz_coords) do vtk
-        vtk["f"] = vdf
-    end
+    out = LingXiaoIO.write_vtk_rectilinear(String(filename), (vx_coords, vy_coords, vz_coords), ["f" => vdf])
     return first(out)
 end
 
 # ==============================================================================
-# Simulation Callbacks (Summary, Plotfile, Checkpoint)
+# Simulation Callbacks (Summary, Plotfile, Checkpoint, Regrid; LingXiaoIO EventSchedule)
 # ==============================================================================
 
-"Callback recording `SimulationDiagnostics` into `history` every `interval` steps."
+"Callback recording `SimulationDiagnostics` into `history` according to `schedule`."
 struct SummaryCallback <: AbstractCallback
-    interval::Int
+    schedule::LingXiaoIO.EventSchedule
     history::Vector{SimulationDiagnostics}
 end
-SummaryCallback(interval::Int = 10) = SummaryCallback(interval, SimulationDiagnostics[])
 
-function (cb::SummaryCallback)(sim)
-    if sim.step % cb.interval == 0
+SummaryCallback(
+    interval::Int = 10;
+    schedule::LingXiaoIO.EventSchedule = LingXiaoIO.EventSchedule(; dn = interval),
+) = SummaryCallback(schedule, SimulationDiagnostics[])
+
+function (cb::SummaryCallback)(sim; force::Bool = false)
+    if LingXiaoIO.should_trigger!(cb.schedule, sim.step, sim.t; force = force)
         push!(cb.history, compute_diagnostics(sim))
     end
     return nothing
 end
 
-"Callback writing an AMReX plotfile (`prefix_NNNNN`) every `interval` steps."
+"Callback writing an AMReX plotfile (`prefix_NNNNN`) according to `schedule`."
 struct PlotfileCallback <: AbstractCallback
     prefix::String
-    interval::Int
+    schedule::LingXiaoIO.EventSchedule
     hdf5::Bool
 end
-PlotfileCallback(prefix::AbstractString, interval::Int = 10; hdf5::Bool = false) =
-    PlotfileCallback(String(prefix), interval, hdf5)
 
-function (cb::PlotfileCallback)(sim)
-    if sim.step % cb.interval == 0
+PlotfileCallback(
+    prefix::AbstractString,
+    interval::Int = 10;
+    hdf5::Bool = false,
+    schedule::LingXiaoIO.EventSchedule = LingXiaoIO.EventSchedule(; dn = interval),
+) = PlotfileCallback(String(prefix), schedule, hdf5)
+
+function (cb::PlotfileCallback)(sim; force::Bool = false)
+    if LingXiaoIO.should_trigger!(cb.schedule, sim.step, sim.t; force = force)
         write_dg_plotfile("$(cb.prefix)_$(lpad(sim.step, 5, '0'))", sim; hdf5 = cb.hdf5)
     end
     return nothing
 end
 
-"Callback writing a VisMF + JLD2 restart checkpoint (`prefix_NNNNN`) every `interval` steps."
+"Callback writing a rank-independent VisMF + JLD2 restart checkpoint (`prefix_NNNNN`) according to `schedule`."
 struct CheckpointCallback <: AbstractCallback
     prefix::String
-    interval::Int
+    schedule::LingXiaoIO.EventSchedule
 end
-CheckpointCallback(prefix::AbstractString, interval::Int = 50) = CheckpointCallback(String(prefix), interval)
 
-function (cb::CheckpointCallback)(sim)
-    if sim.step % cb.interval == 0
+CheckpointCallback(
+    prefix::AbstractString,
+    interval::Int = 50;
+    schedule::LingXiaoIO.EventSchedule = LingXiaoIO.EventSchedule(; dn = interval),
+) = CheckpointCallback(String(prefix), schedule)
+
+function (cb::CheckpointCallback)(sim; force::Bool = false)
+    if LingXiaoIO.should_trigger!(cb.schedule, sim.step, sim.t; force = force)
         save_checkpoint("$(cb.prefix)_$(lpad(sim.step, 5, '0'))", sim)
     end
     return nothing
 end
 
 """
-    RegridCallback(tag_fn; interval=10, pass_sim=true)
+    RegridCallback(tag_fn; interval=10, pass_sim=true, schedule=EventSchedule(dn=interval))
 
-`AbstractCallback` for `run_simulation!` that invokes `regrid_simulation!` every
-`interval` steps when `sim.grid.max_level >= 1`. When `pass_sim = true` (default),
+`AbstractCallback` for `run_simulation!` that invokes `regrid_simulation!` according to
+`schedule` when `sim.grid.max_level >= 1`. When `pass_sim = true` (default),
 `tag_fn` is called as `tag_fn(sim, lev, tags, time)`; otherwise as `tag_fn(lev, tags, time)`.
 """
 struct RegridCallback{F} <: AbstractCallback
     tag_fn::F
-    interval::Int
+    schedule::LingXiaoIO.EventSchedule
     pass_sim::Bool
 end
-RegridCallback(tag_fn::F; interval::Int = 10, pass_sim::Bool = true) where {F} =
-    RegridCallback{F}(tag_fn, interval, pass_sim)
 
-function (cb::RegridCallback)(sim)
-    if sim.grid.max_level >= 1 && cb.interval > 0 && sim.step % cb.interval == 0
+RegridCallback(
+    tag_fn::F;
+    interval::Int = 10,
+    pass_sim::Bool = true,
+    schedule::LingXiaoIO.EventSchedule = LingXiaoIO.EventSchedule(; dn = interval),
+) where {F} = RegridCallback{F}(tag_fn, schedule, pass_sim)
+
+function (cb::RegridCallback)(sim; force::Bool = false)
+    if sim.grid.max_level >= 1 && LingXiaoIO.should_trigger!(cb.schedule, sim.step, sim.t; force = force)
         if cb.pass_sim
             regrid_simulation!(sim, (lev, tags, t) -> cb.tag_fn(sim, lev, tags, t))
         else
