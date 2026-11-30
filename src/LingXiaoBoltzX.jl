@@ -33,6 +33,7 @@ using LingXiaoBase: @_cpu_batch, AbstractAMReXGrid, AbstractCallback, AbstractOb
     to_si_B, to_si_E, to_si_density, to_si_length, to_si_time, to_si_velocity,
     total_spatial_cells, units
 using LingXiaoIO: LingXiaoIO
+using MagnetostaticsCore: AbstractMagneticField
 using MuladdMacro: @muladd
 using PrecompileTools: @setup_workload, @compile_workload
 using StaticArrays

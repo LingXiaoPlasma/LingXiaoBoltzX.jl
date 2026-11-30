@@ -1,5 +1,6 @@
 using Test
 using LinearAlgebra
+using MagnetostaticsCore: MagnetostaticsCore
 using StaticArrays
 using AMReX
 using LingXiaoBoltzX
@@ -80,6 +81,25 @@ using LingXiaoBoltzX
         @test b_eq ≈ SVector(0.0, 0.0, 1.0 / 8.0) atol = 1.0e-13
         ld = LineDipole2D(; center = (0.0, 0.0), moment = 1.0, core_radius = 0.5)
         @test evaluate_background_field(ld, 2.0, 0.0) ≈ SVector(0.0, 0.25, 0.0) atol = 1.0e-13
+
+        # M3A: MagnetostaticsCore parity & fill_background_field!
+        @test dip isa AbstractBackgroundField
+        @test ld isa AbstractBackgroundField
+        dip_core = MagnetostaticsCore.Dipole(SVector(0.0, 0.0, -1.0); r_min = 0.5, k = 1.0)
+        ld_core = MagnetostaticsCore.LineDipole2D(SVector(0.0, -1.0); r_min = 0.5, k = 1.0)
+        comp = MagnetostaticsCore.CompositeField((dip_core, MagnetostaticsCore.UniformField(SVector(0.1, 0.0, 0.0))))
+        @test dip(1.3, -0.4, 0.6) ≈ evaluate_background_field(dip_core, 1.3, -0.4, 0.6) atol = 1.0e-14
+        @test ld(1.3, -0.4, 0.0) ≈ evaluate_background_field(ld_core, 1.3, -0.4) atol = 1.0e-14
+        @test evaluate_background_field(comp, 2.0, 0.0, 0.0) ≈ SVector(0.1, 0.0, 1.0 / 8.0) atol = 1.0e-13
+
+        sim_bg = Simulation(;
+            dim = 2, N_cells = (4, 4), x_bounds = ((1.0, 3.0), (-1.0, 1.0)),
+            Nv = (2, 2, 2), v_bounds = ((-2.0, 2.0), (-2.0, 2.0), (-2.0, 2.0)),
+            P = 2, Pv = 2, max_grid_size = 4, background_field = comp,
+        )
+        @test sim_bg.fields.has_B0
+        fill_background_field!(sim_bg.fields, ld_core, sim_bg.basis_f64, sim_bg.grid)
+        @test sim_bg.fields.has_B0
     end
 
     @testset "Electrostatic Poisson (1D Exact, 2D AMReX MLMG, 2D DG Krylov) & Quasineutral" begin

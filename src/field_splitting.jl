@@ -2,8 +2,13 @@
 # Static Background Magnetic Field Splitting (B_total = B0 + B1)
 # ==============================================================================
 
-# TODO: replace with MagnetostaticsCore.AbstractMagneticField once tagged
-abstract type AbstractBackgroundField end
+"""
+    AbstractBackgroundField
+
+Alias for `MagnetostaticsCore.AbstractMagneticField` representing static background
+magnetic field models `B0(x, y, z)`.
+"""
+const AbstractBackgroundField = AbstractMagneticField
 
 """
     UniformBackgroundField{FT<:AbstractFloat} <: AbstractBackgroundField
@@ -86,6 +91,18 @@ end
         f.moment * (rx * rx - ry * ry) / r4,
         0.0,
     )
+end
+
+@inline (f::UniformBackgroundField)(x::Real, y::Real = 0.0, z::Real = 0.0) =
+    evaluate_background_field(f, x, y, z)
+@inline (f::DipoleField)(x::Real, y::Real = 0.0, z::Real = 0.0) =
+    evaluate_background_field(f, x, y, z)
+@inline (f::LineDipole2D)(x::Real, y::Real = 0.0, z::Real = 0.0) =
+    evaluate_background_field(f, x, y, z)
+
+@inline function evaluate_background_field(bg::AbstractBackgroundField, x::Real, y::Real = 0.0, z::Real = 0.0)
+    b = bg(Float64(x), Float64(y), Float64(z))
+    return SVector{3, Float64}(Float64(b[1]), Float64(b[2]), Float64(b[3]))
 end
 
 """
