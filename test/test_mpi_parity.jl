@@ -119,6 +119,63 @@ try
         ms1 = compute_diagnostics(sim_sub; lev = 0).mass
         @test abs(ms1 - ms0) / ms0 < 1.0e-12
 
+        # M2D.2a: Rank-to-rank exact diagnostic agreement on 1D3V (min == max across ranks)
+        @test isapprox(AMReX.parallel_reduce_max_real(d1.mass), AMReX.parallel_reduce_min_real(d1.mass); rtol = 1.0e-14)
+        @test isapprox(AMReX.parallel_reduce_max_real(d1.kinetic_energy), AMReX.parallel_reduce_min_real(d1.kinetic_energy); rtol = 1.0e-14)
+        @test isapprox(AMReX.parallel_reduce_max_real(d1.magnetic_energy), AMReX.parallel_reduce_min_real(d1.magnetic_energy); rtol = 1.0e-14)
+
+        # M2D.2b: 3D3V 2-Rank MPI Test (4x2x2 with max_grid_size = (2,2,2) -> 1 patch per rank)
+        sim3 = Simulation(;
+            dim = 3, N_cells = (4, 2, 2), x_bounds = ((0.0, 10.0), (0.0, 10.0), (0.0, 10.0)),
+            Nv = (2, 2, 2), v_bounds = ((-2.0, 2.0), (-2.0, 2.0), (-2.0, 2.0)),
+            P = 2, Pv = 2, FT = Float64, max_grid_size = (2, 2, 2),
+            ch = 1.0, cp = 0.2, n_subcycles = 2, use_limiter = true,
+        )
+        @test length(sim3.phase[1].patches) == 1
+        init_alfven_wave_3d!(sim3; dB = 0.05, vth = 0.5, Bx0 = 1.0)
+        d3_0 = compute_diagnostics(sim3)
+        dt3 = min(0.01, compute_vlasov_dt(sim3))
+        for _ in 1:3
+            step!(sim3; dt = dt3)
+        end
+        d3_1 = compute_diagnostics(sim3)
+        @test isfinite(d3_1.mass) && isfinite(d3_1.magnetic_energy)
+        @test abs(d3_1.mass - d3_0.mass) / d3_0.mass < 1.0e-2
+        @test d3_1.f_min >= 0.0
+        @test isapprox(AMReX.parallel_reduce_max_real(d3_1.kinetic_energy), AMReX.parallel_reduce_min_real(d3_1.kinetic_energy); rtol = 1.0e-14)
+
+        # M2D.2c: 2-Rank Checkpoint Save -> Load -> Advance Parity
+        ckpt_dir = joinpath(tempdir(), "boltzx_m2d_ckpt_2rank")
+        if myproc == 0
+            rm(ckpt_dir; recursive = true, force = true)
+            mkpath(ckpt_dir)
+        end
+        AMReX.parallel_barrier()
+        save_checkpoint(ckpt_dir, sim1)
+        AMReX.parallel_barrier()
+
+        sim1_re = Simulation(;
+            dim = 1, N_cells = (8,), x_bounds = ((0.0, 10.0),),
+            Nv = (4, 6, 6), v_bounds = ((-2.0, 2.0), (-3.0, 3.0), (-3.0, 3.0)),
+            P = 4, FT = Float64, max_grid_size = 4, Bx0 = 1.0,
+            n_subcycles = 4, use_limiter = true,
+        )
+        load_checkpoint!(ckpt_dir, sim1_re)
+        AMReX.parallel_barrier()
+        if myproc == 0
+            rm(ckpt_dir; recursive = true, force = true)
+        end
+
+        for _ in 1:2
+            step!(sim1; dt = 0.02)
+            step!(sim1_re; dt = 0.02)
+        end
+        d1_cont = compute_diagnostics(sim1)
+        d1_rest = compute_diagnostics(sim1_re)
+        @test isapprox(d1_rest.mass, d1_cont.mass; rtol = 1.0e-12)
+        @test isapprox(d1_rest.kinetic_energy, d1_cont.kinetic_energy; rtol = 1.0e-12)
+        @test isapprox(d1_rest.magnetic_energy, d1_cont.magnetic_energy; rtol = 1.0e-12)
+
         if myproc == 0
             println("MPI_1D3V_RESULT ", d1.mass, " ", d1.kinetic_energy, " ", d1.magnetic_energy)
             println("MPI_2D3V_RESULT ", d2_1.mass, " ", d2_1.kinetic_energy, " ", d2_1.magnetic_energy)
