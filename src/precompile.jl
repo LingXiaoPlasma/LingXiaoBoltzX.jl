@@ -17,8 +17,8 @@ function _make_precompile_patch(::Val{ND}, P::Int, Pv::Int, ::Type{FT}) where {N
     f_bc = [fill(FT(0.5), Pv, Pv, Pv, n_face_nodes, 1, 1) for _ in 1:(2 * ND)]
     bblocks = [[1] for _ in 1:(2 * ND)]
     return PhasePatch{ND, FT}(
-        0, 0:0, 0:0, 0:0, P, Pv, (1, 1, 1), false, 1, 1,
-        f, f0, rhs, coords, nbrs, f_bc, bblocks,
+        0, 0:0, 0:0, 0:0, P, Pv, (1, 1, 1), false, 1, 1, 1.5,
+        f, f0, rhs, coords, nbrs, f_bc, bblocks, [1, 2], [1],
     )
 end
 

@@ -763,6 +763,61 @@ end
     return nothing
 end
 
+@muladd function _compute_moments_sparse_patch!(
+        n_arr, ux_arr, uy_arr, uz_arr,
+        patch::PhasePatch{ND, FT},
+        ξv::SVector{Pv, Float64}, wv::SVector{Pv, Float64},
+        vmin::SVector{3, Float64}, dv::SVector{3, Float64},
+        vol_v::Float64, floor_val::Float64, nn::Int, ::Val{Pv},
+    ) where {ND, FT, Pv}
+    rx, ry, rz = patch.rx, patch.ry, patch.rz
+    nx = length(rx); ny = length(ry)
+    ilo = first(rx); jlo = first(ry); klo = first(rz)
+    offsets = patch.cell_offsets
+    blocks = patch.cell_blocks
+    coords = patch.block_coords
+    f = patch.f
+
+    @inbounds for k in rz, j in ry, i in rx
+        ic = (i - ilo) + nx * ((j - jlo) + ny * (k - klo)) + 1
+        lo = offsets[ic]
+        hi = offsets[ic + 1] - 1
+        for sp in 1:nn
+            s0 = 0.0; s1x = 0.0; s1y = 0.0; s1z = 0.0
+            for idx in lo:hi
+                b = blocks[idx]
+                ivx = Int(coords[4, b]); ivy = Int(coords[5, b]); ivz = Int(coords[6, b])
+                vx = SVector{Pv, Float64}(ntuple(β -> vmin[1] + dv[1] * ((ivx - 1) + (ξv[β] + 1.0) * 0.5), Val(Pv)))
+                vy = SVector{Pv, Float64}(ntuple(γ -> vmin[2] + dv[2] * ((ivy - 1) + (ξv[γ] + 1.0) * 0.5), Val(Pv)))
+                vz = SVector{Pv, Float64}(ntuple(δ -> vmin[3] + dv[3] * ((ivz - 1) + (ξv[δ] + 1.0) * 0.5), Val(Pv)))
+                for δ in 1:Pv
+                    wδ = wv[δ]; vzδ = vz[δ]
+                    for γ in 1:Pv
+                        wγδ = wv[γ] * wδ; vyγ = vy[γ]
+                        t0 = 0.0; tx = 0.0
+                        for β in 1:Pv
+                            fv = Float64(f[β, γ, δ, sp, b]) * wv[β]
+                            t0 += fv
+                            tx += fv * vx[β]
+                        end
+                        s0 += wγδ * t0
+                        s1x += wγδ * tx
+                        s1y += wγδ * vyγ * t0
+                        s1z += wγδ * vzδ * t0
+                    end
+                end
+            end
+            n_val = vol_v * s0
+            inv_n = inv(max(n_val, floor_val))
+            n_arr[i, j, k, sp] = n_val
+            ux_arr[i, j, k, sp] = vol_v * s1x * inv_n
+            uy_arr[i, j, k, sp] = vol_v * s1y * inv_n
+            uz_arr[i, j, k, sp] = vol_v * s1z * inv_n
+        end
+    end
+    return nothing
+end
+
 """
     compute_moments!(fields, ps, basis_v, grid; n_floor=1e-4)
 
@@ -785,14 +840,6 @@ using exact GLL quadrature weights.
     dv = grid.dv
     floor_val = Float64(n_floor)
 
-    any_sparse = any(p -> p.sparse, values(ps.patches))
-    if any_sparse
-        AMReX.set_val!(fields.n[L], 0.0)
-        AMReX.set_val!(fields.ux[L], 0.0)
-        AMReX.set_val!(fields.uy[L], 0.0)
-        AMReX.set_val!(fields.uz[L], 0.0)
-    end
-
     AMReX.each_fab(fields.n[L]) do mfi, vbx, n_arr
         gid = Int(AMReX.index(mfi))
         patch = ps.patches[gid]
@@ -807,49 +854,10 @@ using exact GLL quadrature weights.
             )
             return
         end
-
-        coords = patch.block_coords
-        f = patch.f
-        @inbounds for b in 1:patch.n_active
-            ci = Int(coords[1, b]); cj = Int(coords[2, b]); ck = Int(coords[3, b])
-            ivx = Int(coords[4, b]); ivy = Int(coords[5, b]); ivz = Int(coords[6, b])
-
-            vx = SVector{Pv, Float64}(ntuple(β -> vmin[1] + dv[1] * ((ivx - 1) + (ξv[β] + 1.0) * 0.5), Val(Pv)))
-            vy = SVector{Pv, Float64}(ntuple(γ -> vmin[2] + dv[2] * ((ivy - 1) + (ξv[γ] + 1.0) * 0.5), Val(Pv)))
-            vz = SVector{Pv, Float64}(ntuple(δ -> vmin[3] + dv[3] * ((ivz - 1) + (ξv[δ] + 1.0) * 0.5), Val(Pv)))
-
-            for sp in 1:nn
-                s0 = 0.0; s1x = 0.0; s1y = 0.0; s1z = 0.0
-                for δ in 1:Pv
-                    wδ = wv[δ]; vzδ = vz[δ]
-                    for γ in 1:Pv
-                        wγδ = wv[γ] * wδ; vyγ = vy[γ]
-                        t0 = 0.0; tx = 0.0
-                        for β in 1:Pv
-                            fv = Float64(f[β, γ, δ, sp, b]) * wv[β]
-                            t0 += fv
-                            tx += fv * vx[β]
-                        end
-                        s0 += wγδ * t0
-                        s1x += wγδ * tx
-                        s1y += wγδ * vyγ * t0
-                        s1z += wγδ * vzδ * t0
-                    end
-                end
-                n_arr[ci, cj, ck, sp] += vol_v * s0
-                ux_arr[ci, cj, ck, sp] += vol_v * s1x
-                uy_arr[ci, cj, ck, sp] += vol_v * s1y
-                uz_arr[ci, cj, ck, sp] += vol_v * s1z
-            end
-        end
-
-        rx, ry, rz = AMReX.bounds(vbx)
-        @inbounds for sp in 1:nn, k in rz, j in ry, i in rx
-            inv_n = inv(max(n_arr[i, j, k, sp], floor_val))
-            ux_arr[i, j, k, sp] *= inv_n
-            uy_arr[i, j, k, sp] *= inv_n
-            uz_arr[i, j, k, sp] *= inv_n
-        end
+        _compute_moments_sparse_patch!(
+            n_arr, ux_arr, uy_arr, uz_arr,
+            patch, ξv, wv, vmin, dv, vol_v, floor_val, nn, Val(Pv),
+        )
     end
     return nothing
 end

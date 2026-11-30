@@ -26,12 +26,13 @@ mutable struct PhasePatch{ND, FT <: AbstractFloat}
     const Nv::NTuple{3, Int}
     const sparse::Bool
     n_active::Int
-    const max_blocks::Int
+    max_blocks::Int
+    const growth_factor::Float64
     f::Array{FT, 5}              # (Pv, Pv, Pv, P^ND, max_blocks)
     f0::Array{FT, 5}             # (Pv, Pv, Pv, P^ND, max_blocks)
     rhs::Array{FT, 5}            # (Pv, Pv, Pv, P^ND, max_blocks) or empty if low_storage
-    const block_coords::Matrix{Int32}  # (6, max_blocks): (i, j, k, ivx, ivy, ivz)
-    const neighbors::Matrix{Int32}     # (2*(ND+3), max_blocks): (±x[,±y[,±z]], ±vx, ±vy, ±vz)
+    block_coords::Matrix{Int32}  # (6, max_blocks): (i, j, k, ivx, ivy, ivz)
+    neighbors::Matrix{Int32}     # (2*(ND+3), max_blocks): (±x[,±y[,±z]], ±vx, ±vy, ±vz)
     # Exterior face trace buffers for patch boundaries:
     # 1D: (xm, xp), 2D: (xm, xp, ym, yp), 3D: (xm, xp, ym, yp, zm, zp)
     # Shape: (Pv, Pv, Pv, P^(ND-1), n_face_spatial_cells, Nvx*Nvy*Nvz)
@@ -39,6 +40,9 @@ mutable struct PhasePatch{ND, FT <: AbstractFloat}
     # Cached lists of active block indices touching lo/hi faces along each spatial axis:
     # boundary_blocks[2*ax - 1] => blocks at plo, boundary_blocks[2*ax] => blocks at phi
     const boundary_blocks::Vector{Vector{Int}}
+    # Cached per-cell CSR index over active blocks (1-based cell index -> slice in cell_blocks)
+    const cell_offsets::Vector{Int}
+    const cell_blocks::Vector{Int}
 end
 
 @inline function _v_linear(ivx::Integer, ivy::Integer, ivz::Integer, Nv::NTuple{3, Int})::Int
@@ -57,12 +61,115 @@ end
     return (i - first(rx) + 1) + length(rx) * (j - first(ry))
 end
 
+"""
+    rebuild_csr!(patch::PhasePatch)
+
+Rebuild the per-cell CSR index `(cell_offsets, cell_blocks)` over `1:patch.n_active`
+in O(`n_active` + `n_cells`) time with zero dictionary allocations.
+"""
+function rebuild_csr!(patch::PhasePatch)
+    nx = length(patch.rx)
+    ny = length(patch.ry)
+    ilo = first(patch.rx)
+    jlo = first(patch.ry)
+    klo = first(patch.rz)
+    n_cells = nx * ny * length(patch.rz)
+    offsets = patch.cell_offsets
+    blocks = patch.cell_blocks
+    n_act = patch.n_active
+
+    @inbounds for c in 1:(n_cells + 1)
+        offsets[c] = 0
+    end
+    if n_act == 0
+        @inbounds for c in 1:(n_cells + 1)
+            offsets[c] = 1
+        end
+        empty!(blocks)
+        return nothing
+    end
+
+    coords = patch.block_coords
+    @inbounds for b in 1:n_act
+        ic = (Int(coords[1, b]) - ilo) + nx * ((Int(coords[2, b]) - jlo) + ny * (Int(coords[3, b]) - klo)) + 1
+        offsets[ic + 1] += 1
+    end
+    offsets[1] = 1
+    @inbounds for c in 1:n_cells
+        offsets[c + 1] += offsets[c]
+    end
+    resize!(blocks, n_act)
+    @inbounds for b in 1:n_act
+        ic = (Int(coords[1, b]) - ilo) + nx * ((Int(coords[2, b]) - jlo) + ny * (Int(coords[3, b]) - klo)) + 1
+        pos = offsets[ic]
+        blocks[pos] = b
+        offsets[ic] = pos + 1
+    end
+    @inbounds for c in n_cells:-1:2
+        offsets[c] = offsets[c - 1]
+    end
+    offsets[1] = 1
+    return nothing
+end
+
+"""
+    ensure_patch_capacity!(patch::PhasePatch, required::Int; growth_factor=patch.growth_factor) -> PhasePatch
+
+Grow `patch`'s block capacity in place when `required > patch.max_blocks`, preserving all
+`1:patch.n_active` block data and coordinates. Handles `low_storage = true` (empty `rhs`).
+"""
+function ensure_patch_capacity!(
+        patch::PhasePatch{ND, FT},
+        required::Int;
+        growth_factor::Float64 = patch.growth_factor,
+    ) where {ND, FT}
+    required <= patch.max_blocks && return patch
+    n_dense = length(patch.rx) * length(patch.ry) * length(patch.rz) * prod(patch.Nv)
+    required <= n_dense || throw(ArgumentError(
+        "Requested phase block capacity $required exceeds dense patch block count $n_dense",
+    ))
+    new_cap = min(n_dense, max(required, ceil(Int, max(patch.max_blocks, 1) * growth_factor)))
+    n_act = patch.n_active
+    n_sp_nodes = patch.P^ND
+    Pv = patch.Pv
+
+    f_new = zeros(FT, Pv, Pv, Pv, n_sp_nodes, new_cap)
+    f0_new = zeros(FT, Pv, Pv, Pv, n_sp_nodes, new_cap)
+    c_new = zeros(Int32, 6, new_cap)
+    nbrs_new = zeros(Int32, 2 * (ND + 3), new_cap)
+
+    if n_act > 0
+        copyto!(@view(f_new[:, :, :, :, 1:n_act]), @view(patch.f[:, :, :, :, 1:n_act]))
+        copyto!(@view(f0_new[:, :, :, :, 1:n_act]), @view(patch.f0[:, :, :, :, 1:n_act]))
+        copyto!(@view(c_new[:, 1:n_act]), @view(patch.block_coords[:, 1:n_act]))
+        copyto!(@view(nbrs_new[:, 1:n_act]), @view(patch.neighbors[:, 1:n_act]))
+    end
+    if !isempty(patch.rhs)
+        rhs_new = zeros(FT, Pv, Pv, Pv, n_sp_nodes, new_cap)
+        n_act > 0 && copyto!(@view(rhs_new[:, :, :, :, 1:n_act]), @view(patch.rhs[:, :, :, :, 1:n_act]))
+        patch.rhs = rhs_new
+    end
+
+    patch.f = f_new
+    patch.f0 = f0_new
+    patch.block_coords = c_new
+    patch.neighbors = nbrs_new
+    patch.max_blocks = new_cap
+    return patch
+end
+
 function _build_patch_neighbors!(
         patch::PhasePatch{ND, FT},
         periodic_v::Bool,
     ) where {ND, FT}
     n_act = patch.n_active
-    n_act == 0 && return nothing
+    if n_act == 0
+        for lst in patch.boundary_blocks
+            empty!(lst)
+        end
+        rebuild_csr!(patch)
+        return nothing
+    end
     coords = patch.block_coords
     nbrs = patch.neighbors
     fill!(nbrs, Int32(0))
@@ -144,6 +251,7 @@ function _build_patch_neighbors!(
             ck == khi && push!(patch.boundary_blocks[6], b)
         end
     end
+    rebuild_csr!(patch)
     return nothing
 end
 
@@ -174,13 +282,16 @@ function create_phase_patch(
         sparse::Bool = false,
         max_blocks::Int = 0,
         low_storage::Bool = false,
+        sparse_growth_factor::Real = 1.5,
     ) where {ND, FT <: AbstractFloat}
+    gf = Float64(sparse_growth_factor)
+    gf > 1.0 || throw(ArgumentError("sparse_growth_factor must be > 1.0, got $sparse_growth_factor"))
     rx, ry, rz = AMReX.bounds(vbx)
     P, Pv = grid.P, grid.Pv
     nvx, nvy, nvz = grid.Nv
     nx, ny, nz = length(rx), length(ry), length(rz)
     n_dense = nx * ny * nz * nvx * nvy * nvz
-    cap = sparse ? (max_blocks > 0 ? max_blocks : n_dense) : n_dense
+    cap = sparse ? (max_blocks > 0 ? min(max_blocks, n_dense) : n_dense) : n_dense
 
     n_sp_nodes = P^ND
     f = zeros(FT, Pv, Pv, Pv, n_sp_nodes, cap)
@@ -205,9 +316,11 @@ function create_phase_patch(
     end
 
     bblocks = [Int[] for _ in 1:(2 * ND)]
+    cell_offsets = ones(Int, nx * ny * nz + 1)
+    cell_blocks = Int[]
     patch = PhasePatch{ND, FT}(
-        gid, rx, ry, rz, P, Pv, grid.Nv, sparse, n_act, cap,
-        f, f0, rhs, coords, nbrs, f_bc, bblocks,
+        gid, rx, ry, rz, P, Pv, grid.Nv, sparse, n_act, cap, gf,
+        f, f0, rhs, coords, nbrs, f_bc, bblocks, cell_offsets, cell_blocks,
     )
     if !sparse
         _build_patch_neighbors!(patch, grid.periodic_v)
@@ -385,6 +498,7 @@ function PhaseSpaceLevel(
         lev::Int;
         sparse::Bool = false,
         max_blocks_per_cell::Int = 0,
+        sparse_growth_factor::Real = 1.5,
         low_storage::Bool = false,
         chunk_v::Int = 8,
     ) where {ND, FT <: AbstractFloat}
@@ -402,10 +516,11 @@ function PhaseSpaceLevel(
         vbx = AMReX.get_box(ba, Int64(g))
         rx, ry, rz = AMReX.bounds(vbx)
         ncells = length(rx) * length(ry) * length(rz)
-        cap = max_blocks_per_cell > 0 ? ncells * max_blocks_per_cell : 0
+        cap = max_blocks_per_cell > 0 ? min(ncells * max_blocks_per_cell, ncells * nv_tot) : 0
         p = create_phase_patch(
             FT, g, vbx, grid;
             sparse = sparse, max_blocks = cap, low_storage = low_storage,
+            sparse_growth_factor = sparse_growth_factor,
         )
         patches[g] = p
         push!(patch_list, p)
@@ -893,20 +1008,19 @@ function _compact_patch!(patch::PhasePatch{ND, FT}, keep::Vector{Int}, periodic_
     n_new = length(keep)
     if n_new == 0
         patch.n_active = 0
+        _build_patch_neighbors!(patch, periodic_v)
         return nothing
     end
-    if keep != collect(1:n_new)
-        f_new = zeros(FT, size(patch.f)...)
-        f0_new = zeros(FT, size(patch.f0)...)
-        c_new = zeros(Int32, 6, patch.max_blocks)
-        @inbounds for (dst, src) in enumerate(keep)
-            f_new[:, :, :, :, dst] .= @view patch.f[:, :, :, :, src]
-            f0_new[:, :, :, :, dst] .= @view patch.f0[:, :, :, :, src]
-            c_new[:, dst] .= @view patch.block_coords[:, src]
+    # `keep` is ascending (`dst <= src`), so in-place compaction preserves data without full copies
+    f = patch.f
+    f0 = patch.f0
+    coords = patch.block_coords
+    @inbounds for (dst, src) in enumerate(keep)
+        if dst != src
+            f[:, :, :, :, dst] .= @view f[:, :, :, :, src]
+            f0[:, :, :, :, dst] .= @view f0[:, :, :, :, src]
+            coords[:, dst] .= @view coords[:, src]
         end
-        copyto!(patch.f, f_new)
-        copyto!(patch.f0, f0_new)
-        copyto!(patch.block_coords, c_new)
     end
     patch.n_active = n_new
     _build_patch_neighbors!(patch, periodic_v)
@@ -976,11 +1090,11 @@ function activate_halo_blocks!(
         end
 
         isempty(reqs) && continue
-        avail = patch.max_blocks - n_act
-        avail <= 0 && continue
+        ensure_patch_capacity!(patch, n_act + length(reqs))
+        coords = patch.block_coords
+        f = patch.f
         added = 0
         for t in reqs
-            added >= avail && break
             added += 1
             bn = n_act + added
             for d in 1:6
@@ -1162,7 +1276,11 @@ function set_cells_maxwellian!(
                 for (ivx, ivy, ivz) in req_v
                     key = (Int32(i), Int32(j), Int32(k), Int32(ivx), Int32(ivy), Int32(ivz))
                     b = get(bmap, key, 0)
-                    if b == 0 && patch.n_active < patch.max_blocks
+                    if b == 0
+                        ensure_patch_capacity!(patch, patch.n_active + 1)
+                        coords = patch.block_coords
+                        f = patch.f
+                        f0 = patch.f0
                         patch.n_active += 1
                         b = patch.n_active
                         @inbounds begin
@@ -1172,7 +1290,6 @@ function set_cells_maxwellian!(
                         bmap[key] = b
                         added = true
                     end
-                    b == 0 && continue
                     @inbounds for sp in 1:nn
                         nv = max(0.0, Float64(n_arr[i, j, k, sp]))
                         ux = Float64(ux_arr[i, j, k, sp])

@@ -37,6 +37,8 @@ function MultiSpeciesState(
         species::Vector{IonSpecies},
         grid::DGGrid{ND};
         sparse::Bool = false,
+        max_blocks_per_cell::Int = 0,
+        sparse_growth_factor::Real = 1.5,
         low_storage::Bool = false,
         chunk_v::Int = 8,
     ) where {ND, FT <: AbstractFloat}
@@ -44,8 +46,14 @@ function MultiSpeciesState(
     nlev = n_levels(grid)
     nn = grid.P^ND
     phases = [
-        [PhaseSpaceLevel(FT, grid, lev; sparse = sparse, low_storage = low_storage, chunk_v = chunk_v) for lev in 0:(nlev - 1)]
-            for _ in 1:ns
+        [
+            PhaseSpaceLevel(
+                FT, grid, lev;
+                sparse = sparse, max_blocks_per_cell = max_blocks_per_cell,
+                sparse_growth_factor = sparse_growth_factor,
+                low_storage = low_storage, chunk_v = chunk_v,
+            ) for lev in 0:(nlev - 1)
+        ] for _ in 1:ns
     ]
     alloc_s() = [[allocate_field_mf(grid, lev, nn, 1; init_val = 0.0) for lev in 0:(nlev - 1)] for _ in 1:ns]
     return MultiSpeciesState{ND, FT}(species, phases, alloc_s(), alloc_s(), alloc_s(), alloc_s())

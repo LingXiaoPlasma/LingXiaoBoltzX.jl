@@ -738,6 +738,7 @@ function solve_fields_subcycled!(
         n_floor::Real = 1.0e-4,
         pre_ohm_fn = nothing,
         post_ohm_fn = nothing,
+        stage_flux_fn = nothing,
     ) where {ND, P}
     L = lev + 1
     nn = fields.n_nodes
@@ -756,6 +757,7 @@ function solve_fields_subcycled!(
         )
         post_ohm_fn !== nothing && post_ohm_fn(lev)
         faraday_glm_rhs!(fields, basis, grid, lev; eta_h = eta_h, upwind_fields = upwind_fields)
+        stage_flux_fn !== nothing && stage_flux_fn(lev, dt_sub / 6.0)
         _fused_field_rk_update!(Bx, By, Bz, psi, Bx0, By0, Bz0, psi0, rBx, rBy, rBz, rPsi, nn, Val(ND), 1, dt_sub)
 
         # Stage 2: B <- 3/4 B0 + 1/4 B + 1/4 dt_sub L(B)
@@ -767,6 +769,7 @@ function solve_fields_subcycled!(
         )
         post_ohm_fn !== nothing && post_ohm_fn(lev)
         faraday_glm_rhs!(fields, basis, grid, lev; eta_h = eta_h, upwind_fields = upwind_fields)
+        stage_flux_fn !== nothing && stage_flux_fn(lev, dt_sub / 6.0)
         _fused_field_rk_update!(Bx, By, Bz, psi, Bx0, By0, Bz0, psi0, rBx, rBy, rBz, rPsi, nn, Val(ND), 2, dt_sub)
 
         # Stage 3: B <- 1/3 B0 + 2/3 B + 2/3 dt_sub L(B)
@@ -778,6 +781,7 @@ function solve_fields_subcycled!(
         )
         post_ohm_fn !== nothing && post_ohm_fn(lev)
         faraday_glm_rhs!(fields, basis, grid, lev; eta_h = eta_h, upwind_fields = upwind_fields)
+        stage_flux_fn !== nothing && stage_flux_fn(lev, (2.0 / 3.0) * dt_sub)
         _fused_field_rk_update!(Bx, By, Bz, psi, Bx0, By0, Bz0, psi0, rBx, rBy, rBz, rPsi, nn, Val(ND), 3, dt_sub)
     end
 
@@ -815,6 +819,9 @@ function solve_fields_implicit_midpoint!(
         upwind_fields::Bool = false,
         n_floor::Real = 1.0e-4,
         rtol::Real = 1.0e-9,
+        pre_ohm_fn = nothing,
+        post_ohm_fn = nothing,
+        stage_flux_fn = nothing,
     ) where {ND, P}
     L = lev + 1
     nn = fields.n_nodes
@@ -848,7 +855,9 @@ function solve_fields_implicit_midpoint!(
     end
     function eval_L(v)
         unpack_state!(state_mfs, v)
+        pre_ohm_fn !== nothing && pre_ohm_fn(lev)
         compute_ohm_electric_field!(fields, basis, grid, lev; ohm_kw...)
+        post_ohm_fn !== nothing && post_ohm_fn(lev)
         faraday_glm_rhs!(fields, basis, grid, lev; far_kw...)
         return pack_state(rhs_mfs)
     end
@@ -879,8 +888,14 @@ function solve_fields_implicit_midpoint!(
         B_mid .+= dB
     end
 
+    if stage_flux_fn !== nothing
+        eval_L(B_mid)
+        stage_flux_fn(lev, dt_f)
+    end
     B_next = 2.0 .* B_mid .- Bn
     unpack_state!(state_mfs, B_next)
+    pre_ohm_fn !== nothing && pre_ohm_fn(lev)
     compute_ohm_electric_field!(fields, basis, grid, lev; ohm_kw...)
+    post_ohm_fn !== nothing && post_ohm_fn(lev)
     return nothing
 end

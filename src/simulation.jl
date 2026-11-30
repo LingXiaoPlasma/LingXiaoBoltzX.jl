@@ -54,7 +54,10 @@ mutable struct Simulation{ND, FT <: AbstractFloat, P, Pv, Mx, Mv, M64, U <: Abst
     const f_spawn::Float64
     const f_prune::Float64
     const chunk_v::Int
+    const max_blocks_per_cell::Int
+    const sparse_growth_factor::Float64
     const amr_subcycle::Bool
+    const amr_mortar_plans::Dict{Int, AMRMortarPlan}
     const timer::TimerOutput
 end
 
@@ -118,6 +121,8 @@ function Simulation(;
         f_spawn::Real = 1.0e-7,
         f_prune::Real = 1.0e-9,
         chunk_v::Int = 8,
+        max_blocks_per_cell::Int = 0,
+        sparse_growth_factor::Real = 1.5,
         amr_subcycle::Bool = false,
         refine_boxes::Vector{NTuple{6, Float64}} = NTuple{6, Float64}[],
         units::AbstractUnitSystem = NormalizedUnits(),
@@ -137,6 +142,10 @@ function Simulation(;
         throw(ArgumentError("Unsupported electron_model :$electron_model"))
     bc_type in (:outflow, :reflect, :reflect_odd) ||
         throw(ArgumentError("Unsupported bc_type :$bc_type"))
+    max_blocks_per_cell >= 0 ||
+        throw(ArgumentError("max_blocks_per_cell must be >= 0 (got $max_blocks_per_cell)"))
+    gf = Float64(sparse_growth_factor)
+    gf > 1.0 || throw(ArgumentError("sparse_growth_factor must be > 1.0 (got $sparse_growth_factor)"))
 
     grid = if grid_override !== nothing
         grid_override::DGGrid{dim}
@@ -181,9 +190,17 @@ function Simulation(;
 
     nlev = n_levels(grid)
     low_st = (stepper in (:lowstorage_rk2, :poisson_rk2, :quasineutral))
-    ms_state = species === nothing ? nothing : MultiSpeciesState(FT, species, grid; sparse = sparse, low_storage = low_st, chunk_v = chunk_v)
+    ms_state = species === nothing ? nothing : MultiSpeciesState(
+        FT, species, grid;
+        sparse = sparse, max_blocks_per_cell = max_blocks_per_cell,
+        sparse_growth_factor = gf, low_storage = low_st, chunk_v = chunk_v,
+    )
     phase = ms_state !== nothing ? ms_state.phases[1] : [
-            PhaseSpaceLevel(FT, grid, lev; sparse = sparse, low_storage = low_st, chunk_v = chunk_v)
+            PhaseSpaceLevel(
+                FT, grid, lev;
+                sparse = sparse, max_blocks_per_cell = max_blocks_per_cell,
+                sparse_growth_factor = gf, low_storage = low_st, chunk_v = chunk_v,
+            )
             for lev in 0:(nlev - 1)
         ]
     obs_masks = obstacle === nothing ? nothing : build_obstacle_masks(obstacle, bx_f64, grid)
@@ -207,7 +224,7 @@ function Simulation(;
         Float64(eta), Float64(eta_h), upwind_fields, Float64(n_floor), Float64(n_bg),
         poisson_method, bc_type, bcs, obstacle, obs_masks, collisions, ion_source,
         ionosphere_eff, ms_state, sparse, adapt_sparse, Float64(f_spawn), Float64(f_prune),
-        chunk_v, amr_subcycle, TimerOutput(),
+        chunk_v, max_blocks_per_cell, gf, amr_subcycle, Dict{Int, AMRMortarPlan}(), TimerOutput(),
     )
 end
 
@@ -230,7 +247,10 @@ function LingXiaoBase.step!(
     sim.dt = dt_val
 
     if use_subcycle
-        subcycle_amr_step!(sim, dt_val)
+        subcycle_amr_step!(
+            sim, dt_val;
+            pre_ohm_fn = pre_ohm_fn, post_ohm_fn = post_ohm_fn, pin_phase_fn = pin_phase_fn,
+        )
     elseif sim.stepper === :ssprk3
         ssp_rk3_hybrid_step!(
             sim, dt_val;
@@ -254,9 +274,10 @@ function LingXiaoBase.step!(
     end
 
     if sim.sparse && sim.adapt_sparse
-        for lev in 0:finest_level(sim.grid)
-            activate_halo_blocks!(sim.phase[lev + 1], sim.grid; f_spawn = sim.f_spawn)
-            prune_empty_blocks!(sim.phase[lev + 1], sim.grid; f_prune = sim.f_prune)
+        phase_lists = sim.multispecies !== nothing ? sim.multispecies.phases : (sim.phase,)
+        for pl in phase_lists, lev in 0:finest_level(sim.grid)
+            activate_halo_blocks!(pl[lev + 1], sim.grid; f_spawn = sim.f_spawn)
+            prune_empty_blocks!(pl[lev + 1], sim.grid; f_prune = sim.f_prune)
         end
     end
 
@@ -300,10 +321,14 @@ function LingXiaoBase.reallocate_fields!(sim::Simulation{ND, FT}) where {ND, FT}
         for lev in 0:(nlev - 1)
             pl[lev + 1] = PhaseSpaceLevel(
                 FT, grid, lev;
-                sparse = sim.sparse, low_storage = low_st, chunk_v = sim.chunk_v,
+                sparse = sim.sparse,
+                max_blocks_per_cell = sim.max_blocks_per_cell,
+                sparse_growth_factor = sim.sparse_growth_factor,
+                low_storage = low_st, chunk_v = sim.chunk_v,
             )
         end
     end
+    empty!(sim.amr_mortar_plans)
     if ms !== nothing
         for s in 1:length(ms.species)
             for sv in (ms.n_s[s], ms.ux_s[s], ms.uy_s[s], ms.uz_s[s])
@@ -413,7 +438,7 @@ function _seed_patch_from_fn!(
             end
         end
         alist = sort!(collect(active))
-        @assert length(alist) <= patch.max_blocks "Sparse seed requires $(length(alist)) > max_blocks $(patch.max_blocks)"
+        ensure_patch_capacity!(patch, length(alist))
         patch.n_active = length(alist)
         coords = patch.block_coords
         f = patch.f

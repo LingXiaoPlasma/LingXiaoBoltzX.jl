@@ -319,4 +319,137 @@ using LingXiaoBoltzX
         init_maxwellian!(s_ms; B_fn = (x, y, z) -> (2.0, 0.0, 0.0), vth = 0.5)
         @test compute_level_vlasov_dt(s_ms, 0) < compute_level_vlasov_dt(s1, 0)
     end
+
+    @testset "M3B.1: Sparse Capacity Growth, CSR, AMRMortarPlan, Multi-Box Reflux & Hook Forwarding" begin
+        # 1. Sparse max_blocks_per_cell + dynamic capacity growth + CSR + checkpoint + moment parity
+        s_sp = Simulation(;
+            dim = 1, N_cells = (4,), x_bounds = ((0.0, 2.0),),
+            Nv = (4, 4, 4), v_bounds = ((-3.0, 3.0), (-3.0, 3.0), (-3.0, 3.0)),
+            P = 3, Pv = 3, max_grid_size = 4,
+            sparse = true, max_blocks_per_cell = 2, sparse_growth_factor = 1.5,
+        )
+        p0 = s_sp.phase[1].patches[0]
+        n_dense = length(p0.rx) * prod(s_sp.grid.Nv)
+        @test p0.max_blocks == 4 * 2 && p0.max_blocks < n_dense
+        @test p0.growth_factor == 1.5
+
+        init_maxwellian!(s_sp; n_fn = (x, y, z) -> 1.0, vth = 0.8, f_thresh = 1.0e-8)
+        @test p0.n_active > 8
+        @test p0.max_blocks >= p0.n_active
+        @test p0.cell_offsets[end] == p0.n_active + 1
+
+        spawned = activate_halo_blocks!(s_sp.phase[1], s_sp.grid; f_spawn = 1.0e-12)
+        @test spawned >= 0
+        @test p0.max_blocks >= p0.n_active
+        @test p0.cell_offsets[end] == p0.n_active + 1
+
+        compute_moments!(s_sp.fields, s_sp.phase[1], s_sp.basis_v, s_sp.grid)
+        s_den = Simulation(;
+            dim = 1, N_cells = (4,), x_bounds = ((0.0, 2.0),),
+            Nv = (4, 4, 4), v_bounds = ((-3.0, 3.0), (-3.0, 3.0), (-3.0, 3.0)),
+            P = 3, Pv = 3, max_grid_size = 4, sparse = false,
+        )
+        init_maxwellian!(s_den; n_fn = (x, y, z) -> 1.0, vth = 0.8)
+        compute_moments!(s_den.fields, s_den.phase[1], s_den.basis_v, s_den.grid)
+        max_n_err = Ref(0.0)
+        AMReX.each_fab(s_sp.fields.n[1]) do mfi, vbx, n_s
+            n_d = AMReX.array4(s_den.fields.n[1], mfi)
+            rx, ry, rz = AMReX.bounds(vbx)
+            for k in rz, j in ry, i in rx, sp in 1:3
+                max_n_err[] = max(max_n_err[], abs(n_s[i, j, k, sp] - n_d[i, j, k, sp]))
+            end
+        end
+        @test max_n_err[] < 1.0e-5
+
+        ckpt_dir = mktempdir()
+        save_checkpoint(ckpt_dir, s_sp)
+        s_sp_small = Simulation(;
+            dim = 1, N_cells = (4,), x_bounds = ((0.0, 2.0),),
+            Nv = (4, 4, 4), v_bounds = ((-3.0, 3.0), (-3.0, 3.0), (-3.0, 3.0)),
+            P = 3, Pv = 3, max_grid_size = 4,
+            sparse = true, max_blocks_per_cell = 1, sparse_growth_factor = 1.5,
+        )
+        load_checkpoint!(ckpt_dir, s_sp_small)
+        @test s_sp_small.phase[1].patches[0].n_active == p0.n_active
+        @test s_sp_small.phase[1].patches[0].max_blocks >= p0.n_active
+        rm(ckpt_dir; recursive = true, force = true)
+
+        # 2. Multi-box 2D AMR subcycled reflux (mass + ∫ B dV conservation) & hook forwarding
+        # Coarse 8x8 -> fine 16x16 in [π/2, 3π/2]^2 (8x8 fine cells) with max_grid_size=4 splits fine into 4 boxes!
+        sim_mb = Simulation(;
+            dim = 2, N_cells = (8, 8), x_bounds = ((0.0, 2π), (0.0, 2π)),
+            Nv = (2, 2, 2), v_bounds = ((-2.5, 2.5), (-2.5, 2.5), (-2.5, 2.5)),
+            P = 3, Pv = 2, max_grid_size = 4, max_level = 1,
+            periodic_v = true, amr_subcycle = true, n_subcycles = 2, upwind_fields = false, eta_h = 0.0,
+            use_limiter = false,
+            refine_boxes = [(0.5π, 0.5π, 0.0, 1.5π, 1.5π, 1.0)],
+        )
+        @test n_levels(sim_mb.grid) == 2
+        @test AMReX.size(AMReX.box_array(sim_mb.grid, 1)) > 1  # Multi-box refined level!
+
+        init_maxwellian!(
+            sim_mb;
+            n_fn = (x, y, z) -> 1.0 + 0.15 * sin(x) * cos(y),
+            B_fn = (x, y, z) -> (0.2 * sin(y), 0.3 * cos(x), 0.1 * sin(x + y)),
+            vth = 0.6,
+        )
+
+        function _integrate_lev0_B(sim)
+            P = sim.grid.P
+            w = sim.basis_f64.w
+            dx = AMReX.cell_sizes(sim.grid, 0)
+            jac = 0.25 * dx[1] * dx[2]
+            ibx = 0.0; iby = 0.0; ibz = 0.0
+            AMReX.each_fab(sim.fields.Bx[1]) do mfi, vbx, bx_a
+                by_a = AMReX.array4(sim.fields.By[1], mfi)
+                bz_a = AMReX.array4(sim.fields.Bz[1], mfi)
+                rx, ry, rz = AMReX.bounds(vbx)
+                for k in rz, j in ry, i in rx
+                    for ay in 1:P, ax in 1:P
+                        sp = node_index_2d(ax, ay, P)
+                        wt = jac * w[ax] * w[ay]
+                        ibx += wt * bx_a[i, j, k, sp]
+                        iby += wt * by_a[i, j, k, sp]
+                        ibz += wt * bz_a[i, j, k, sp]
+                    end
+                end
+            end
+            return (ibx, iby, ibz)
+        end
+
+        d0 = compute_diagnostics(sim_mb; lev = 0)
+        b0 = _integrate_lev0_B(sim_mb)
+
+        pre_levs = Int[]; post_levs = Int[]; pin_ts = Float64[]
+        step!(
+            sim_mb; dt = 1.0e-3,
+            pre_ohm_fn = l -> push!(pre_levs, l),
+            post_ohm_fn = l -> push!(post_levs, l),
+            pin_phase_fn = t -> push!(pin_ts, t),
+        )
+        @test haskey(sim_mb.amr_mortar_plans, 1)
+        @test 0 in pre_levs && 1 in pre_levs
+        @test 0 in post_levs && 1 in post_levs
+        @test !isempty(pin_ts) && 0.0 in pin_ts
+
+        d1 = compute_diagnostics(sim_mb; lev = 0)
+        b1 = _integrate_lev0_B(sim_mb)
+        @test d1.mass ≈ d0.mass rtol = 1.0e-12
+        @test b1[1] ≈ b0[1] atol = 1.0e-12
+        @test b1[2] ≈ b0[2] atol = 1.0e-12
+        @test b1[3] ≈ b0[3] atol = 1.0e-12
+
+        regrid_simulation!(
+            sim_mb,
+            (lev, tags, t) -> begin
+                AMReX.each_fab(tags) do _, vbx, tarr
+                    rx, ry, rz = AMReX.bounds(vbx)
+                    for k in rz, j in ry, i in rx
+                        (2 <= i <= 5 && 2 <= j <= 5) && (tarr[i, j, k, 1] = Int8(AMReX.TagSet))
+                    end
+                end
+            end,
+        )
+        @test isempty(sim_mb.amr_mortar_plans)
+    end
 end

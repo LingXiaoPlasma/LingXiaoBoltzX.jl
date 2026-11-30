@@ -91,7 +91,8 @@ export electron_mobility_tensor, initialize_electron_pressure!,
     advance_electron_pressure_pe!, advance_electron_pressure_cgl!,
     cgl_pressure_divergence!, apply_inertial_screening!
 export PhasePatch, PhaseSpaceLevel, exchange_vlasov_ghosts!, active_block_ratio
-export activate_halo_blocks!, prune_empty_blocks!, set_cells_maxwellian!, reallocate_fields!, units
+export activate_halo_blocks!, prune_empty_blocks!, set_cells_maxwellian!, reallocate_fields!, units,
+    ensure_patch_capacity!, rebuild_csr!
 export spatial_derivative_mf!, compute_current_density!, compute_ohm_electric_field!,
     faraday_glm_rhs!, solve_fields_subcycled!, solve_fields_implicit_midpoint!,
     compute_faraday_nsub
@@ -105,7 +106,8 @@ export prolongate_dg_1d!, restrict_dg_1d!, prolongate_dg_2d!, restrict_dg_2d!,
     prolongate_dg_fields!, prolongate_vlasov_from_coarse!,
     average_down_dg_fields!, average_down_dg_vlasov!,
     fill_coarse_fine_mortar_fields!, fill_coarse_fine_mortar_vlasov!,
-    reflux_coarse_fine_vlasov!, regrid_simulation!,
+    AMRMortarPlan, build_amr_mortar_plan, SubcycleFieldFluxReg,
+    reflux_coarse_fine_vlasov!, reflux_coarse_fine_fields!, regrid_simulation!,
     compute_level_vlasov_dt, compute_subcycle_dt, subcycle_amr_step!,
     tag_by_current!, tag_by_density_gradient!, tag_by_modal_sensor!, RegridCallback
 export compute_vlasov_dt, ssp_rk3_hybrid_step!, ssp_rk2_lowstorage_hybrid_step!,

@@ -266,9 +266,7 @@ end
 
 function _unpack_phase_patch!(patch::PhasePatch, data::AbstractDict, periodic_v::Bool)
     na = Int(data["n_active"])
-    na <= patch.max_blocks || throw(
-        ArgumentError("Checkpoint patch n_active=$na exceeds allocated max_blocks=$(patch.max_blocks)"),
-    )
+    ensure_patch_capacity!(patch, na)
     patch.n_active = na
     if na > 0
         patch.f[:, :, :, :, 1:na] .= data["f"]
@@ -415,6 +413,7 @@ function load_checkpoint!(dir::AbstractString, sim; restore_hierarchy::Bool = tr
         for (gid, pdata) in patch_data[lev + 1]
             patch = ps.patches[gid]
             na = Int(pdata.n_active)
+            ensure_patch_capacity!(patch, na)
             patch.n_active = na
             patch.f[:, :, :, :, 1:na] .= pdata.f
             patch.f0[:, :, :, :, 1:na] .= pdata.f
