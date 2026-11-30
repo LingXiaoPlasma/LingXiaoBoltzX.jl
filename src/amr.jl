@@ -557,6 +557,36 @@ end
     end
 end
 
+function _get_or_alloc_sparse_block!(
+        patch::PhasePatch,
+        smap::Union{Nothing, Dict{NTuple{4, Int32}, Int}},
+        i::Int, j::Int, k::Int, iv::Int,
+    )::Int
+    smap === nothing && return _dense_block_idx(patch, i, j, k, iv)
+    key = (Int32(i), Int32(j), Int32(k), Int32(iv))
+    b = get(smap, key, 0)
+    b > 0 && return b
+    patch.n_active < patch.max_blocks || return 0
+    nvx, nvy, _ = patch.Nv
+    iv0 = iv - 1
+    ivx = mod(iv0, nvx) + 1
+    iv1 = fld(iv0, nvx)
+    ivy = mod(iv1, nvy) + 1
+    ivz = fld(iv1, nvy) + 1
+    patch.n_active += 1
+    b = patch.n_active
+    @inbounds begin
+        patch.block_coords[1, b] = Int32(i)
+        patch.block_coords[2, b] = Int32(j)
+        patch.block_coords[3, b] = Int32(k)
+        patch.block_coords[4, b] = Int32(ivx)
+        patch.block_coords[5, b] = Int32(ivy)
+        patch.block_coords[6, b] = Int32(ivz)
+    end
+    smap[key] = b
+    return b
+end
+
 @inline function _restrict_vlasov_cell!(
         dst_vec::AbstractVector{FT},
         pf::PhasePatch{ND, FT},
@@ -818,7 +848,7 @@ function prolongate_vlasov_from_coarse!(
                         fi = 2ic + cx
                         fj = ND >= 2 ? (2jc + cy) : jc
                         fk = ND >= 3 ? (2kc + cz) : kc
-                        bf = _lookup_block(pf, fmap, fi, fj, fk, iv)
+                        bf = _get_or_alloc_sparse_block!(pf, fmap, fi, fj, fk, iv)
                         bf == 0 && continue
                         for δ in 1:Pv, γ in 1:Pv, β in 1:Pv
                             for sp in 1:nn
@@ -879,11 +909,16 @@ function prolongate_vlasov_from_coarse!(
                 slot = 0
                 for kc in orz, jc in ory, ic in orx
                     slot += 1
+                    has_nz = false
+                    for sp in 1:nn, δ in 1:Pv, γ in 1:Pv, β in 1:Pv
+                        rbuf[β, γ, δ, sp, slot, iv] != zero(FT) && (has_nz = true; break)
+                    end
+                    !has_nz && fmap !== nothing && continue
                     for cz in 0:(ND >= 3 ? 1 : 0), cy in 0:(ND >= 2 ? 1 : 0), cx in 0:1
                         fi = 2ic + cx
                         fj = ND >= 2 ? (2jc + cy) : jc
                         fk = ND >= 3 ? (2kc + cz) : kc
-                        bf = _lookup_block(pf, fmap, fi, fj, fk, iv)
+                        bf = _get_or_alloc_sparse_block!(pf, fmap, fi, fj, fk, iv)
                         bf == 0 && continue
                         for δ in 1:Pv, γ in 1:Pv, β in 1:Pv
                             for sp in 1:nn
@@ -899,6 +934,9 @@ function prolongate_vlasov_from_coarse!(
                 end
             end
         end
+    end
+    for pf in values(ps_fine.patches)
+        pf.sparse && _build_patch_neighbors!(pf, grid.periodic_v)
     end
     return nothing
 end
@@ -957,8 +995,9 @@ function copy_vlasov_overlap!(
                 nmap = nmaps[ng]
                 @inbounds for iv in 1:nv_tot, k in orz, j in ory, i in orx
                     bo = _lookup_block(po, omap, i, j, k, iv)
-                    bn = _lookup_block(pn, nmap, i, j, k, iv)
-                    (bo == 0 || bn == 0) && continue
+                    bo == 0 && continue
+                    bn = _get_or_alloc_sparse_block!(pn, nmap, i, j, k, iv)
+                    bn == 0 && continue
                     for sp in 1:nn, δ in 1:Pv, γ in 1:Pv, β in 1:Pv
                         val = po.f[β, γ, δ, sp, bo]
                         pn.f[β, γ, δ, sp, bn] = val
@@ -1012,7 +1051,12 @@ function copy_vlasov_overlap!(
                 slot = 0
                 for k in orz, j in ory, i in orx
                     slot += 1
-                    bn = _lookup_block(pn, nmap, i, j, k, iv)
+                    has_nz = false
+                    for sp in 1:nn, δ in 1:Pv, γ in 1:Pv, β in 1:Pv
+                        rbuf[β, γ, δ, sp, slot, iv] != zero(FT) && (has_nz = true; break)
+                    end
+                    !has_nz && nmap !== nothing && continue
+                    bn = _get_or_alloc_sparse_block!(pn, nmap, i, j, k, iv)
                     bn == 0 && continue
                     for sp in 1:nn, δ in 1:Pv, γ in 1:Pv, β in 1:Pv
                         val = rbuf[β, γ, δ, sp, slot, iv]
@@ -1022,6 +1066,9 @@ function copy_vlasov_overlap!(
                 end
             end
         end
+    end
+    for pn in values(ps_new.patches)
+        pn.sparse && _build_patch_neighbors!(pn, grid.periodic_v)
     end
     return nothing
 end
@@ -1451,7 +1498,8 @@ function _apply_coarse_reflux_face!(
                 for δ in 1:Pv, γ in 1:Pv, β in 1:Pv
                     v_ax = _vel_coord_axis(Val(AX), β, γ, δ, ivx, ivy, ivz, vmin, dv, ξv)
                     f_own = fsrc[β, γ, δ, sp_own, bc]
-                    f_nbr = n_c == 0 ? bc_c[β, γ, δ, s, fc_c, iv] : fsrc[β, γ, δ, sp_nbr, n_c]
+                    f_nbr = n_c > 0 ? fsrc[β, γ, δ, sp_nbr, n_c] :
+                        (n_c == -1 ? bc_c[β, γ, δ, s, fc_c, iv] : zero(FT))
                     f_orig = side == 1 ? _upwind_scalar(v_ax, f_own, f_nbr) : _upwind_scalar(v_ax, f_nbr, f_own)
                     f_mort = mortar_flux[β, γ, δ, s, slot, iv]
                     dest[β, γ, δ, sp_own, bc] += scale * (f_mort - f_orig)
@@ -1892,7 +1940,7 @@ function compute_level_vlasov_dt(sim, lev::Int; c_cfl::Real = sim.cfl)::Float64
     L = lev + 1
     nn = sim.fields.n_nodes
     loc_emax = 0.0
-    loc_bmax = 0.0
+    loc_bmax = ND == 1 ? abs(grid.Bx0) : 0.0
     for mf in (sim.fields.Ex[L], sim.fields.Ey[L], sim.fields.Ez[L])
         for c in 0:(nn - 1)
             loc_emax = max(loc_emax, Float64(AMReX.norm0(mf, Int32(c), Int32(0))))
@@ -1903,9 +1951,29 @@ function compute_level_vlasov_dt(sim, lev::Int; c_cfl::Real = sim.cfl)::Float64
             loc_bmax = max(loc_bmax, Float64(AMReX.norm0(mf, Int32(c), Int32(0))))
         end
     end
+    if sim.fields.has_B0
+        AMReX.each_fab(sim.fields.Bx[L]) do mfi, vbx, bx
+            by = AMReX.array4(sim.fields.By[L], mfi)
+            bz = AMReX.array4(sim.fields.Bz[L], mfi)
+            b0x = AMReX.array4(sim.fields.B0x[L], mfi)
+            b0y = AMReX.array4(sim.fields.B0y[L], mfi)
+            b0z = AMReX.array4(sim.fields.B0z[L], mfi)
+            rx, ry, rz = AMReX.bounds(vbx)
+            bmax_f = loc_bmax
+            @inbounds for c in 1:nn, k in rz, j in ry, i in rx
+                bt2 = (bx[i, j, k, c] + b0x[i, j, k, c])^2 +
+                    (by[i, j, k, c] + b0y[i, j, k, c])^2 +
+                    (bz[i, j, k, c] + b0z[i, j, k, c])^2
+                bmax_f = max(bmax_f, sqrt(bt2))
+            end
+            loc_bmax = bmax_f
+        end
+    end
     emax = Float64(AMReX.parallel_reduce_max_real(loc_emax))
     bmax = Float64(AMReX.parallel_reduce_max_real(loc_bmax))
-    a_max = abs(grid.qm) * (emax + v_abs_max * bmax)
+    qm_max = sim.multispecies !== nothing ?
+        maximum(sp -> abs(sp.qm), sim.multispecies.species) : abs(grid.qm)
+    a_max = qm_max * (emax + v_abs_max * bmax)
 
     rate_x = 0.0
     for d in 1:ND
@@ -2186,7 +2254,8 @@ function _accumulate_subcycle_vlasov_flux!(
                                     for δ in 1:Pv, γ in 1:Pv, β in 1:Pv
                                         v_ax = _vel_coord_axis(vax, β, γ, δ, ivx, ivy, ivz, vmin, dv, ξv)
                                         f_own = fsrc_c[β, γ, δ, sp_own, bc]
-                                        f_nbr = n_c == 0 ? bc_c[β, γ, δ, s, fc_c, iv] : fsrc_c[β, γ, δ, sp_nbr, n_c]
+                                        f_nbr = n_c > 0 ? fsrc_c[β, γ, δ, sp_nbr, n_c] :
+                                            (n_c == -1 ? bc_c[β, γ, δ, s, fc_c, iv] : zero(FT))
                                         f_orig = side == 1 ? _upwind_scalar(v_ax, f_own, f_nbr) : _upwind_scalar(v_ax, f_nbr, f_own)
                                         accum[β, γ, δ, s, slot, iv] -= wt * f_orig
                                     end
@@ -2780,6 +2849,23 @@ function tag_by_modal_sensor!(
                     end
                     e_hi += w[ay] * w[az] * (cx^2) * inv_norm_hi
                 end
+                for az in 1:P, ax in 1:P
+                    cy = 0.0
+                    for ay in 1:P
+                        u = arr[i, j, k, node_index_3d(ax, ay, az, P)]
+                        cy += w[ay] * u * phi_hi[ay]
+                    end
+                    e_hi += w[ax] * w[az] * (cy^2) * inv_norm_hi
+                end
+                for ay in 1:P, ax in 1:P
+                    cz = 0.0
+                    for az in 1:P
+                        u = arr[i, j, k, node_index_3d(ax, ay, az, P)]
+                        cz += w[az] * u * phi_hi[az]
+                    end
+                    e_hi += w[ax] * w[ay] * (cz^2) * inv_norm_hi
+                end
+                e_hi /= 3.0
             end
             eta = e_hi / (e_tot + 1.0e-30)
             if eta >= thresh

@@ -45,7 +45,7 @@ op = DoughertyCollisionOperator(; nu = 0.05)
 For multi-species simulations (`species = [Proton(), Alpha()]`), relaxes species drifts and temperatures toward the mass-weighted equilibrium $(\mathbf{u}^*, T^*)$ via `coulomb_collision_step!`:
 
 ```julia
-op = CoulombCollisionOperator(; nu = 0.1)
+op = CoulombCollisionOperator(; nu_0 = 0.1)
 ```
 
 ---

@@ -56,7 +56,7 @@ Evolve multiple kinetic ion species simultaneously by passing `species = [Proton
 sim = Simulation(;
     dim = 1, N_cells = (8,), Nv = (4, 4, 4), P = 3,
     species = [Proton(), Alpha()],
-    collisions = CoulombCollisionOperator(; nu = 0.05),
+    collisions = CoulombCollisionOperator(; nu_0 = 0.05),
 )
 ```
 

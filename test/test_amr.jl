@@ -268,4 +268,55 @@ using LingXiaoBoltzX
         @test sim_t.step == 2
         @test n_levels(sim_t.grid) == 2
     end
+
+    @testset "M1B regressions: sparse regrid, 3D modal sensor, and level dt" begin
+        # 1. Sparse AMR regrid populates fine patches and preserves total mass
+        sim_sp = Simulation(;
+            dim = 1, N_cells = (8,), x_bounds = (0.0, 2π), Nv = (4, 2, 2),
+            v_bounds = ((-3.0, 3.0), (-2.0, 2.0), (-2.0, 2.0)),
+            P = 3, max_level = 1, max_grid_size = 4, sparse = true,
+        )
+        init_maxwellian!(sim_sp; n_fn = (x, y, z) -> 1.0 + 0.2 * sin(x), vth = 0.5, f_thresh = 1.0e-5)
+        d0 = compute_diagnostics(sim_sp)
+        regrid_simulation!(
+            sim_sp,
+            (lev, tags, t) -> begin
+                AMReX.each_fab(tags) do _, vbx, tarr
+                    rx, ry, rz = AMReX.bounds(vbx)
+                    for k in rz, j in ry, i in rx
+                        i < 4 && (tarr[i, j, k, 1] = Int8(AMReX.TagSet))
+                    end
+                end
+            end,
+        )
+        @test n_levels(sim_sp.grid) == 2
+        @test sum(p -> p.n_active, values(sim_sp.phase[2].patches)) > 0
+        d1 = compute_diagnostics(sim_sp)
+        @test d1.mass ≈ d0.mass rtol = 1.0e-11
+        step!(sim_sp; dt = 1.0e-4)
+        @test isfinite(compute_diagnostics(sim_sp).mass)
+
+        # 2. 3D modal sensor detects sharp high-mode structure along Z alone
+        sim3_tag = Simulation(;
+            dim = 3, N_cells = (4, 4, 4),
+            x_bounds = ((0.0, 1.0), (0.0, 1.0), (0.0, 2.0)),
+            Nv = (2, 2, 2), P = 4, max_level = 1, max_grid_size = 4,
+        )
+        init_maxwellian!(sim3_tag; n_fn = (x, y, z) -> 1.0 + 2.0 * exp(-25.0 * (z - 1.0)^2), vth = 0.5)
+        regrid_simulation!(
+            sim3_tag,
+            (lev, tags, t) -> tag_by_modal_sensor!(sim3_tag, lev, tags; field = :n, threshold = 1.0e-5),
+        )
+        @test n_levels(sim3_tag.grid) == 2
+
+        # 3. compute_level_vlasov_dt respects Bx0 & multispecies max |qm|
+        s1 = Simulation(; dim = 1, N_cells = (8,), Nv = (4, 2, 2), P = 3, qm = 1.0, Bx0 = 2.0)
+        init_maxwellian!(s1; n_fn = (x, y, z) -> 1.0, B_fn = (x, y, z) -> (2.0, 0.0, 0.0), vth = 0.5)
+        s_ms = Simulation(;
+            dim = 1, N_cells = (8,), Nv = (4, 2, 2), P = 3, qm = 1.0, Bx0 = 2.0,
+            species = [IonSpecies(:heavy, 1.0, 1.0, 1.0), IonSpecies(:light, 4.0, 1.0, 0.25)],
+        )
+        init_maxwellian!(s_ms; B_fn = (x, y, z) -> (2.0, 0.0, 0.0), vth = 0.5)
+        @test compute_level_vlasov_dt(s_ms, 0) < compute_level_vlasov_dt(s1, 0)
+    end
 end

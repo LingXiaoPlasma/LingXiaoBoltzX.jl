@@ -212,4 +212,34 @@ using LingXiaoBoltzX
         @test isfinite(compute_diagnostics(sim3).mass)
         @test isfinite(cross_polar_cap_potential(iono1).north)
     end
+
+    @testset "M1B regressions: lowstorage_rk2/poisson_rk2 hooks & constructor validation" begin
+        @test_throws ArgumentError Simulation(; dim = 4)
+        @test_throws ArgumentError Simulation(; P = 1)
+        @test_throws ArgumentError Simulation(; cfl = -0.1)
+        @test_throws ArgumentError Simulation(; bc_type = :bogus)
+
+        called_pin = Ref(0)
+        sim_ls = Simulation(;
+            dim = 1, N_cells = (8,), Nv = (4, 2, 2), P = 3,
+            stepper = :lowstorage_rk2, use_limiter = true, limiter_mode = :subcell,
+            collisions = BGKCollisionOperator(; nu = 0.2),
+            species = [IonSpecies(:p, 1.0, 1.0, 1.0), IonSpecies(:a, 0.5, 2.0, 4.0)],
+        )
+        init_maxwellian!(sim_ls; vth = 0.5)
+        step!(sim_ls; dt = 1.0e-3, pin_phase_fn = _ -> (called_pin[] += 1))
+        @test called_pin[] == 2
+        @test sim_ls.step == 1
+
+        called_pk = Ref(0)
+        sim_pk = Simulation(;
+            dim = 1, N_cells = (8,), Nv = (4, 2, 2), P = 3,
+            stepper = :poisson_rk2, use_limiter = true, limiter_mode = :subcell,
+            collisions = BGKCollisionOperator(; nu = 0.2),
+        )
+        init_maxwellian!(sim_pk; n_fn = (x, y, z) -> 1.0 + 0.05 * cos(x), vth = 0.5)
+        step!(sim_pk; dt = 1.0e-3, pin_phase_fn = _ -> (called_pk[] += 1))
+        @test called_pk[] == 2
+        @test sim_pk.step == 1
+    end
 end

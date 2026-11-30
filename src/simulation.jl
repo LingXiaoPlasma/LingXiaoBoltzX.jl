@@ -123,6 +123,10 @@ function Simulation(;
         units::AbstractUnitSystem = NormalizedUnits(),
         grid_override::Union{Nothing, DGGrid} = nothing,
     )
+    dim in (1, 2, 3) || throw(ArgumentError("Unsupported spatial dimension dim = $dim; expected 1, 2, or 3"))
+    P >= 2 || throw(ArgumentError("Spatial polynomial order P must be >= 2 (got $P)"))
+    Pv >= 2 || throw(ArgumentError("Velocity polynomial order Pv must be >= 2 (got $Pv)"))
+    cfl > 0 || throw(ArgumentError("CFL number must be positive (got $cfl)"))
     stepper in (:ssprk3, :lowstorage_rk2, :poisson_rk2, :quasineutral, :imex_ark2, :lts, :boris_strang) ||
         throw(ArgumentError("Unsupported stepper :$stepper"))
     limiter_mode in (:zhang_shu, :subcell, :moment_preserving) ||
@@ -131,6 +135,8 @@ function Simulation(;
         throw(ArgumentError("Unsupported field_solver :$field_solver"))
     electron_model in (:isothermal, :adiabatic, :pe, :cgl, :inertial) ||
         throw(ArgumentError("Unsupported electron_model :$electron_model"))
+    bc_type in (:outflow, :reflect, :reflect_odd) ||
+        throw(ArgumentError("Unsupported bc_type :$bc_type"))
 
     grid = if grid_override !== nothing
         grid_override::DGGrid{dim}
@@ -231,11 +237,14 @@ function LingXiaoBase.step!(
             pre_ohm_fn = pre_ohm_fn, post_ohm_fn = post_ohm_fn, pin_phase_fn = pin_phase_fn,
         )
     elseif sim.stepper === :lowstorage_rk2
-        ssp_rk2_lowstorage_hybrid_step!(sim, dt_val)
+        ssp_rk2_lowstorage_hybrid_step!(
+            sim, dt_val;
+            pre_ohm_fn = pre_ohm_fn, post_ohm_fn = post_ohm_fn, pin_phase_fn = pin_phase_fn,
+        )
     elseif sim.stepper === :poisson_rk2
-        electrostatic_rk2_step!(sim, dt_val; mode = :poisson)
+        electrostatic_rk2_step!(sim, dt_val; mode = :poisson, pin_phase_fn = pin_phase_fn)
     elseif sim.stepper === :quasineutral
-        electrostatic_rk2_step!(sim, dt_val; mode = :quasineutral)
+        electrostatic_rk2_step!(sim, dt_val; mode = :quasineutral, pin_phase_fn = pin_phase_fn)
     elseif sim.stepper === :imex_ark2
         imex_ark2_hybrid_step!(sim, dt_val)
     elseif sim.stepper === :lts
