@@ -4,7 +4,7 @@ using LingXiaoBoltzX
 using LingXiaoTest
 
 if !AMReX.amrex_initialized()
-    AMReX.amrex_init(false)
+    AMReX.is_gpu_build() ? AMReX.amrex_init(; arena_init_size = 2 * 1024^3) : AMReX.amrex_init(false)
 end
 
 try
@@ -26,6 +26,9 @@ try
         include("test_2d3v_3d3v_hybrid.jl")
         include("test_amr.jl")
         include("test_io.jl")
+        if AMReX.is_gpu_build() || haskey(ENV, "LINGXIAO_GPU_PARITY_OUT")
+            include("test_gpu_backend.jl")
+        end
     end
 finally
     AMReX.amrex_finalize()

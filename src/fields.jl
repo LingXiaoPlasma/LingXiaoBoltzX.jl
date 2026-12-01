@@ -130,6 +130,9 @@ function fill_field_ghosts!(
         is_periodic::NTuple{3, Bool} = (true, true, true),
         bc_type::Symbol = :outflow,
     ) where {ND}
+    if _is_gpu_mf(mf)
+        return _gpu_fill_field_ghosts!(mf, geom, P, Val(ND); is_periodic = is_periodic, bc_type = bc_type)
+    end
     AMReX.fill_boundary!(mf, geom)
 
     all_per = is_periodic[1] && (ND < 2 || is_periodic[2]) && (ND < 3 || is_periodic[3])

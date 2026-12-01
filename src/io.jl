@@ -90,6 +90,9 @@ function _compute_diagnostics_typed(
         basis_v::GLLBasis{Pv, FT},
         lev::Int,
     )::SimulationDiagnostics where {ND, P, Pv, FT}
+    if grid.is_gpu || _is_gpu_ps(sim.phase[lev + 1])
+        return _gpu_compute_diagnostics_typed(sim, grid, basis_f64, basis_v, lev)
+    end
     L = lev + 1
     dx = AMReX.cell_sizes(grid, lev)
     vol_x = prod(d -> dx[d] * 0.5, 1:ND)
@@ -183,6 +186,7 @@ n, ux, uy, uz`) to cell averages in a 10-component `MultiFab` on every AMR level
 export a native AMReX plotfile (viewable in ParaView, VisIt, and `yt`).
 """
 function write_dg_plotfile(filename::AbstractString, sim; hdf5::Bool = false)
+    sim.grid.is_gpu && return _gpu_write_dg_plotfile!(filename, sim; hdf5 = hdf5)
     grid = sim.grid
     ND = ndim_spatial(grid)
     P = grid.P
@@ -257,21 +261,28 @@ end
 
 function _pack_phase_patch_dict(p::PhasePatch)
     na = p.n_active
+    _is_gpu_patch(p) && _sync_backend(p.backend)
     return Dict{String, Any}(
         "n_active" => na,
-        "f" => Array(p.f[:, :, :, :, 1:na]),
-        "block_coords" => Array(p.block_coords[:, 1:na]),
+        "f" => Array(@view(p.f[:, :, :, :, 1:na])),
+        "block_coords" => Array(@view(p.block_coords[:, 1:na])),
     )
 end
 
-function _unpack_phase_patch!(patch::PhasePatch, data::AbstractDict, periodic_v::Bool)
+function _unpack_phase_patch!(patch::PhasePatch{ND, FT}, data::AbstractDict, periodic_v::Bool) where {ND, FT}
     na = Int(data["n_active"])
     ensure_patch_capacity!(patch, na)
     patch.n_active = na
     if na > 0
-        patch.f[:, :, :, :, 1:na] .= data["f"]
-        patch.f0[:, :, :, :, 1:na] .= data["f"]
-        patch.block_coords[:, 1:na] .= data["block_coords"]
+        if _is_gpu_patch(patch)
+            copyto!(@view(patch.f[:, :, :, :, 1:na]), FT.(data["f"]))
+            copyto!(@view(patch.f0[:, :, :, :, 1:na]), FT.(data["f"]))
+            copyto!(@view(patch.block_coords[:, 1:na]), Int32.(data["block_coords"]))
+        else
+            patch.f[:, :, :, :, 1:na] .= data["f"]
+            patch.f0[:, :, :, :, 1:na] .= data["f"]
+            patch.block_coords[:, 1:na] .= data["block_coords"]
+        end
     end
     _build_patch_neighbors!(patch, periodic_v)
     return patch
@@ -410,14 +421,24 @@ function load_checkpoint!(dir::AbstractString, sim; restore_hierarchy::Bool = tr
     patch_data = data["patch_data"]
     for lev in 0:(nlev - 1)
         ps = sim.phase[lev + 1]
+        FT = eltype(ps.patch_list[1].f)
+        is_gpu = _is_gpu_ps(ps)
         for (gid, pdata) in patch_data[lev + 1]
             patch = ps.patches[gid]
             na = Int(pdata.n_active)
             ensure_patch_capacity!(patch, na)
             patch.n_active = na
-            patch.f[:, :, :, :, 1:na] .= pdata.f
-            patch.f0[:, :, :, :, 1:na] .= pdata.f
-            patch.block_coords[:, 1:na] .= pdata.block_coords
+            if na > 0
+                if is_gpu
+                    copyto!(@view(patch.f[:, :, :, :, 1:na]), FT.(pdata.f))
+                    copyto!(@view(patch.f0[:, :, :, :, 1:na]), FT.(pdata.f))
+                    copyto!(@view(patch.block_coords[:, 1:na]), Int32.(pdata.block_coords))
+                else
+                    patch.f[:, :, :, :, 1:na] .= pdata.f
+                    patch.f0[:, :, :, :, 1:na] .= pdata.f
+                    patch.block_coords[:, 1:na] .= pdata.block_coords
+                end
+            end
             _build_patch_neighbors!(patch, sim.grid.periodic_v)
         end
     end
@@ -447,12 +468,17 @@ function write_vtk_vdf(filename::AbstractString, sim; cell::NTuple{3, Int} = (0,
     vdf = zeros(Float64, nvx * Pv, nvy * Pv, nvz * Pv)
     ci, cj, ck = Int32(cell[1]), Int32(cell[2]), Int32(cell[3])
     for patch in values(sim.phase[lev + 1].patches)
-        coords = patch.block_coords
-        @inbounds for b in 1:patch.n_active
+        na = patch.n_active
+        na == 0 && continue
+        is_gpu = _is_gpu_patch(patch)
+        is_gpu && _sync_backend(patch.backend)
+        coords = is_gpu ? Array(@view(patch.block_coords[:, 1:na])) : patch.block_coords
+        f_arr = is_gpu ? Array(@view(patch.f[:, :, :, sp_node, 1:na])) : @view(patch.f[:, :, :, sp_node, 1:na])
+        @inbounds for b in 1:na
             (coords[1, b] == ci && coords[2, b] == cj && coords[3, b] == ck) || continue
             ivx, ivy, ivz = Int(coords[4, b]), Int(coords[5, b]), Int(coords[6, b])
             for δ in 1:Pv, γ in 1:Pv, β in 1:Pv
-                vdf[(ivx - 1) * Pv + β, (ivy - 1) * Pv + γ, (ivz - 1) * Pv + δ] = Float64(patch.f[β, γ, δ, sp_node, b])
+                vdf[(ivx - 1) * Pv + β, (ivy - 1) * Pv + γ, (ivz - 1) * Pv + δ] = Float64(f_arr[β, γ, δ, b])
             end
         end
     end

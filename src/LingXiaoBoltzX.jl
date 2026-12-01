@@ -19,6 +19,7 @@ module LingXiaoBoltzX
 
 using AMReX: AMReX, MPIDistVector, build_amrcore, cache_level_geometries, ensure_amrex_init,
     finest_level, n_levels, solve_cell_poisson_mlmg!
+using Adapt: Adapt
 using Exosphere: ExosphereProfile, exosphere_profile
 using JLD2: JLD2
 using KernelAbstractions
@@ -45,20 +46,23 @@ include("grid.jl")
 include("fields.jl")
 include("field_splitting.jl")
 include("phase_space.jl")
+include("gpu/utils.jl")
 include("boundaries.jl")
 include("obstacles.jl")
 include("electron_closure.jl")
 include("field_solver.jl")
 include("poisson_solvers.jl")
 include("vlasov_kernels.jl")
-include("gpu_kernels.jl")
 include("collisions.jl")
 include("multispecies.jl")
+include("gpu/vlasov_gpu.jl")
+include("gpu/fields_gpu.jl")
 include("ionosphere_coupling.jl")
 include("amr.jl")
 include("time_integration.jl")
 include("cfl_alleviation.jl")
 include("io.jl")
+include("gpu/physics_amr_gpu.jl")
 include("simulation.jl")
 
 export GLLBasis, GLLMortar, gll_basis, gll_mortar

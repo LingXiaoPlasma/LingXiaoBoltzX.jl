@@ -42,6 +42,12 @@ function initialize_electron_pressure!(
         electron_model::Symbol = :isothermal,
         n_floor::Real = 1.0e-4,
     ) where {ND}
+    if grid.is_gpu
+        return _gpu_initialize_electron_pressure!(
+            fields, grid, Te;
+            gamma_e = gamma_e, electron_model = electron_model, n_floor = n_floor,
+        )
+    end
     Te_f = Float64(Te)
     ge_f = Float64(gamma_e)
     nf_f = Float64(n_floor)
@@ -71,6 +77,9 @@ function _fill_electron_velocity_and_ohm!(
         Q_ohm::Union{Nothing, MF},
         fields::DGHybridFields{ND}, lev::Int, n_floor::Float64, ohm_coef::Float64,
     ) where {ND, MF <: AMReX.JlMultiFab}
+    if _is_gpu_mf(uex)
+        return _gpu_fill_electron_velocity_and_ohm!(uex, uey, uez, Q_ohm, fields, lev, n_floor, ohm_coef)
+    end
     L = lev + 1
     nn = fields.n_nodes
     AMReX.each_fab(uex) do mfi, vbx, ux_e
@@ -111,6 +120,9 @@ end
         vnd::Val{ND},
         vax::Val{AX},
     ) where {ND, AX, P, MF <: AMReX.JlMultiFab, G <: AMReX.JlGeometry}
+    if _is_gpu_mf(rhs_A)
+        return _gpu_advect_axis!(rhs_A, A, ue_mf, d_tmp, basis, geom, per, nn, vnd, vax)
+    end
     spatial_derivative_mf!(d_tmp, A, basis, geom, vnd, vax; is_periodic = per, fill_ghosts = false)
     AMReX.each_fab(rhs_A) do mfi, vbx, ra
         da = AMReX.array4(d_tmp, mfi)
@@ -162,6 +174,12 @@ function advance_electron_pressure_pe!(
         n_sub::Int = 2,
         n_floor::Real = 1.0e-4,
     ) where {ND, P}
+    if grid.is_gpu
+        return _gpu_advance_electron_pressure_pe!(
+            fields, basis, grid, dt, lev;
+            gamma_e = gamma_e, eta = eta, n_sub = n_sub, n_floor = n_floor,
+        )
+    end
     L = lev + 1
     nn = fields.n_nodes
     geom = AMReX.geometry(grid, lev)
@@ -260,6 +278,9 @@ function isotropize_cgl_pressure!(
         rate::Real = 0.0,
         mode::Symbol = :marginal,
     ) where {ND}
+    if grid.is_gpu
+        return _gpu_isotropize_cgl_pressure!(fields, grid, dt, lev; rate = rate, mode = mode)
+    end
     mode in (:marginal, :isotropic) || throw(ArgumentError("Unsupported cgl_isotropization_mode :$mode"))
     iso = Float64(rate)
     dt_f = Float64(dt)
@@ -326,6 +347,13 @@ function advance_electron_pressure_cgl!(
         isotropization_rate::Real = 0.0,
         isotropization_mode::Symbol = :marginal,
     ) where {ND, P}
+    if grid.is_gpu
+        return _gpu_advance_electron_pressure_cgl!(
+            fields, basis, grid, dt, lev;
+            n_sub = n_sub, n_floor = n_floor, isotropization_rate = isotropization_rate,
+            isotropization_mode = isotropization_mode,
+        )
+    end
     L = lev + 1
     nn = fields.n_nodes
     nf = Float64(n_floor)
@@ -413,6 +441,9 @@ function cgl_pressure_divergence!(
         grid::DGGrid{ND},
         lev::Int = 0,
     ) where {ND, P}
+    if grid.is_gpu
+        return _gpu_cgl_pressure_divergence!(divPx, divPy, divPz, fields, basis, grid, lev)
+    end
     L = lev + 1
     nn = fields.n_nodes
     geom = AMReX.geometry(grid, lev)
@@ -773,6 +804,9 @@ function _solve_inertial_helmholtz!(
     ) where {ND, P}
     me = Float64(electron_mass)
     me <= 0.0 && return nothing
+    if grid.is_gpu
+        return _gpu_solve_inertial_helmholtz!(fields, basis, grid, lev, me, Float64(n_floor), Float64(rtol), maxiter)
+    end
     if ND == 1
         return _solve_inertial_helmholtz_1d!(fields, basis, grid, lev, me, Float64(n_floor), Float64(rtol), maxiter)
     end
@@ -866,6 +900,9 @@ function apply_inertial_screening!(
     ) where {ND, P}
     me = Float64(electron_mass)
     me <= 0.0 && return nothing
+    if grid.is_gpu
+        return _gpu_apply_inertial_screening!(E_mf, n_mf, basis, grid, lev, electron_mass; n_floor = n_floor, rtol = rtol)
+    end
     nn = P^ND
     nf = Float64(n_floor)
     n_dof = _local_mf_len(E_mf, nn)

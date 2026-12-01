@@ -100,6 +100,9 @@ function apply_domain_boundaries_fields!(
         bcs::DomainBoundaries,
         lev::Int = 0,
     ) where {ND}
+    if grid.is_gpu
+        return _gpu_apply_domain_boundaries_fields!(fields, grid, bcs, lev)
+    end
     L = lev + 1
     P = grid.P
     geom = AMReX.geometry(grid, lev)
@@ -182,6 +185,9 @@ function apply_domain_boundaries_vlasov!(
         grid::DGGrid{ND},
         bcs::DomainBoundaries,
     ) where {ND, FT, Pv}
+    if grid.is_gpu || _is_gpu_ps(ps)
+        return _gpu_apply_domain_boundaries_vlasov!(ps, geom, basis_v, grid, bcs)
+    end
     P = grid.P
     Nv = grid.Nv
     nf = P^(ND - 1)

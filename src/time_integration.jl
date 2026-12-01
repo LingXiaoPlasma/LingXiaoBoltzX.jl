@@ -26,34 +26,38 @@ function compute_vlasov_dt(sim; c_cfl::Real = sim.cfl)::Float64
     loc_bmax = ND == 1 ? abs(grid.Bx0) : 0.0
     nn = sim.fields.n_nodes
     has_B0 = sim.fields.has_B0
-    for lev in 0:lev_max
-        L = lev + 1
-        for mf in (sim.fields.Ex[L], sim.fields.Ey[L], sim.fields.Ez[L])
-            for c in 0:(nn - 1)
-                loc_emax = max(loc_emax, Float64(AMReX.norm0(mf, Int32(c), Int32(0))))
-            end
-        end
-        for mf in (sim.fields.Bx[L], sim.fields.By[L], sim.fields.Bz[L])
-            for c in 0:(nn - 1)
-                loc_bmax = max(loc_bmax, Float64(AMReX.norm0(mf, Int32(c), Int32(0))))
-            end
-        end
-        if has_B0
-            AMReX.each_fab(sim.fields.Bx[L]) do mfi, vbx, bx
-                by = AMReX.array4(sim.fields.By[L], mfi)
-                bz = AMReX.array4(sim.fields.Bz[L], mfi)
-                b0x = AMReX.array4(sim.fields.B0x[L], mfi)
-                b0y = AMReX.array4(sim.fields.B0y[L], mfi)
-                b0z = AMReX.array4(sim.fields.B0z[L], mfi)
-                rx, ry, rz = AMReX.bounds(vbx)
-                bmax_f = loc_bmax
-                @inbounds for c in 1:nn, k in rz, j in ry, i in rx
-                    bt2 = (bx[i, j, k, c] + b0x[i, j, k, c])^2 +
-                        (by[i, j, k, c] + b0y[i, j, k, c])^2 +
-                        (bz[i, j, k, c] + b0z[i, j, k, c])^2
-                    bmax_f = max(bmax_f, sqrt(bt2))
+    if grid.is_gpu
+        loc_emax, loc_bmax = _gpu_vlasov_dt_field_bounds(sim)
+    else
+        for lev in 0:lev_max
+            L = lev + 1
+            for mf in (sim.fields.Ex[L], sim.fields.Ey[L], sim.fields.Ez[L])
+                for c in 0:(nn - 1)
+                    loc_emax = max(loc_emax, Float64(AMReX.norm0(mf, Int32(c), Int32(0))))
                 end
-                loc_bmax = bmax_f
+            end
+            for mf in (sim.fields.Bx[L], sim.fields.By[L], sim.fields.Bz[L])
+                for c in 0:(nn - 1)
+                    loc_bmax = max(loc_bmax, Float64(AMReX.norm0(mf, Int32(c), Int32(0))))
+                end
+            end
+            if has_B0
+                AMReX.each_fab(sim.fields.Bx[L]) do mfi, vbx, bx
+                    by = AMReX.array4(sim.fields.By[L], mfi)
+                    bz = AMReX.array4(sim.fields.Bz[L], mfi)
+                    b0x = AMReX.array4(sim.fields.B0x[L], mfi)
+                    b0y = AMReX.array4(sim.fields.B0y[L], mfi)
+                    b0z = AMReX.array4(sim.fields.B0z[L], mfi)
+                    rx, ry, rz = AMReX.bounds(vbx)
+                    bmax_f = loc_bmax
+                    @inbounds for c in 1:nn, k in rz, j in ry, i in rx
+                        bt2 = (bx[i, j, k, c] + b0x[i, j, k, c])^2 +
+                            (by[i, j, k, c] + b0y[i, j, k, c])^2 +
+                            (bz[i, j, k, c] + b0z[i, j, k, c])^2
+                        bmax_f = max(bmax_f, sqrt(bt2))
+                    end
+                    loc_bmax = bmax_f
+                end
             end
         end
     end
@@ -623,6 +627,20 @@ function ssp_rk3_hybrid_step!(
         post_ohm_fn = nothing,
         pin_phase_fn = nothing,
     )
+    if sim.grid.is_gpu
+        return AMReX.with_julia_stream(; sync_on_exit = false) do
+            _ssp_rk3_hybrid_step_impl!(sim, dt, pre_ohm_fn, post_ohm_fn, pin_phase_fn)
+        end
+    end
+    return _ssp_rk3_hybrid_step_impl!(sim, dt, pre_ohm_fn, post_ohm_fn, pin_phase_fn)
+end
+
+function _ssp_rk3_hybrid_step_impl!(
+        sim, dt::Real,
+        pre_ohm_fn,
+        post_ohm_fn,
+        pin_phase_fn,
+    )
     dt_f = Float64(dt)
     grid = sim.grid
     nlev = n_levels(grid)
@@ -724,6 +742,20 @@ function ssp_rk2_lowstorage_hybrid_step!(
         pre_ohm_fn = nothing,
         post_ohm_fn = nothing,
         pin_phase_fn = nothing,
+    )
+    if sim.grid.is_gpu
+        return AMReX.with_julia_stream(; sync_on_exit = false) do
+            _ssp_rk2_lowstorage_hybrid_step_impl!(sim, dt, pre_ohm_fn, post_ohm_fn, pin_phase_fn)
+        end
+    end
+    return _ssp_rk2_lowstorage_hybrid_step_impl!(sim, dt, pre_ohm_fn, post_ohm_fn, pin_phase_fn)
+end
+
+function _ssp_rk2_lowstorage_hybrid_step_impl!(
+        sim, dt::Real,
+        pre_ohm_fn,
+        post_ohm_fn,
+        pin_phase_fn,
     )
     dt_f = Float64(dt)
     grid = sim.grid
@@ -845,6 +877,15 @@ end
 quasineutral (`mode = :quasineutral`) time step.
 """
 function electrostatic_rk2_step!(sim, dt::Real; mode::Symbol = :poisson, pin_phase_fn = nothing)
+    if sim.grid.is_gpu
+        return AMReX.with_julia_stream(; sync_on_exit = false) do
+            _electrostatic_rk2_step_impl!(sim, dt, mode, pin_phase_fn)
+        end
+    end
+    return _electrostatic_rk2_step_impl!(sim, dt, mode, pin_phase_fn)
+end
+
+function _electrostatic_rk2_step_impl!(sim, dt::Real, mode::Symbol, pin_phase_fn)
     dt_f = Float64(dt)
     grid = sim.grid
     nlev = n_levels(grid)

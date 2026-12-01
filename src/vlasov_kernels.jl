@@ -30,6 +30,12 @@ function _vlasov_stage_impl!(
         qm_override::Union{Nothing, Real},
         cell_type_imf::Union{Nothing, AMReX.JliMultiFab},
     ) where {ND, FT, P, Pv}
+    if grid.is_gpu || _is_gpu_ps(ps)
+        return _gpu_vlasov_stage_impl!(
+            ps, fields, basis_x, basis_v, grid, c_base, c_src, c_dt, block_lists,
+            dest_field, src_field, base_field, qm_override, cell_type_imf,
+        )
+    end
     L = ps.lev + 1
     geom = AMReX.geometry(grid, ps.lev)
     inv_dx = AMReX.inv_cell_sizes(geom)
@@ -979,6 +985,12 @@ in `:f`, `:f0`, or `:rhs`) into `fields` using exact GLL quadrature weights.
         n_floor::Real = 1.0e-4,
         src_field::Symbol = :f,
     ) where {ND, FT, Pv}
+    if grid.is_gpu || _is_gpu_ps(ps)
+        return _gpu_compute_moments!(
+            fields, ps, basis_v, grid;
+            n_floor = n_floor, src_field = src_field,
+        )
+    end
     L = ps.lev + 1
     nn = fields.n_nodes
     vol_v = Float64(grid.dv[1] * grid.dv[2] * grid.dv[3]) * 0.125
@@ -1119,6 +1131,9 @@ function zhang_shu_limiter!(
         basis_v::GLLBasis{Pv, FT};
         eps_tiny::Real = 1.0e-12,
     ) where {ND, FT, P, Pv}
+    if _is_gpu_ps(ps)
+        return _gpu_zhang_shu_limiter!(ps, basis_x, basis_v; eps_tiny = eps_tiny)
+    end
     wx = basis_x.w
     wv = basis_v.w
     eps_t = FT(eps_tiny)
@@ -1389,6 +1404,9 @@ function subcell_limiter!(
         basis_v::GLLBasis{Pv, FT};
         eps_tiny::Real = 1.0e-12,
     ) where {ND, FT, P, Pv}
+    if _is_gpu_ps(ps)
+        return _gpu_subcell_limiter!(ps, basis_x, basis_v; eps_tiny = eps_tiny)
+    end
     wx = basis_x.w
     wv = basis_v.w
     eps_t = FT(eps_tiny)
@@ -1872,6 +1890,9 @@ function moment_preserving_limiter!(
         grid::DGGrid{ND};
         eps_tiny::Real = 1.0e-12,
     ) where {ND, FT, P, Pv}
+    if _is_gpu_ps(ps)
+        return _gpu_moment_preserving_limiter!(ps, basis_x, basis_v, grid; eps_tiny = eps_tiny)
+    end
     wx = basis_x.w
     ξv = basis_v.ξ
     wv = basis_v.w

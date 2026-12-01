@@ -332,6 +332,7 @@ function average_down_dg_fields!(
         grid::DGGrid{ND},
         lev_coarse::Int,
     ) where {ND, P}
+    grid.is_gpu && return _gpu_average_down_dg_fields!(mf_coarse, mf_fine, basis, grid, lev_coarse)
     nn = P^ND
     lev_fine = lev_coarse + 1
     geom_c = AMReX.geometry(grid, lev_coarse)
@@ -415,6 +416,7 @@ function prolongate_dg_fields!(
         grid::DGGrid{ND},
         lev_fine::Int,
     ) where {ND, P}
+    grid.is_gpu && return _gpu_prolongate_dg_fields!(mf_fine, mf_coarse, basis, grid, lev_fine)
     nn = P^ND
     geom_c = AMReX.geometry(grid, lev_fine - 1)
     mf_stage = AMReX.coarsened_multifab(grid.amr, lev_fine, nn, 0)
@@ -459,6 +461,7 @@ function fill_coarse_fine_mortar_fields!(
         grid::DGGrid{ND},
         lev_fine::Int,
     ) where {ND, P}
+    grid.is_gpu && return _gpu_fill_coarse_fine_mortar_fields!(mf_fine, mf_coarse, basis, grid, lev_fine)
     nn = P^ND
     geom_f = AMReX.geometry(grid, lev_fine)
     geom_c = AMReX.geometry(grid, lev_fine - 1)
@@ -661,6 +664,9 @@ function average_down_dg_vlasov!(
         basis_x::GLLBasis{P, FT},
         grid::DGGrid{ND},
     ) where {ND, FT, P}
+    if AMReX.parallel_nprocs() == 1 && (_is_gpu_ps(ps_coarse) || _is_gpu_ps(ps_fine))
+        return _gpu_average_down_dg_vlasov!(ps_coarse, ps_fine, basis_x, grid)
+    end
     Pv = grid.Pv
     nn = P^ND
     nv_tot = prod(grid.Nv)
@@ -794,6 +800,9 @@ function prolongate_vlasov_from_coarse!(
         basis_x::GLLBasis{P, FT},
         grid::DGGrid{ND},
     ) where {ND, FT, P}
+    if AMReX.parallel_nprocs() == 1 && (_is_gpu_ps(ps_fine) || _is_gpu_ps(ps_coarse))
+        return _gpu_prolongate_vlasov_from_coarse!(ps_fine, ps_coarse, basis_x, grid)
+    end
     Pv = grid.Pv
     nn = P^ND
     nv_tot = prod(grid.Nv)
@@ -956,6 +965,9 @@ function copy_vlasov_overlap!(
         dm_old::AMReX.JlDistributionMapping,
         grid::DGGrid{ND},
     ) where {ND, FT}
+    if AMReX.parallel_nprocs() == 1 && (_is_gpu_ps(ps_new) || _is_gpu_ps(ps_old))
+        return _gpu_copy_vlasov_overlap!(ps_new, ps_old, ba_new, dm_new, ba_old, dm_old, grid)
+    end
     Pv = grid.Pv
     nn = grid.P^ND
     nv_tot = prod(grid.Nv)
@@ -1431,6 +1443,9 @@ function fill_coarse_fine_mortar_vlasov!(
         grid::DGGrid{ND};
         plan::Union{Nothing, AMRMortarPlan} = nothing,
     ) where {ND, FT, P}
+    if AMReX.parallel_nprocs() == 1 && (_is_gpu_ps(ps_fine) || _is_gpu_ps(ps_coarse))
+        return _gpu_fill_coarse_fine_mortar_vlasov!(ps_fine, ps_coarse, basis_x, grid; plan = plan)
+    end
     mortar_plan = plan === nothing ? build_amr_mortar_plan(grid, ps_fine.lev) : plan
     Pv = grid.Pv
     nf = ND == 1 ? 1 : P^(ND - 1)
@@ -1732,6 +1747,12 @@ function reflux_coarse_fine_vlasov!(
         src_field::Symbol = :f,
         plan::Union{Nothing, AMRMortarPlan} = nothing,
     ) where {ND, FT, P, Pv}
+    if AMReX.parallel_nprocs() == 1 && (_is_gpu_ps(ps_coarse) || _is_gpu_ps(ps_fine))
+        return _gpu_reflux_coarse_fine_vlasov!(
+            ps_coarse, ps_fine, basis_x, basis_v, grid, c_dt;
+            dest_field = dest_field, src_field = src_field, plan = plan,
+        )
+    end
     mortar_plan = plan === nothing ? build_amr_mortar_plan(grid, ps_fine.lev) : plan
     cdt = FT(c_dt)
     nf = ND == 1 ? 1 : P^(ND - 1)
@@ -1930,9 +1951,14 @@ function regrid_simulation!(sim, tag_fn::Function)
 
     # 3. Trigger AMReX regrid from level 0
     AMReX.clear_refine_boxes!(grid.amr)
+    AMReX.clear_tag_masks!(grid.amr)
     AMReX.on_error_est!(tag_fn, grid.amr)
-    AMReX.regrid_levels!(grid.amr, 0, sim.t)
-    AMReX.on_error_est!(nothing, grid.amr)
+    try
+        AMReX.regrid_levels!(grid.amr, 0, sim.t)
+    finally
+        AMReX.on_error_est!(nothing, grid.amr)
+        AMReX.clear_tag_masks!(grid.amr)
+    end
 
     # 4. Resize & rebuild fine levels > 0
     nlev = n_levels(grid)
@@ -1996,6 +2022,7 @@ function regrid_simulation!(sim, tag_fn::Function)
                 sparse_growth_factor = sim.sparse_growth_factor,
                 low_storage = low_st,
                 chunk_v = sim.chunk_v,
+                backend = sim.backend,
             )
             prolongate_vlasov_from_coarse!(pl[L], pl[L - 1], sim.basis_x, grid)
             if lev < old_nlev
@@ -2051,21 +2078,25 @@ function compute_level_vlasov_dt(sim, lev::Int; c_cfl::Real = sim.cfl)::Float64
         end
     end
     if sim.fields.has_B0
-        AMReX.each_fab(sim.fields.Bx[L]) do mfi, vbx, bx
-            by = AMReX.array4(sim.fields.By[L], mfi)
-            bz = AMReX.array4(sim.fields.Bz[L], mfi)
-            b0x = AMReX.array4(sim.fields.B0x[L], mfi)
-            b0y = AMReX.array4(sim.fields.B0y[L], mfi)
-            b0z = AMReX.array4(sim.fields.B0z[L], mfi)
-            rx, ry, rz = AMReX.bounds(vbx)
-            bmax_f = loc_bmax
-            @inbounds for c in 1:nn, k in rz, j in ry, i in rx
-                bt2 = (bx[i, j, k, c] + b0x[i, j, k, c])^2 +
-                    (by[i, j, k, c] + b0y[i, j, k, c])^2 +
-                    (bz[i, j, k, c] + b0z[i, j, k, c])^2
-                bmax_f = max(bmax_f, sqrt(bt2))
+        if grid.is_gpu
+            loc_bmax = max(loc_bmax, _gpu_level_max_B_tot(sim, lev))
+        else
+            AMReX.each_fab(sim.fields.Bx[L]) do mfi, vbx, bx
+                by = AMReX.array4(sim.fields.By[L], mfi)
+                bz = AMReX.array4(sim.fields.Bz[L], mfi)
+                b0x = AMReX.array4(sim.fields.B0x[L], mfi)
+                b0y = AMReX.array4(sim.fields.B0y[L], mfi)
+                b0z = AMReX.array4(sim.fields.B0z[L], mfi)
+                rx, ry, rz = AMReX.bounds(vbx)
+                bmax_f = loc_bmax
+                @inbounds for c in 1:nn, k in rz, j in ry, i in rx
+                    bt2 = (bx[i, j, k, c] + b0x[i, j, k, c])^2 +
+                        (by[i, j, k, c] + b0y[i, j, k, c])^2 +
+                        (bz[i, j, k, c] + b0z[i, j, k, c])^2
+                    bmax_f = max(bmax_f, sqrt(bt2))
+                end
+                loc_bmax = bmax_f
             end
-            loc_bmax = bmax_f
         end
     end
     emax = Float64(AMReX.parallel_reduce_max_real(loc_emax))
@@ -2117,6 +2148,7 @@ function _snapshot_field_level(sim, lev::Int)
 end
 
 function _snapshot_vlasov_level(ps::PhaseSpaceLevel{ND, FT}) where {ND, FT}
+    _is_gpu_ps(ps) && return _gpu_snapshot_vlasov_level(ps)
     snap = Dict{Int, Array{FT, 5}}()
     for (g, p) in ps.patches
         snap[g] = copy(p.f)
@@ -2138,9 +2170,12 @@ function _fill_mortar_fields_time_interp!(
     mf_interp = allocate_field_mf(grid, lev_c, nn, 1; init_val = 0.0)
     w_old = 1.0 - theta
     w_new = theta
-    for (idx, fv) in enumerate(vecs)
-        AMReX.lincomb!(mf_interp, w_old, old_crse_fields[idx], 0, w_new, fv[Lc], 0, 0, nn, 0)
-        fill_coarse_fine_mortar_fields!(fv[Lf], mf_interp, sim.basis_f64, grid, lev_fine)
+    GC.@preserve mf_interp old_crse_fields begin
+        for (idx, fv) in enumerate(vecs)
+            AMReX.lincomb!(mf_interp, w_old, old_crse_fields[idx], 0, w_new, fv[Lc], 0, 0, nn, 0)
+            fill_coarse_fine_mortar_fields!(fv[Lf], mf_interp, sim.basis_f64, grid, lev_fine)
+        end
+        grid.is_gpu && AMReX.sync_julia_stream!()
     end
     return nothing
 end
@@ -2148,12 +2183,15 @@ end
 function _fill_mortar_vlasov_time_interp!(
         ps_fine::PhaseSpaceLevel{ND, FT},
         ps_coarse::PhaseSpaceLevel{ND, FT},
-        old_crse_f::Dict{Int, Array{FT, 5}},
+        old_crse_f::Dict{Int, Arr5},
         theta::Float64,
         basis_x::GLLBasis{P, FT},
         grid::DGGrid{ND};
         plan::Union{Nothing, AMRMortarPlan} = nothing,
-    ) where {ND, FT, P}
+    ) where {ND, FT, P, Arr5 <: AbstractArray{FT, 5}}
+    if _is_gpu_ps(ps_fine) || _is_gpu_ps(ps_coarse)
+        return _gpu_fill_mortar_vlasov_time_interp!(ps_fine, ps_coarse, old_crse_f, theta, basis_x, grid; plan = plan)
+    end
     # Temporarily blend ps_coarse.f <- (1-θ) f_old + θ f_new, fill fine mortar f_bc, then restore f_new
     saved = Dict{Int, Array{FT, 5}}()
     w_old = FT(1.0 - theta)
@@ -2176,9 +2214,9 @@ end
 # Accumulate time-integrated Vlasov numerical flux mismatch (fine - coarse) on uncovered coarse faces
 # Keyed by (cg, ax, side) -> (unique_c, flux_diff::Array{FT, 6})
 struct SubcycleVlasovFluxReg{FT <: AbstractFloat}
-    entries::Dict{Tuple{Int, Int, Int}, Tuple{Vector{NTuple{3, Int}}, Array{FT, 6}}}
+    entries::Dict{Tuple{Int, Int, Int}, Tuple{Vector{NTuple{3, Int}}, AbstractArray{FT, 6}}}
 end
-SubcycleVlasovFluxReg{FT}() where {FT} = SubcycleVlasovFluxReg{FT}(Dict{Tuple{Int, Int, Int}, Tuple{Vector{NTuple{3, Int}}, Array{FT, 6}}}())
+SubcycleVlasovFluxReg{FT}() where {FT} = SubcycleVlasovFluxReg{FT}(Dict{Tuple{Int, Int, Int}, Tuple{Vector{NTuple{3, Int}}, AbstractArray{FT, 6}}}())
 
 function _accumulate_subcycle_vlasov_flux!(
         reg::SubcycleVlasovFluxReg{FT},
@@ -2192,6 +2230,12 @@ function _accumulate_subcycle_vlasov_flux!(
         src_field::Symbol = :f,
         plan::Union{Nothing, AMRMortarPlan} = nothing,
     ) where {ND, FT, P, Pv}
+    if AMReX.parallel_nprocs() == 1 && (_is_gpu_ps(ps_coarse) || _is_gpu_ps(ps_fine))
+        return _gpu_accumulate_subcycle_vlasov_flux!(
+            reg, ps_coarse, ps_fine, basis_x, basis_v, grid, weight;
+            is_fine = is_fine, src_field = src_field, plan = plan,
+        )
+    end
     mortar_plan = plan === nothing ? build_amr_mortar_plan(grid, ps_fine.lev) : plan
     wt = FT(weight)
     nf = ND == 1 ? 1 : P^(ND - 1)
@@ -2341,6 +2385,7 @@ function _apply_subcycle_vlasov_reflux!(
         basis_x::GLLBasis{P, FT},
         grid::DGGrid{ND},
     ) where {ND, FT, P}
+    _is_gpu_ps(ps_coarse) && return _gpu_apply_subcycle_vlasov_reflux!(reg, ps_coarse, basis_x, grid)
     Pv = grid.Pv
     nf = ND == 1 ? 1 : P^(ND - 1)
     nv_tot = prod(grid.Nv)
@@ -2491,6 +2536,13 @@ function _accumulate_subcycle_field_flux!(
         upwind_fields::Bool = false,
         upwind_alpha::Real = 0.5,
     ) where {ND, P}
+    if grid.is_gpu && AMReX.parallel_nprocs() == 1
+        return _gpu_accumulate_subcycle_field_flux!(
+            reg, fields, basis_f64, grid, fine_lev, weight;
+            is_fine = is_fine, plan = plan, ch = ch,
+            upwind_fields = upwind_fields, upwind_alpha = upwind_alpha,
+        )
+    end
     mortar_plan = plan === nothing ? build_amr_mortar_plan(grid, fine_lev) : plan
     wt = Float64(weight)
     nf = ND == 1 ? 1 : P^(ND - 1)
@@ -2706,6 +2758,9 @@ function reflux_coarse_fine_fields!(
         plan::Union{Nothing, AMRMortarPlan} = nothing,
     ) where {ND, P}
     isempty(reg.entries) && return nothing
+    if grid.is_gpu
+        return _gpu_reflux_coarse_fine_fields!(reg, fields, basis_f64, grid, fine_lev; plan = plan)
+    end
     mortar_plan = plan === nothing ? build_amr_mortar_plan(grid, fine_lev) : plan
     coarse_lev = mortar_plan.coarse_lev
     Lc = coarse_lev + 1
@@ -2818,22 +2873,24 @@ function _advance_single_level_hybrid!(
     post_ohm_eff = _compose_post_ohm(obs_fn, iono_fn, post_ohm_fn)
 
     stage_flux_fn = (crse_field_reg !== nothing || parent_field_reg !== nothing) ?
-        ((l, w_f) -> begin
-            if crse_field_reg !== nothing
-                _accumulate_subcycle_field_flux!(
-                    crse_field_reg, sim.fields, sim.basis_f64, grid, l + 1, w_f;
-                    is_fine = false, plan = get_amr_mortar_plan(sim, l + 1),
-                    ch = grid.ch, upwind_fields = sim.upwind_fields, upwind_alpha = 0.5,
-                )
+        (
+            (l, w_f) -> begin
+                if crse_field_reg !== nothing
+                    _accumulate_subcycle_field_flux!(
+                        crse_field_reg, sim.fields, sim.basis_f64, grid, l + 1, w_f;
+                        is_fine = false, plan = get_amr_mortar_plan(sim, l + 1),
+                        ch = grid.ch, upwind_fields = sim.upwind_fields, upwind_alpha = 0.5,
+                    )
             end
-            if parent_field_reg !== nothing
-                _accumulate_subcycle_field_flux!(
-                    parent_field_reg, sim.fields, sim.basis_f64, grid, l, w_f;
-                    is_fine = true, plan = get_amr_mortar_plan(sim, l),
-                    ch = grid.ch, upwind_fields = sim.upwind_fields, upwind_alpha = 0.5,
-                )
+                if parent_field_reg !== nothing
+                    _accumulate_subcycle_field_flux!(
+                        parent_field_reg, sim.fields, sim.basis_f64, grid, l, w_f;
+                        is_fine = true, plan = get_amr_mortar_plan(sim, l),
+                        ch = grid.ch, upwind_fields = sim.upwind_fields, upwind_alpha = 0.5,
+                    )
             end
-        end) : nothing
+            end
+        ) : nothing
 
     # Helper to refresh time-interpolated coarse–fine field ghosts when lev > 0
     function refresh_cf_fields!(t_eval::Float64)
@@ -3112,6 +3169,7 @@ function tag_by_current!(
         sim, lev::Int, tags::Union{AMReX.JlTagBoxArray, AMReX.TagBoxArrayHandle};
         threshold::Real, relative::Bool = false,
     )
+    sim.grid.is_gpu && return _gpu_tag_by_current!(sim, lev, tags; threshold = threshold, relative = relative)
     grid = sim.grid
     L = lev + 1
     nn = sim.fields.n_nodes
@@ -3161,6 +3219,7 @@ function tag_by_density_gradient!(
         sim, lev::Int, tags::Union{AMReX.JlTagBoxArray, AMReX.TagBoxArrayHandle};
         threshold::Real, relative::Bool = false,
     )
+    sim.grid.is_gpu && return _gpu_tag_by_density_gradient!(sim, lev, tags; threshold = threshold, relative = relative)
     grid = sim.grid
     ND = ndim_spatial(grid)
     L = lev + 1
@@ -3254,6 +3313,7 @@ function tag_by_modal_sensor!(
         sim, lev::Int, tags::Union{AMReX.JlTagBoxArray, AMReX.TagBoxArrayHandle};
         field::Symbol = :n, threshold::Real = 1.0e-2,
     )
+    sim.grid.is_gpu && return _gpu_tag_by_modal_sensor!(sim, lev, tags; field = field, threshold = threshold)
     grid = sim.grid
     ND = ndim_spatial(grid)
     P = grid.P

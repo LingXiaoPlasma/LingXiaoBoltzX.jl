@@ -9,14 +9,14 @@ User-facing simulation container for `LingXiaoBoltzX`, bundling the AMReX-backed
 `DGGrid`, `GLLBasis`, `DGHybridFields`, per-level `PhaseSpaceLevel`s, time-stepping
 parameters, and `TimerOutput`.
 """
-mutable struct Simulation{ND, FT <: AbstractFloat, P, Pv, Mx, Mv, M64, U <: AbstractUnitSystem, BCs, Obs, Coll, Src, Iono, MS} <: AbstractPlasmaSimulation
+mutable struct Simulation{ND, FT <: AbstractFloat, P, Pv, Mx, Mv, M64, U <: AbstractUnitSystem, BCs, Obs, Coll, Src, Iono, MS, B <: KernelAbstractions.Backend, PS <: PhaseSpaceLevel{ND, FT}} <: AbstractPlasmaSimulation
     const grid::DGGrid{ND}
     const basis_x::GLLBasis{P, FT, Mx}
     const basis_v::GLLBasis{Pv, FT, Mv}
     const basis_f64::GLLBasis{P, Float64, M64}
     const units::U
     const fields::DGHybridFields{ND}
-    const phase::Vector{PhaseSpaceLevel{ND, FT}}
+    const phase::Vector{PS}
     t::Float64
     step::Int
     dt::Float64
@@ -59,6 +59,7 @@ mutable struct Simulation{ND, FT <: AbstractFloat, P, Pv, Mx, Mv, M64, U <: Abst
     const sparse_growth_factor::Float64
     const amr_subcycle::Bool
     const amr_mortar_plans::Dict{Int, AMRMortarPlan}
+    const backend::B
     const timer::TimerOutput
 end
 
@@ -129,6 +130,7 @@ function Simulation(;
         refine_boxes::Vector{NTuple{6, Float64}} = NTuple{6, Float64}[],
         units::AbstractUnitSystem = NormalizedUnits(),
         grid_override::Union{Nothing, DGGrid} = nothing,
+        backend::Union{Nothing, KernelAbstractions.Backend} = nothing,
     )
     dim in (1, 2, 3) || throw(ArgumentError("Unsupported spatial dimension dim = $dim; expected 1, 2, or 3"))
     P >= 2 || throw(ArgumentError("Spatial polynomial order P must be >= 2 (got $P)"))
@@ -192,18 +194,19 @@ function Simulation(;
         fill_background_field!(fields, background_field, bx_f64, grid)
     end
 
+    be = backend === nothing ? (grid.is_gpu ? cuda_backend() : KernelAbstractions.CPU()) : backend
     nlev = n_levels(grid)
     low_st = (stepper in (:lowstorage_rk2, :poisson_rk2, :quasineutral)) && collisions === nothing
     ms_state = species === nothing ? nothing : MultiSpeciesState(
-        FT, species, grid;
-        sparse = sparse, max_blocks_per_cell = max_blocks_per_cell,
-        sparse_growth_factor = gf, low_storage = low_st, chunk_v = chunk_v,
-    )
+            FT, species, grid;
+            sparse = sparse, max_blocks_per_cell = max_blocks_per_cell,
+            sparse_growth_factor = gf, low_storage = low_st, chunk_v = chunk_v, backend = be,
+        )
     phase = ms_state !== nothing ? ms_state.phases[1] : [
             PhaseSpaceLevel(
                 FT, grid, lev;
                 sparse = sparse, max_blocks_per_cell = max_blocks_per_cell,
-                sparse_growth_factor = gf, low_storage = low_st, chunk_v = chunk_v,
+                sparse_growth_factor = gf, low_storage = low_st, chunk_v = chunk_v, backend = be,
             )
             for lev in 0:(nlev - 1)
         ]
@@ -217,7 +220,7 @@ function Simulation(;
     return Simulation{
         dim, FT, Pg, Pvg, typeof(bx_ft.D), typeof(bv_ft.D), typeof(bx_f64.D),
         typeof(units), typeof(bcs), typeof(obstacle), typeof(collisions), typeof(ion_source),
-        typeof(ionosphere_eff), typeof(ms_state),
+        typeof(ionosphere_eff), typeof(ms_state), typeof(be), eltype(phase),
     }(
         grid, bx_ft, bv_ft, bx_f64, units, fields, phase,
         0.0, 0, 0.0, Float64(cfl), n_subcycles, stepper, field_solver, use_limiter,
@@ -229,7 +232,7 @@ function Simulation(;
         Float64(eta), Float64(eta_h), upwind_fields, Float64(n_floor), Float64(n_bg),
         poisson_method, bc_type, bcs, obstacle, obs_masks, collisions, ion_source,
         ionosphere_eff, ms_state, sparse, adapt_sparse, Float64(f_spawn), Float64(f_prune),
-        chunk_v, max_blocks_per_cell, gf, amr_subcycle, Dict{Int, AMRMortarPlan}(), TimerOutput(),
+        chunk_v, max_blocks_per_cell, gf, amr_subcycle, Dict{Int, AMRMortarPlan}(), be, TimerOutput(),
     )
 end
 
@@ -329,7 +332,7 @@ function LingXiaoBase.reallocate_fields!(sim::Simulation{ND, FT}) where {ND, FT}
                 sparse = sim.sparse,
                 max_blocks_per_cell = sim.max_blocks_per_cell,
                 sparse_growth_factor = sim.sparse_growth_factor,
-                low_storage = low_st, chunk_v = sim.chunk_v,
+                low_storage = low_st, chunk_v = sim.chunk_v, backend = sim.backend,
             )
         end
     end
@@ -398,13 +401,16 @@ function _seed_patch_from_fn!(
     ξv = basis_v.ξ
     nvx, nvy, nvz = grid.Nv
     rx, ry, rz = patch.rx, patch.ry, patch.rz
+    is_gpu = _is_gpu_patch(patch)
 
     if !patch.sparse
-        coords = patch.block_coords
-        f = patch.f
-        @inbounds for b in 1:patch.n_active
-            ci, cj, ck = Int(coords[1, b]), Int(coords[2, b]), Int(coords[3, b])
-            ivx, ivy, ivz = Int(coords[4, b]), Int(coords[5, b]), Int(coords[6, b])
+        n_act = patch.n_active
+        coords_h = is_gpu ? Array(@view(patch.block_coords[:, 1:n_act])) : patch.block_coords
+        f_h = is_gpu ? zeros(FT, Pv, Pv, Pv, P^ND, n_act) : patch.f
+        f0_h = is_gpu ? f_h : patch.f0
+        @inbounds for b in 1:n_act
+            ci, cj, ck = Int(coords_h[1, b]), Int(coords_h[2, b]), Int(coords_h[3, b])
+            ivx, ivy, ivz = Int(coords_h[4, b]), Int(coords_h[5, b]), Int(coords_h[6, b])
             for sp in 1:(P^ND)
                 x, y, z = _spatial_coords_of_node(ci, cj, ck, sp, P, ξx, plo, dx, Val(ND))
                 for δ in 1:Pv, γ in 1:Pv, β in 1:Pv
@@ -412,10 +418,16 @@ function _seed_patch_from_fn!(
                     vy = grid.vmin[2] + grid.dv[2] * ((ivy - 1) + (Float64(ξv[γ]) + 1.0) * 0.5)
                     vz = grid.vmin[3] + grid.dv[3] * ((ivz - 1) + (Float64(ξv[δ]) + 1.0) * 0.5)
                     val = FT(f_fn(x, y, z, vx, vy, vz))
-                    f[β, γ, δ, sp, b] = val
-                    patch.f0[β, γ, δ, sp, b] = val
+                    f_h[β, γ, δ, sp, b] = val
+                    if !is_gpu
+                        f0_h[β, γ, δ, sp, b] = val
+                    end
                 end
             end
+        end
+        if is_gpu && n_act > 0
+            copyto!(@view(patch.f[:, :, :, :, 1:n_act]), f_h)
+            copyto!(@view(patch.f0[:, :, :, :, 1:n_act]), f_h)
         end
     else
         # Sparse seeding: activate blocks exceeding f_thresh plus a 1-block velocity halo
@@ -445,14 +457,15 @@ function _seed_patch_from_fn!(
             end
         end
         alist = sort!(collect(active))
-        ensure_patch_capacity!(patch, length(alist))
-        patch.n_active = length(alist)
-        coords = patch.block_coords
-        f = patch.f
+        n_act = length(alist)
+        ensure_patch_capacity!(patch, n_act)
+        patch.n_active = n_act
+        coords_h = is_gpu ? zeros(Int32, 6, n_act) : patch.block_coords
+        f_h = is_gpu ? zeros(FT, Pv, Pv, Pv, P^ND, n_act) : patch.f
         @inbounds for (b, t) in enumerate(alist)
             ci, cj, ck, ivx, ivy, ivz = t
-            coords[1, b] = Int32(ci); coords[2, b] = Int32(cj); coords[3, b] = Int32(ck)
-            coords[4, b] = Int32(ivx); coords[5, b] = Int32(ivy); coords[6, b] = Int32(ivz)
+            coords_h[1, b] = Int32(ci); coords_h[2, b] = Int32(cj); coords_h[3, b] = Int32(ck)
+            coords_h[4, b] = Int32(ivx); coords_h[5, b] = Int32(ivy); coords_h[6, b] = Int32(ivz)
             for sp in 1:(P^ND)
                 x, y, z = _spatial_coords_of_node(ci, cj, ck, sp, P, ξx, plo, dx, Val(ND))
                 for δ in 1:Pv, γ in 1:Pv, β in 1:Pv
@@ -460,10 +473,17 @@ function _seed_patch_from_fn!(
                     vy = grid.vmin[2] + grid.dv[2] * ((ivy - 1) + (Float64(ξv[γ]) + 1.0) * 0.5)
                     vz = grid.vmin[3] + grid.dv[3] * ((ivz - 1) + (Float64(ξv[δ]) + 1.0) * 0.5)
                     val = FT(f_fn(x, y, z, vx, vy, vz))
-                    f[β, γ, δ, sp, b] = val
-                    patch.f0[β, γ, δ, sp, b] = val
+                    f_h[β, γ, δ, sp, b] = val
+                    if !is_gpu
+                        patch.f0[β, γ, δ, sp, b] = val
+                    end
                 end
             end
+        end
+        if is_gpu && n_act > 0
+            copyto!(@view(patch.block_coords[:, 1:n_act]), coords_h)
+            copyto!(@view(patch.f[:, :, :, :, 1:n_act]), f_h)
+            copyto!(@view(patch.f0[:, :, :, :, 1:n_act]), f_h)
         end
         _build_patch_neighbors!(patch, grid.periodic_v)
     end
@@ -521,51 +541,76 @@ function init_maxwellian!(
         nv * norm_c * exp(-((vx - ux)^2 + (vy - uy)^2 + (vz - uz)^2) * inv_2vth2)
     end
 
-    for lev in 0:finest_level(grid)
-        L = lev + 1
-        geom = AMReX.geometry(grid, lev)
-        plo = AMReX.prob_lo_tuple(geom)
-        dx = AMReX.cell_sizes(geom)
-        ξx = sim.basis_f64.ξ
+    _with_gpu_stream(grid; sync_on_exit = true) do
+        for lev in 0:finest_level(grid)
+            L = lev + 1
+            geom = AMReX.geometry(grid, lev)
+            plo = AMReX.prob_lo_tuple(geom)
+            dx = AMReX.cell_sizes(geom)
+            ξx = sim.basis_f64.ξ
 
-        AMReX.each_fab(sim.fields.Bx[L]) do mfi, vbx, bx_arr
-            by_arr = AMReX.array4(sim.fields.By[L], mfi)
-            bz_arr = AMReX.array4(sim.fields.Bz[L], mfi)
-            rx, ry, rz = AMReX.bounds(vbx)
-            @inbounds for k in rz, j in ry, i in rx
-                for sp in 1:nn
-                    x, y, z = _spatial_coords_of_node(i, j, k, sp, P, ξx, plo, dx, Val(ND))
-                    bx, by, bz = B_fn(x, y, z)
-                    bx_arr[i, j, k, sp] = bx
-                    by_arr[i, j, k, sp] = by
-                    bz_arr[i, j, k, sp] = bz
+            if grid.is_gpu
+                bx_h = AMReX.pinned_multifab(sim.fields.Bx[L])
+                by_h = AMReX.pinned_multifab(sim.fields.By[L])
+                bz_h = AMReX.pinned_multifab(sim.fields.Bz[L])
+                AMReX.each_fab(bx_h) do mfi, vbx, bx_arr
+                    by_arr = AMReX.array4(by_h, mfi)
+                    bz_arr = AMReX.array4(bz_h, mfi)
+                    rx, ry, rz = AMReX.bounds(vbx)
+                    @inbounds for k in rz, j in ry, i in rx
+                        for sp in 1:nn
+                            x, y, z = _spatial_coords_of_node(i, j, k, sp, P, ξx, plo, dx, Val(ND))
+                            bx, by, bz = B_fn(x, y, z)
+                            bx_arr[i, j, k, sp] = bx
+                            by_arr[i, j, k, sp] = by
+                            bz_arr[i, j, k, sp] = bz
+                        end
+                    end
+                end
+                AMReX.copy_mf_to_device!(sim.fields.Bx[L], bx_h; nghost = Int32(0))
+                AMReX.copy_mf_to_device!(sim.fields.By[L], by_h; nghost = Int32(0))
+                AMReX.copy_mf_to_device!(sim.fields.Bz[L], bz_h; nghost = Int32(0))
+            else
+                AMReX.each_fab(sim.fields.Bx[L]) do mfi, vbx, bx_arr
+                    by_arr = AMReX.array4(sim.fields.By[L], mfi)
+                    bz_arr = AMReX.array4(sim.fields.Bz[L], mfi)
+                    rx, ry, rz = AMReX.bounds(vbx)
+                    @inbounds for k in rz, j in ry, i in rx
+                        for sp in 1:nn
+                            x, y, z = _spatial_coords_of_node(i, j, k, sp, P, ξx, plo, dx, Val(ND))
+                            bx, by, bz = B_fn(x, y, z)
+                            bx_arr[i, j, k, sp] = bx
+                            by_arr[i, j, k, sp] = by
+                            bz_arr[i, j, k, sp] = bz
+                        end
+                    end
                 end
             end
-        end
-        AMReX.set_val!(sim.fields.psi[L], 0.0)
+            AMReX.set_val!(sim.fields.psi[L], 0.0)
 
-        for patch in values(sim.phase[L].patches)
-            _seed_patch_from_fn!(patch, f_fn, sim.basis_x, sim.basis_v, grid, geom; f_thresh = f_thresh)
-        end
+            for patch in values(sim.phase[L].patches)
+                _seed_patch_from_fn!(patch, f_fn, sim.basis_x, sim.basis_v, grid, geom; f_thresh = f_thresh)
+            end
 
-        compute_moments!(sim.fields, sim.phase[L], sim.basis_v, grid; n_floor = sim.n_floor)
-        if sim.Te > 0.0
-            initialize_electron_pressure!(sim.fields, grid, sim.Te; gamma_e = sim.gamma_e, electron_model = sim.electron_model, n_floor = sim.n_floor)
+            compute_moments!(sim.fields, sim.phase[L], sim.basis_v, grid; n_floor = sim.n_floor)
+            if sim.Te > 0.0
+                initialize_electron_pressure!(sim.fields, grid, sim.Te; gamma_e = sim.gamma_e, electron_model = sim.electron_model, n_floor = sim.n_floor)
+            end
+            if sim.stepper === :poisson_rk2
+                solve_poisson!(sim.fields, sim.basis_f64, grid, lev; n_bg = sim.n_bg, method = sim.poisson_method)
+            elseif sim.stepper === :quasineutral
+                solve_quasineutral!(sim.fields, sim.basis_f64, grid, lev; Te = sim.Te, nu_en = sim.nu_en, electron_mass = sim.electron_mass, E0 = sim.E0, un = sim.un, n_floor = sim.n_floor)
+            else
+                compute_ohm_electric_field!(
+                    sim.fields, sim.basis_f64, grid, lev;
+                    Te = sim.Te, gamma_e = sim.gamma_e, electron_model = sim.electron_model,
+                    electron_mass = sim.electron_mass, nu_en = sim.nu_en, un = sim.un,
+                    eta = sim.eta, n_floor = sim.n_floor,
+                )
+            end
         end
-        if sim.stepper === :poisson_rk2
-            solve_poisson!(sim.fields, sim.basis_f64, grid, lev; n_bg = sim.n_bg, method = sim.poisson_method)
-        elseif sim.stepper === :quasineutral
-            solve_quasineutral!(sim.fields, sim.basis_f64, grid, lev; Te = sim.Te, nu_en = sim.nu_en, electron_mass = sim.electron_mass, E0 = sim.E0, un = sim.un, n_floor = sim.n_floor)
-        else
-            compute_ohm_electric_field!(
-                sim.fields, sim.basis_f64, grid, lev;
-                Te = sim.Te, gamma_e = sim.gamma_e, electron_model = sim.electron_model,
-                electron_mass = sim.electron_mass, nu_en = sim.nu_en, un = sim.un,
-                eta = sim.eta, n_floor = sim.n_floor,
-            )
-        end
+        _sync_amr_levels!(sim)
     end
-    _sync_amr_levels!(sim)
     return sim
 end
 

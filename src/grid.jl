@@ -38,6 +38,7 @@ struct DGGrid{ND} <: AbstractAMReXGrid{ND}
     ch::Float64      # Dedner GLM wave speed (2D3V/3D3V)
     cp::Float64      # Dedner GLM parabolic damping parameter
     di_scale::Float64
+    is_gpu::Bool
 end
 
 function DGGrid{ND}(
@@ -126,6 +127,7 @@ function DGGrid{ND}(
         amr, geoms, P, Pv, n_cells, plo, phi, per3, max_level, mgs,
         Nv, vmin, vmax, dv, dv_inv, periodic_v,
         Float64(qm), Float64(Bx0), Float64(ch), Float64(cp), Float64(di_scale),
+        AMReX.is_gpu_build(),
     )
 end
 
@@ -182,6 +184,7 @@ function DGGrid{ND}(
         amr, geoms, P, Pv, n_cells, plo, phi, per3, max_level, mgs,
         Nv, vmin, vmax, dv, dv_inv, periodic_v,
         Float64(qm), Float64(Bx0), Float64(ch), Float64(cp), Float64(di_scale),
+        AMReX.is_gpu_build(),
     )
 end
 

@@ -74,6 +74,7 @@ function bgk_collision_step!(
         dt::Real,
     ) where {ND, FT, Pv}
     (op.nu <= 0.0 || dt <= 0.0) && return nothing
+    _is_gpu_ps(ps) && return _gpu_bgk_collision_step!(ps, op, basis_v, grid, dt)
     decay = FT(exp(-op.nu * Float64(dt)))
     one_m_decay = FT(-expm1(-op.nu * Float64(dt)))
     wv = basis_v.w
@@ -325,6 +326,15 @@ function bgk_etd2rk_stage1!(
     vol_v = FT(grid.dv[1] * grid.dv[2] * grid.dv[3] * 0.125)
     nn = grid.P^ND
     gx, gy, gz = _bgk_gaussian_factors(op.Tn, op.un, basis_v, grid)
+    if _is_gpu_ps(ps)
+        wv = SVector{Pv, FT}(basis_v.w)
+        _with_gpu_stream(grid; sync_on_exit = false) do
+            for patch in ps.patch_list
+                _gpu_bgk_etd2rk_stage1!(patch.f, patch.f0, patch.rhs, patch, gx, gy, gz, wv, vol_v, nn, z)
+            end
+        end
+        return nothing
+    end
     for patch in values(ps.patches)
         _bgk_etd2rk_patch_stage1!(patch.f, patch.f0, patch.rhs, patch, gx, gy, gz, basis_v.w, vol_v, nn, z, Val(Pv))
     end
@@ -332,9 +342,9 @@ function bgk_etd2rk_stage1!(
 end
 
 function bgk_etd2rk_stage1!(
-        f_out::Array{FT, 5},
-        f_base::Array{FT, 5},
-        f_euler1::Array{FT, 5},
+        f_out::AbstractArray{FT, 5},
+        f_base::AbstractArray{FT, 5},
+        f_euler1::AbstractArray{FT, 5},
         patch::PhasePatch{ND, FT},
         op::BGKCollisionOperator,
         basis_v::GLLBasis{Pv, FT},
@@ -344,6 +354,9 @@ function bgk_etd2rk_stage1!(
     vol_v = FT(grid.dv[1] * grid.dv[2] * grid.dv[3] * 0.125)
     nn = grid.P^ND
     gx, gy, gz = _bgk_gaussian_factors(op.Tn, op.un, basis_v, grid)
+    if _is_gpu_patch(patch)
+        return _gpu_bgk_etd2rk_stage1!(f_out, f_base, f_euler1, patch, gx, gy, gz, SVector{Pv, FT}(basis_v.w), vol_v, nn, Float64(z))
+    end
     return _bgk_etd2rk_patch_stage1!(f_out, f_base, f_euler1, patch, gx, gy, gz, basis_v.w, vol_v, nn, Float64(z), Val(Pv))
 end
 
@@ -365,6 +378,15 @@ function bgk_etd2rk_stage2!(
     vol_v = FT(grid.dv[1] * grid.dv[2] * grid.dv[3] * 0.125)
     nn = grid.P^ND
     gx, gy, gz = _bgk_gaussian_factors(op.Tn, op.un, basis_v, grid)
+    if _is_gpu_ps(ps)
+        wv = SVector{Pv, FT}(basis_v.w)
+        _with_gpu_stream(grid; sync_on_exit = false) do
+            for patch in ps.patch_list
+                _gpu_bgk_etd2rk_stage2!(patch.f, patch.f0, patch.rhs, patch, gx, gy, gz, wv, vol_v, nn, z)
+            end
+        end
+        return nothing
+    end
     for patch in values(ps.patches)
         _bgk_etd2rk_patch_stage2!(patch.f, patch.f0, patch.rhs, patch, gx, gy, gz, basis_v.w, vol_v, nn, z, Val(Pv))
     end
@@ -372,9 +394,9 @@ function bgk_etd2rk_stage2!(
 end
 
 function bgk_etd2rk_stage2!(
-        f1::Array{FT, 5},
-        f_base::Array{FT, 5},
-        f_euler2::Array{FT, 5},
+        f1::AbstractArray{FT, 5},
+        f_base::AbstractArray{FT, 5},
+        f_euler2::AbstractArray{FT, 5},
         patch::PhasePatch{ND, FT},
         op::BGKCollisionOperator,
         basis_v::GLLBasis{Pv, FT},
@@ -384,6 +406,9 @@ function bgk_etd2rk_stage2!(
     vol_v = FT(grid.dv[1] * grid.dv[2] * grid.dv[3] * 0.125)
     nn = grid.P^ND
     gx, gy, gz = _bgk_gaussian_factors(op.Tn, op.un, basis_v, grid)
+    if _is_gpu_patch(patch)
+        return _gpu_bgk_etd2rk_stage2!(f1, f_base, f_euler2, patch, gx, gy, gz, SVector{Pv, FT}(basis_v.w), vol_v, nn, Float64(z))
+    end
     return _bgk_etd2rk_patch_stage2!(f1, f_base, f_euler2, patch, gx, gy, gz, basis_v.w, vol_v, nn, Float64(z), Val(Pv))
 end
 
@@ -709,13 +734,17 @@ function compute_dougherty_collisions!(
     ) where {ND, FT, Pv}
     if op.nu <= 0.0
         if !accumulate
-            for patch in values(ps.patches)
+            for patch in ps.patch_list
                 dst = _patch_field(patch, dest_field)
                 isempty(dst) || fill!(dst, zero(FT))
             end
         end
         return nothing
     end
+    _is_gpu_ps(ps) && return _gpu_compute_dougherty_collisions!(
+        ps, op, basis_v, grid;
+        src_field = src_field, dest_field = dest_field, accumulate = accumulate,
+    )
     D = basis_v.D
     Dw = basis_v.D_weak
     vol_factor = FT(grid.dv[1] * grid.dv[2] * grid.dv[3] * 0.125)
@@ -845,6 +874,9 @@ function dougherty_collision_step!(
         n_sub::Int = 0,
     ) where {ND, FT, Pv}
     (op.nu <= 0.0 || dt <= 0.0) && return nothing
+    if _is_gpu_ps(ps)
+        return _gpu_dougherty_collision_step!(ps, op, basis_v, grid, dt; n_sub = n_sub)
+    end
     D = basis_v.D
     Dw = basis_v.D_weak
     D2 = D * D
@@ -1183,15 +1215,15 @@ function _CoulombScratch(::Type{FT}, species::AbstractVector, op::CoulombCollisi
 end
 
 function _coulomb_patch_gid!(
-        f_all::Vector{Array{FT, 5}},
-        rhs_all::Vector{Array{FT, 5}},
-        patches::Vector{PhasePatch{ND, FT}},
+        f_all::Vector{Arr5},
+        rhs_all::Vector{Arr5},
+        patches::Vector{PatchT},
         sc::_CoulombScratch{FT},
         basis_v::GLLBasis{Pv, FT},
         grid::DGGrid{ND},
         op::CoulombCollisionOperator,
         accumulate::Bool,
-    )::Float64 where {ND, FT, Pv}
+    )::Float64 where {ND, FT, Pv, Arr5 <: AbstractArray{FT, 5}, PatchT <: PhasePatch{ND, FT}}
     S = length(patches)
     p1 = patches[1]
     n_cells = length(p1.rx) * length(p1.ry) * length(p1.rz)
@@ -1389,21 +1421,33 @@ function _coulomb_patch_gid!(
                                 νm = nu0 / (s2 * sqrt(s2))
                                 Fm = νm * (cxm * fx[m] + diff * (dscale[1] * dfx_raw))
                                 @muladd sx = sx + Dw[β, m] * Fm
-                                if m == Pv; FxR = Fm; νxR = νm; elseif m == 1; FxL = Fm; νxL = νm; end
+                                if m == Pv
+                                    FxR = Fm; νxR = νm
+                                elseif m == 1
+                                    FxL = Fm; νxL = νm
+                                end
 
                                 cym = vys[m] - uβy
                                 s2 = max(cx * cx + cym * cym + cz * cz, vcut2) + θβ
                                 νm = nu0 / (s2 * sqrt(s2))
                                 Fm = νm * (cym * fy[m] + diff * (dscale[2] * dfy_raw))
                                 @muladd sy = sy + Dw[γ, m] * Fm
-                                if m == Pv; FyR = Fm; νyR = νm; elseif m == 1; FyL = Fm; νyL = νm; end
+                                if m == Pv
+                                    FyR = Fm; νyR = νm
+                                elseif m == 1
+                                    FyL = Fm; νyL = νm
+                                end
 
                                 czm = vzs[m] - uβz
                                 s2 = max(cx * cx + cy * cy + czm * czm, vcut2) + θβ
                                 νm = nu0 / (s2 * sqrt(s2))
                                 Fm = νm * (czm * fz[m] + diff * (dscale[3] * dfz_raw))
                                 @muladd sz = sz + Dw[δ, m] * Fm
-                                if m == Pv; FzR = Fm; νzR = νm; elseif m == 1; FzL = Fm; νzL = νm; end
+                                if m == Pv
+                                    FzR = Fm; νzR = νm
+                                elseif m == 1
+                                    FzL = Fm; νzL = νm
+                                end
                             end
 
                             acc += dscale[1] * sx + dscale[2] * sy + dscale[3] * sz
@@ -1671,6 +1715,10 @@ function compute_coulomb_collisions!(
         accumulate::Bool = false,
     ) where {ND, FT, Pv}
     L = lev + 1
+    _is_gpu_ps(ms_state.phases[1][L]) && return _gpu_compute_coulomb_collisions!(
+        ms_state, op, basis_v, grid, lev;
+        src_field = src_field, dest_field = dest_field, accumulate = accumulate,
+    )
     ns = length(ms_state.species)
     if op.nu_scale <= 0.0 || ns < 2
         if !accumulate
@@ -1682,8 +1730,10 @@ function compute_coulomb_collisions!(
         return 0.0
     end
     sc = _CoulombScratch(FT, ms_state.species, op)
-    patches_gid = Vector{PhasePatch{ND, FT}}(undef, ns)
-    f_all = Vector{Array{FT, 5}}(undef, ns)
+    PatchT = eltype(ms_state.phases[1][L].patch_list)
+    Arr5 = typeof(first(values(ms_state.phases[1][L].patches)).f)
+    patches_gid = Vector{PatchT}(undef, ns)
+    f_all = Vector{Arr5}(undef, ns)
     rhs_all = Vector{Array{FT, 5}}(undef, ns)
     max_coef = 0.0
     for gid in keys(ms_state.phases[1][L].patches)
@@ -1757,11 +1807,14 @@ function coulomb_collision_step!(
     ns = length(ms_state.species)
     ns < 2 && return nothing
     L = lev + 1
+    _is_gpu_ps(ms_state.phases[1][L]) && return _gpu_coulomb_collision_step!(ms_state, op, basis_v, grid, dt, lev)
     sc = _CoulombScratch(FT, ms_state.species, op)
-    patches_gid = Vector{PhasePatch{ND, FT}}(undef, ns)
-    f_all = Vector{Array{FT, 5}}(undef, ns)
-    f0_all = Vector{Array{FT, 5}}(undef, ns)
-    rhs_all = Vector{Array{FT, 5}}(undef, ns)
+    PatchT = eltype(ms_state.phases[1][L].patch_list)
+    Arr5 = typeof(first(values(ms_state.phases[1][L].patches)).f)
+    patches_gid = Vector{PatchT}(undef, ns)
+    f_all = Vector{Arr5}(undef, ns)
+    f0_all = Vector{Arr5}(undef, ns)
+    rhs_all = Vector{Arr5}(undef, ns)
     half = FT(0.5)
 
     for gid in keys(ms_state.phases[1][L].patches)
@@ -1848,6 +1901,7 @@ function ion_source_step!(
     ) where {ND, FT, P, Pv}
     dt_f = Float64(dt)
     dt_f <= 0.0 && return nothing
+    _is_gpu_ps(ps) && return _gpu_ion_source_step!(ps, src, basis_x, basis_v, grid, dt)
     geom = AMReX.geometry(grid, ps.lev)
     plo = AMReX.prob_lo_tuple(geom)
     dx = AMReX.cell_sizes(geom)

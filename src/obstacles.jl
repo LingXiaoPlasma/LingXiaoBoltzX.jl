@@ -164,6 +164,7 @@ function build_obstacle_masks(
         basis::GLLBasis{P, Float64},
         grid::DGGrid{ND},
     )::Vector{AMReX.JliMultiFabAllocated} where {ND, P}
+    grid.is_gpu && return _gpu_build_obstacle_masks(obstacle, basis, grid)
     nn = P^ND
     ξx = basis.ξ
     nlev = n_levels(grid)
@@ -211,6 +212,12 @@ function apply_obstacle_fields!(
         rtol::Union{Nothing, Real} = nothing,
         maxiter::Int = 500,
     ) where {ND, P, IM <: AMReX.JliMultiFab}
+    if grid.is_gpu
+        if obstacle.field_bc === :insulating
+            return _gpu_insulating_build_and_solve!(fields, obstacle, mask_imf, basis, grid, lev, rtol, maxiter)
+        end
+        return _gpu_apply_brinkman_fields!(fields, obstacle, mask_imf, basis, grid, lev)
+    end
     if obstacle.field_bc === :insulating
         return _apply_insulating_obstacle_fields!(fields, obstacle, mask_imf, basis, grid, lev, rtol, maxiter)
     end
@@ -1301,6 +1308,7 @@ function apply_obstacle_particles!(
         grid::DGGrid{ND},
         lev::Int = 0,
     ) where {ND, FT, P, Pv}
+    _is_gpu_ps(ps) && return _gpu_apply_obstacle_particles!(ps, obstacle, mask_imf, basis_x, basis_v, grid, lev)
     nn = P^ND
     geom = AMReX.geometry(grid, lev)
     plo = AMReX.prob_lo_tuple(geom)

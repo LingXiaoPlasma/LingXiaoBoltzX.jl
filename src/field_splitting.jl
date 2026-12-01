@@ -116,6 +116,41 @@ function fill_background_field!(
         basis::GLLBasis{P, Float64},
         grid::DGGrid{ND},
     ) where {ND, P}
+    if grid.is_gpu
+        if Base.isbits(bg)
+            return _gpu_fill_background_field!(fields, basis, grid, bg)
+        end
+        ξx = basis.ξ
+        nn = fields.n_nodes
+        for lev in 0:finest_level(grid)
+            L = lev + 1
+            geom = AMReX.geometry(grid, lev)
+            plo = AMReX.prob_lo_tuple(geom)
+            dx = AMReX.cell_sizes(geom)
+            bx_h = AMReX.pinned_multifab(fields.B0x[L]; nghost = 0)
+            by_h = AMReX.pinned_multifab(fields.B0y[L]; nghost = 0)
+            bz_h = AMReX.pinned_multifab(fields.B0z[L]; nghost = 0)
+            AMReX.each_fab(bx_h) do mfi, vbx, b0x
+                b0y = AMReX.array4(by_h, mfi)
+                b0z = AMReX.array4(bz_h, mfi)
+                rx, ry, rz = AMReX.bounds(vbx)
+                @inbounds for k in rz, j in ry, i in rx
+                    for sp in 1:nn
+                        x, y, z = _spatial_coords_of_node(i, j, k, sp, P, ξx, plo, dx, Val(ND))
+                        b0 = evaluate_background_field(bg, x, y, z)
+                        b0x[i, j, k, sp] = b0[1]
+                        b0y[i, j, k, sp] = b0[2]
+                        b0z[i, j, k, sp] = b0[3]
+                    end
+                end
+            end
+            AMReX.copy_mf_to_device!(fields.B0x[L], bx_h; nghost = 0, sync = true)
+            AMReX.copy_mf_to_device!(fields.B0y[L], by_h; nghost = 0, sync = true)
+            AMReX.copy_mf_to_device!(fields.B0z[L], bz_h; nghost = 0, sync = true)
+        end
+        fields.has_B0 = true
+        return fields
+    end
     nn = P^ND
     ξx = basis.ξ
     for lev in 0:finest_level(grid)

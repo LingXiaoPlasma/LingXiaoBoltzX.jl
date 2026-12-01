@@ -21,6 +21,12 @@ function spatial_derivative_mf!(
         bc_type::Symbol = :outflow,
         fill_ghosts::Bool = true,
     ) where {ND, AX, P}
+    if _is_gpu_mf(dU_mf)
+        return _gpu_spatial_derivative_mf!(
+            dU_mf, U_mf, basis, geom, Val(ND), Val(AX);
+            is_periodic = is_periodic, bc_type = bc_type, fill_ghosts = fill_ghosts,
+        )
+    end
     if fill_ghosts
         fill_field_ghosts!(U_mf, geom, P, Val(ND); is_periodic = is_periodic, bc_type = bc_type)
     end
@@ -296,6 +302,13 @@ function compute_ohm_electric_field!(
         eta::Real = 0.0,
         n_floor::Real = 1.0e-4,
     ) where {ND, P}
+    if grid.is_gpu
+        return _gpu_compute_ohm_electric_field!(
+            fields, basis, grid, lev;
+            Te = Te, gamma_e = gamma_e, electron_model = electron_model,
+            electron_mass = electron_mass, nu_en = nu_en, un = un, eta = eta, n_floor = n_floor,
+        )
+    end
     L = lev + 1
     geom = AMReX.geometry(grid, lev)
     per = grid.is_periodic
@@ -393,6 +406,9 @@ function _add_upwind_dissipation_mf!(
         is_periodic::NTuple{3, Bool},
     ) where {ND, P}
     alpha_wave <= 0.0 && return nothing
+    if _is_gpu_mf(rB)
+        return _gpu_add_upwind_dissipation_mf!(rB, B, basis, geom, Val(ND), alpha_wave, is_periodic)
+    end
     fill_field_ghosts!(B, geom, P, Val(ND); is_periodic = is_periodic)
     winv1 = basis.w_inv[1]
     winvP = basis.w_inv[P]
@@ -457,6 +473,9 @@ end
 end
 
 function _eval_rpsi_2d!(rPsi, d1, d2, psi, nn::Int, ch2::Float64, damp::Float64)
+    if _is_gpu_mf(rPsi)
+        return _gpu_eval_rpsi_2d!(rPsi, d1, d2, psi, nn, ch2, damp)
+    end
     AMReX.each_fab(rPsi) do mfi, vbx, rp_arr
         d1a = AMReX.array4(d1, mfi)
         d2a = AMReX.array4(d2, mfi)
@@ -468,6 +487,9 @@ function _eval_rpsi_2d!(rPsi, d1, d2, psi, nn::Int, ch2::Float64, damp::Float64)
 end
 
 function _eval_rpsi_3d!(rPsi, d1, d2, d3, psi, nn::Int, ch2::Float64, damp::Float64)
+    if _is_gpu_mf(rPsi)
+        return _gpu_eval_rpsi_3d!(rPsi, d1, d2, d3, psi, nn, ch2, damp)
+    end
     AMReX.each_fab(rPsi) do mfi, vbx, rp_arr
         d1a = AMReX.array4(d1, mfi)
         d2a = AMReX.array4(d2, mfi)
@@ -573,11 +595,14 @@ function faraday_glm_rhs!(
     if eh > 0.0
         lap1 = allocate_field_mf(grid, lev, nn, 1)
         lap2 = allocate_field_mf(grid, lev, nn, 1)
-        pairs = ND == 1 ? ((By, rBy), (Bz, rBz)) : ((Bx, rBx), (By, rBy), (Bz, rBz))
-        for (Bmf, rBmf) in pairs
-            _sbp_laplacian_mf!(lap1, Bmf, d1, d2, basis, grid, lev)
-            _sbp_laplacian_mf!(lap2, lap1, d1, d2, basis, grid, lev)
-            AMReX.saxpy!(rBmf, -eh, lap2, 0, 0, nn, 0)
+        GC.@preserve lap1 lap2 begin
+            pairs = ND == 1 ? ((By, rBy), (Bz, rBz)) : ((Bx, rBx), (By, rBy), (Bz, rBz))
+            for (Bmf, rBmf) in pairs
+                _sbp_laplacian_mf!(lap1, Bmf, d1, d2, basis, grid, lev)
+                _sbp_laplacian_mf!(lap2, lap1, d1, d2, basis, grid, lev)
+                AMReX.saxpy!(rBmf, -eh, lap2, 0, 0, nn, 0)
+            end
+            grid.is_gpu && AMReX.sync_julia_stream!()
         end
     end
 
@@ -610,34 +635,39 @@ function compute_faraday_nsub(sim, dt::Real; c_sub::Real = 0.6, min_nsub::Int = 
     k1 = sum(d -> k_fac * inv_dx[d], 1:ND)
     k2 = sum(d -> (k_fac * inv_dx[d])^2, 1:ND)
 
-    loc_bmax = Ref(0.0); loc_umax = Ref(0.0); loc_nmin = Ref(Inf)
-    has_B0 = sim.fields.has_B0
-    for lev in 0:finest_level(grid)
-        L = lev + 1
-        AMReX.each_fab(sim.fields.Bx[L]) do mfi, vbx, bx
-            by = AMReX.array4(sim.fields.By[L], mfi); bz = AMReX.array4(sim.fields.Bz[L], mfi)
-            b0x = has_B0 ? AMReX.array4(sim.fields.B0x[L], mfi) : bx
-            b0y = has_B0 ? AMReX.array4(sim.fields.B0y[L], mfi) : by
-            b0z = has_B0 ? AMReX.array4(sim.fields.B0z[L], mfi) : bz
-            ux = AMReX.array4(sim.fields.ux[L], mfi); uy = AMReX.array4(sim.fields.uy[L], mfi); uz = AMReX.array4(sim.fields.uz[L], mfi)
-            na = AMReX.array4(sim.fields.n[L], mfi)
-            rx, ry, rz = AMReX.bounds(vbx)
-            bmax_f = loc_bmax[]; umax_f = loc_umax[]; nmin_f = loc_nmin[]
-            @inbounds for c in 1:nn, k in rz, j in ry, i in rx
-                btx = bx[i, j, k, c] + (has_B0 ? b0x[i, j, k, c] : 0.0)
-                bty = by[i, j, k, c] + (has_B0 ? b0y[i, j, k, c] : 0.0)
-                btz = bz[i, j, k, c] + (has_B0 ? b0z[i, j, k, c] : 0.0)
-                bmax_f = max(bmax_f, sqrt(btx * btx + bty * bty + btz * btz))
-                umax_f = max(umax_f, sqrt(ux[i, j, k, c]^2 + uy[i, j, k, c]^2 + uz[i, j, k, c]^2))
-                nmin_f = min(nmin_f, na[i, j, k, c])
+    if grid.is_gpu
+        bmax_loc, umax_loc, nmin_loc = _gpu_faraday_cfl_bounds(sim)
+    else
+        loc_bmax = Ref(0.0); loc_umax = Ref(0.0); loc_nmin = Ref(Inf)
+        has_B0 = sim.fields.has_B0
+        for lev in 0:finest_level(grid)
+            L = lev + 1
+            AMReX.each_fab(sim.fields.Bx[L]) do mfi, vbx, bx
+                by = AMReX.array4(sim.fields.By[L], mfi); bz = AMReX.array4(sim.fields.Bz[L], mfi)
+                b0x = has_B0 ? AMReX.array4(sim.fields.B0x[L], mfi) : bx
+                b0y = has_B0 ? AMReX.array4(sim.fields.B0y[L], mfi) : by
+                b0z = has_B0 ? AMReX.array4(sim.fields.B0z[L], mfi) : bz
+                ux = AMReX.array4(sim.fields.ux[L], mfi); uy = AMReX.array4(sim.fields.uy[L], mfi); uz = AMReX.array4(sim.fields.uz[L], mfi)
+                na = AMReX.array4(sim.fields.n[L], mfi)
+                rx, ry, rz = AMReX.bounds(vbx)
+                bmax_f = loc_bmax[]; umax_f = loc_umax[]; nmin_f = loc_nmin[]
+                @inbounds for c in 1:nn, k in rz, j in ry, i in rx
+                    btx = bx[i, j, k, c] + (has_B0 ? b0x[i, j, k, c] : 0.0)
+                    bty = by[i, j, k, c] + (has_B0 ? b0y[i, j, k, c] : 0.0)
+                    btz = bz[i, j, k, c] + (has_B0 ? b0z[i, j, k, c] : 0.0)
+                    bmax_f = max(bmax_f, sqrt(btx * btx + bty * bty + btz * btz))
+                    umax_f = max(umax_f, sqrt(ux[i, j, k, c]^2 + uy[i, j, k, c]^2 + uz[i, j, k, c]^2))
+                    nmin_f = min(nmin_f, na[i, j, k, c])
+                end
+                loc_bmax[] = bmax_f; loc_umax[] = umax_f; loc_nmin[] = nmin_f
             end
-            loc_bmax[] = bmax_f; loc_umax[] = umax_f; loc_nmin[] = nmin_f
         end
+        bmax_loc = loc_bmax[]; umax_loc = loc_umax[]; nmin_loc = loc_nmin[]
     end
 
-    bmax = Float64(AMReX.parallel_reduce_max_real(loc_bmax[]))
-    umax = Float64(AMReX.parallel_reduce_max_real(loc_umax[]))
-    nmin = Float64(AMReX.parallel_reduce_min_real(loc_nmin[]))
+    bmax = Float64(AMReX.parallel_reduce_max_real(bmax_loc))
+    umax = Float64(AMReX.parallel_reduce_max_real(umax_loc))
+    nmin = Float64(AMReX.parallel_reduce_min_real(nmin_loc))
 
     inv_n = inv(max(nmin, sim.n_floor))
     denom_iner = (sim.electron_model === :inertial && sim.electron_mass > 0.0) ? (1.0 + sim.electron_mass * inv_n * k2) : 1.0
@@ -655,6 +685,9 @@ end
         Bx, By, Bz, psi, Bx0, By0, Bz0, psi0, rBx, rBy, rBz, rPsi,
         nn::Int, ::Val{ND}, stage::Int, dt_sub::Float64,
     ) where {ND}
+    if _is_gpu_mf(By)
+        return _gpu_fused_field_rk_update!(Bx, By, Bz, psi, Bx0, By0, Bz0, psi0, rBx, rBy, rBz, rPsi, nn, Val(ND), stage, dt_sub)
+    end
     AMReX.each_fab(By) do mfi, vbx, by_a
         bz_a = AMReX.array4(Bz, mfi)
         by0_a = AMReX.array4(By0, mfi); bz0_a = AMReX.array4(Bz0, mfi)
@@ -739,6 +772,43 @@ function solve_fields_subcycled!(
         pre_ohm_fn = nothing,
         post_ohm_fn = nothing,
         stage_flux_fn = nothing,
+    ) where {ND, P}
+    if grid.is_gpu
+        return AMReX.with_julia_stream(; sync_on_exit = false) do
+            _solve_fields_subcycled_impl!(
+                fields, basis, grid, dt, lev,
+                n_sub, Te, gamma_e, electron_model, electron_mass, nu_en, un,
+                eta, eta_h, upwind_fields, n_floor, pre_ohm_fn, post_ohm_fn, stage_flux_fn,
+            )
+        end
+    end
+    return _solve_fields_subcycled_impl!(
+        fields, basis, grid, dt, lev,
+        n_sub, Te, gamma_e, electron_model, electron_mass, nu_en, un,
+        eta, eta_h, upwind_fields, n_floor, pre_ohm_fn, post_ohm_fn, stage_flux_fn,
+    )
+end
+
+function _solve_fields_subcycled_impl!(
+        fields::DGHybridFields{ND},
+        basis::GLLBasis{P, Float64},
+        grid::DGGrid{ND},
+        dt::Real,
+        lev::Int,
+        n_sub::Int,
+        Te::Real,
+        gamma_e::Real,
+        electron_model::Symbol,
+        electron_mass::Real,
+        nu_en::Real,
+        un::NTuple{3, Real},
+        eta::Real,
+        eta_h::Real,
+        upwind_fields::Bool,
+        n_floor::Real,
+        pre_ohm_fn,
+        post_ohm_fn,
+        stage_flux_fn,
     ) where {ND, P}
     L = lev + 1
     nn = fields.n_nodes
@@ -832,6 +902,15 @@ function solve_fields_implicit_midpoint!(
         post_ohm_fn = nothing,
         stage_flux_fn = nothing,
     ) where {ND, P}
+    if grid.is_gpu
+        return _gpu_solve_fields_implicit_midpoint!(
+            fields, basis, grid, dt, lev;
+            Te = Te, gamma_e = gamma_e, electron_model = electron_model,
+            electron_mass = electron_mass, nu_en = nu_en, un = un, eta = eta, eta_h = eta_h,
+            upwind_fields = upwind_fields, n_floor = n_floor, rtol = rtol,
+            pre_ohm_fn = pre_ohm_fn, post_ohm_fn = post_ohm_fn, stage_flux_fn = stage_flux_fn,
+        )
+    end
     L = lev + 1
     nn = fields.n_nodes
     dt_f = Float64(dt)

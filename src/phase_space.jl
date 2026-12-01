@@ -2,21 +2,33 @@
 # Per-Patch Contiguous Phase-Space Storage & AMReX Face-Trace Halo Exchange
 # ==============================================================================
 
+@inline _is_gpu_backend(::KernelAbstractions.CPU)::Bool = false
+@inline _is_gpu_backend(::KernelAbstractions.Backend)::Bool = true
+@inline _is_gpu_backend(::Any)::Bool = false
+
 """
-    PhasePatch{ND, FT}
+    PhasePatch{ND, FT, B, A5, A6, M32, VI}
 
 Contiguous phase-space storage owned by a single local AMReX FAB (patch).
 Spatial elements in the patch have 0-based AMReX box bounds `(rx, ry, rz)`.
 Each active phase-space element `b ∈ 1:n_active` stores `(Pv, Pv, Pv, P^ND)`
 nodal values in `f[:, :, :, :, b]` with velocity index `β` (`vx`) stride-1 for
-SIMD vectorization.
+coalesced vector/GPU access.
 
 Interior spatial neighbors are indexed directly in `neighbors[1:(2*ND), b]`.
 When a neighbor lies outside the local patch (`neighbors[dir, b] == 0`), the
 Vlasov kernel reads the exterior face trace from `f_bc[dir]`, which is populated
 by `exchange_vlasov_ghosts!` via AMReX `fill_boundary!`.
 """
-mutable struct PhasePatch{ND, FT <: AbstractFloat}
+mutable struct PhasePatch{
+        ND,
+        FT <: AbstractFloat,
+        B <: KernelAbstractions.Backend,
+        A5 <: AbstractArray{FT, 5},
+        A6 <: AbstractArray{FT, 6},
+        M32 <: AbstractMatrix{Int32},
+        VI <: AbstractVector{Int},
+    }
     const gid::Int
     const rx::UnitRange{Int}
     const ry::UnitRange{Int}
@@ -28,22 +40,54 @@ mutable struct PhasePatch{ND, FT <: AbstractFloat}
     n_active::Int
     max_blocks::Int
     const growth_factor::Float64
-    f::Array{FT, 5}              # (Pv, Pv, Pv, P^ND, max_blocks)
-    f0::Array{FT, 5}             # (Pv, Pv, Pv, P^ND, max_blocks)
-    rhs::Array{FT, 5}            # (Pv, Pv, Pv, P^ND, max_blocks) or empty if low_storage
-    block_coords::Matrix{Int32}  # (6, max_blocks): (i, j, k, ivx, ivy, ivz)
-    neighbors::Matrix{Int32}     # (2*(ND+3), max_blocks): (±x[,±y[,±z]], ±vx, ±vy, ±vz)
+    f::A5              # (Pv, Pv, Pv, P^ND, max_blocks)
+    f0::A5             # (Pv, Pv, Pv, P^ND, max_blocks)
+    rhs::A5            # (Pv, Pv, Pv, P^ND, max_blocks) or empty if low_storage
+    block_coords::M32  # (6, max_blocks): (i, j, k, ivx, ivy, ivz)
+    neighbors::M32     # (2*(ND+3), max_blocks): (±x[,±y[,±z]], ±vx, ±vy, ±vz)
     # Exterior face trace buffers for patch boundaries:
     # 1D: (xm, xp), 2D: (xm, xp, ym, yp), 3D: (xm, xp, ym, yp, zm, zp)
     # Shape: (Pv, Pv, Pv, P^(ND-1), n_face_spatial_cells, Nvx*Nvy*Nvz)
-    const f_bc::Vector{Array{FT, 6}}
+    const f_bc::Vector{A6}
     # Cached lists of active block indices touching lo/hi faces along each spatial axis:
     # boundary_blocks[2*ax - 1] => blocks at plo, boundary_blocks[2*ax] => blocks at phi
-    const boundary_blocks::Vector{Vector{Int}}
+    const boundary_blocks::Vector{VI}
     # Cached per-cell CSR index over active blocks (1-based cell index -> slice in cell_blocks)
-    const cell_offsets::Vector{Int}
-    const cell_blocks::Vector{Int}
+    const cell_offsets::VI
+    cell_blocks::VI
+    const backend::B
 end
+
+function PhasePatch{ND, FT}(
+        gid::Int,
+        rx::UnitRange{Int},
+        ry::UnitRange{Int},
+        rz::UnitRange{Int},
+        P::Int,
+        Pv::Int,
+        Nv::NTuple{3, Int},
+        sparse::Bool,
+        n_active::Int,
+        max_blocks::Int,
+        growth_factor::Float64,
+        f::Array{FT, 5},
+        f0::Array{FT, 5},
+        rhs::Array{FT, 5},
+        block_coords::Matrix{Int32},
+        neighbors::Matrix{Int32},
+        f_bc::Vector{Array{FT, 6}},
+        boundary_blocks::Vector{Vector{Int}},
+        cell_offsets::Vector{Int},
+        cell_blocks::Vector{Int},
+    ) where {ND, FT <: AbstractFloat}
+    return PhasePatch{ND, FT, KernelAbstractions.CPU, Array{FT, 5}, Array{FT, 6}, Matrix{Int32}, Vector{Int}}(
+        gid, rx, ry, rz, P, Pv, Nv, sparse, n_active, max_blocks, growth_factor,
+        f, f0, rhs, block_coords, neighbors, f_bc, boundary_blocks, cell_offsets, cell_blocks,
+        KernelAbstractions.CPU(),
+    )
+end
+
+@inline _is_gpu_patch(p::PhasePatch)::Bool = _is_gpu_backend(p.backend)
 
 @inline function _v_linear(ivx::Integer, ivy::Integer, ivz::Integer, Nv::NTuple{3, Int})::Int
     return Int(ivx) + Nv[1] * ((Int(ivy) - 1) + Nv[2] * (Int(ivz) - 1))
@@ -67,16 +111,21 @@ end
 Rebuild the per-cell CSR index `(cell_offsets, cell_blocks)` over `1:patch.n_active`
 in O(`n_active` + `n_cells`) time with zero dictionary allocations.
 """
-function rebuild_csr!(patch::PhasePatch)
-    nx = length(patch.rx)
-    ny = length(patch.ry)
-    ilo = first(patch.rx)
-    jlo = first(patch.ry)
-    klo = first(patch.rz)
-    n_cells = nx * ny * length(patch.rz)
-    offsets = patch.cell_offsets
-    blocks = patch.cell_blocks
-    n_act = patch.n_active
+function _rebuild_csr_host!(
+        offsets::Vector{Int},
+        blocks::Vector{Int},
+        coords::AbstractMatrix{Int32},
+        rx::UnitRange{Int},
+        ry::UnitRange{Int},
+        rz::UnitRange{Int},
+        n_act::Int,
+    )
+    nx = length(rx)
+    ny = length(ry)
+    ilo = first(rx)
+    jlo = first(ry)
+    klo = first(rz)
+    n_cells = nx * ny * length(rz)
 
     @inbounds for c in 1:(n_cells + 1)
         offsets[c] = 0
@@ -89,7 +138,6 @@ function rebuild_csr!(patch::PhasePatch)
         return nothing
     end
 
-    coords = patch.block_coords
     @inbounds for b in 1:n_act
         ic = (Int(coords[1, b]) - ilo) + nx * ((Int(coords[2, b]) - jlo) + ny * (Int(coords[3, b]) - klo)) + 1
         offsets[ic + 1] += 1
@@ -112,6 +160,24 @@ function rebuild_csr!(patch::PhasePatch)
     return nothing
 end
 
+function rebuild_csr!(patch::PhasePatch)
+    if !_is_gpu_patch(patch)
+        _rebuild_csr_host!(
+            patch.cell_offsets, patch.cell_blocks, patch.block_coords,
+            patch.rx, patch.ry, patch.rz, patch.n_active,
+        )
+        return nothing
+    end
+    n_cells = length(patch.rx) * length(patch.ry) * length(patch.rz)
+    offsets_h = Vector{Int}(undef, n_cells + 1)
+    blocks_h = Int[]
+    coords_h = patch.n_active > 0 ? Array(@view(patch.block_coords[:, 1:patch.n_active])) : zeros(Int32, 6, 0)
+    _rebuild_csr_host!(offsets_h, blocks_h, coords_h, patch.rx, patch.ry, patch.rz, patch.n_active)
+    copyto!(patch.cell_offsets, offsets_h)
+    patch.cell_blocks = Adapt.adapt(patch.backend, blocks_h)
+    return nothing
+end
+
 """
     ensure_patch_capacity!(patch::PhasePatch, required::Int; growth_factor=patch.growth_factor) -> PhasePatch
 
@@ -125,18 +191,22 @@ function ensure_patch_capacity!(
     ) where {ND, FT}
     required <= patch.max_blocks && return patch
     n_dense = length(patch.rx) * length(patch.ry) * length(patch.rz) * prod(patch.Nv)
-    required <= n_dense || throw(ArgumentError(
-        "Requested phase block capacity $required exceeds dense patch block count $n_dense",
-    ))
+    required <= n_dense || throw(
+        ArgumentError(
+            "Requested phase block capacity $required exceeds dense patch block count $n_dense",
+        )
+    )
     new_cap = min(n_dense, max(required, ceil(Int, max(patch.max_blocks, 1) * growth_factor)))
     n_act = patch.n_active
     n_sp_nodes = patch.P^ND
     Pv = patch.Pv
+    b = patch.backend
+    is_gpu = _is_gpu_patch(patch)
 
-    f_new = zeros(FT, Pv, Pv, Pv, n_sp_nodes, new_cap)
-    f0_new = zeros(FT, Pv, Pv, Pv, n_sp_nodes, new_cap)
-    c_new = zeros(Int32, 6, new_cap)
-    nbrs_new = zeros(Int32, 2 * (ND + 3), new_cap)
+    f_new = is_gpu ? KernelAbstractions.zeros(b, FT, Pv, Pv, Pv, n_sp_nodes, new_cap) : zeros(FT, Pv, Pv, Pv, n_sp_nodes, new_cap)
+    f0_new = is_gpu ? KernelAbstractions.zeros(b, FT, Pv, Pv, Pv, n_sp_nodes, new_cap) : zeros(FT, Pv, Pv, Pv, n_sp_nodes, new_cap)
+    c_new = is_gpu ? KernelAbstractions.zeros(b, Int32, 6, new_cap) : zeros(Int32, 6, new_cap)
+    nbrs_new = is_gpu ? KernelAbstractions.zeros(b, Int32, 2 * (ND + 3), new_cap) : zeros(Int32, 2 * (ND + 3), new_cap)
 
     if n_act > 0
         copyto!(@view(f_new[:, :, :, :, 1:n_act]), @view(patch.f[:, :, :, :, 1:n_act]))
@@ -145,7 +215,7 @@ function ensure_patch_capacity!(
         copyto!(@view(nbrs_new[:, 1:n_act]), @view(patch.neighbors[:, 1:n_act]))
     end
     if !isempty(patch.rhs)
-        rhs_new = zeros(FT, Pv, Pv, Pv, n_sp_nodes, new_cap)
+        rhs_new = is_gpu ? KernelAbstractions.zeros(b, FT, Pv, Pv, Pv, n_sp_nodes, new_cap) : zeros(FT, Pv, Pv, Pv, n_sp_nodes, new_cap)
         n_act > 0 && copyto!(@view(rhs_new[:, :, :, :, 1:n_act]), @view(patch.rhs[:, :, :, :, 1:n_act]))
         patch.rhs = rhs_new
     end
@@ -158,26 +228,30 @@ function ensure_patch_capacity!(
     return patch
 end
 
-function _build_patch_neighbors!(
-        patch::PhasePatch{ND, FT},
+function _build_neighbors_host!(
+        ::Val{ND},
+        coords::AbstractMatrix{Int32},
+        nbrs::AbstractMatrix{Int32},
+        bblocks::Vector{Vector{Int}},
+        rx::UnitRange{Int},
+        ry::UnitRange{Int},
+        rz::UnitRange{Int},
+        Nv::NTuple{3, Int},
+        n_act::Int,
         periodic_v::Bool,
-    ) where {ND, FT}
-    n_act = patch.n_active
+    ) where {ND}
+    for lst in bblocks
+        empty!(lst)
+    end
     if n_act == 0
-        for lst in patch.boundary_blocks
-            empty!(lst)
-        end
-        rebuild_csr!(patch)
         return nothing
     end
-    coords = patch.block_coords
-    nbrs = patch.neighbors
     fill!(nbrs, Int32(0))
 
-    nvx, nvy, nvz = patch.Nv
-    ilo = Int32(first(patch.rx)); ihi = Int32(last(patch.rx))
-    jlo = Int32(first(patch.ry)); jhi = Int32(last(patch.ry))
-    klo = Int32(first(patch.rz)); khi = Int32(last(patch.rz))
+    nvx, nvy, nvz = Nv
+    ilo = Int32(first(rx)); ihi = Int32(last(rx))
+    jlo = Int32(first(ry)); jhi = Int32(last(ry))
+    klo = Int32(first(rz)); khi = Int32(last(rz))
     cmap = Dict{NTuple{6, Int32}, Int32}()
     sizehint!(cmap, n_act)
     @inbounds for b in 1:n_act
@@ -192,29 +266,21 @@ function _build_patch_neighbors!(
         ivy = coords[5, b]
         ivz = coords[6, b]
 
-        # Spatial neighbors INSIDE the local patch:
-        #   > 0 => active neighbor block index
-        #  -1   => patch boundary (read f_bc)
-        #   0   => missing interior sparse block (treat as vacuum zero)
-        # 1: +x, 2: -x
         nbrs[1, b] = i == ihi ? Int32(-1) : get(cmap, (i + Int32(1), j, k, ivx, ivy, ivz), Int32(0))
         nbrs[2, b] = i == ilo ? Int32(-1) : get(cmap, (i - Int32(1), j, k, ivx, ivy, ivz), Int32(0))
 
         v_off = 2
         if ND >= 2
-            # 3: +y, 4: -y
             nbrs[3, b] = j == jhi ? Int32(-1) : get(cmap, (i, j + Int32(1), k, ivx, ivy, ivz), Int32(0))
             nbrs[4, b] = j == jlo ? Int32(-1) : get(cmap, (i, j - Int32(1), k, ivx, ivy, ivz), Int32(0))
             v_off = 4
         end
         if ND >= 3
-            # 5: +z, 6: -z
             nbrs[5, b] = k == khi ? Int32(-1) : get(cmap, (i, j, k + Int32(1), ivx, ivy, ivz), Int32(0))
             nbrs[6, b] = k == klo ? Int32(-1) : get(cmap, (i, j, k - Int32(1), ivx, ivy, ivz), Int32(0))
             v_off = 6
         end
 
-        # Velocity neighbors ±vx, ±vy, ±vz
         ivx_p = ivx < nvx ? ivx + Int32(1) : (periodic_v ? Int32(1) : Int32(0))
         ivx_m = ivx > 1 ? ivx - Int32(1) : (periodic_v ? Int32(nvx) : Int32(0))
         ivx_p > 0 && (nbrs[v_off + 1, b] = get(cmap, (i, j, k, ivx_p, ivy, ivz), Int32(0)))
@@ -231,45 +297,74 @@ function _build_patch_neighbors!(
         ivz_m > 0 && (nbrs[v_off + 6, b] = get(cmap, (i, j, k, ivx, ivy, ivz_m), Int32(0)))
     end
 
-    # Rebuild cached boundary block lists (O(surface) ghost packing)
-    for lst in patch.boundary_blocks
-        empty!(lst)
-    end
-    ilo, ihi = first(patch.rx), last(patch.rx)
-    jlo, jhi = first(patch.ry), last(patch.ry)
-    klo, khi = first(patch.rz), last(patch.rz)
     @inbounds for b in 1:n_act
         ci = Int(coords[1, b]); cj = Int(coords[2, b]); ck = Int(coords[3, b])
-        ci == ilo && push!(patch.boundary_blocks[1], b)
-        ci == ihi && push!(patch.boundary_blocks[2], b)
+        ci == Int(ilo) && push!(bblocks[1], b)
+        ci == Int(ihi) && push!(bblocks[2], b)
         if ND >= 2
-            cj == jlo && push!(patch.boundary_blocks[3], b)
-            cj == jhi && push!(patch.boundary_blocks[4], b)
+            cj == Int(jlo) && push!(bblocks[3], b)
+            cj == Int(jhi) && push!(bblocks[4], b)
         end
         if ND >= 3
-            ck == klo && push!(patch.boundary_blocks[5], b)
-            ck == khi && push!(patch.boundary_blocks[6], b)
+            ck == Int(klo) && push!(bblocks[5], b)
+            ck == Int(khi) && push!(bblocks[6], b)
         end
     end
-    rebuild_csr!(patch)
     return nothing
 end
 
-function _allocate_f_bc(::Type{FT}, ::Val{ND}, P::Int, Pv::Int, rx, ry, rz, Nv::NTuple{3, Int}) where {ND, FT}
+function _build_patch_neighbors!(
+        patch::PhasePatch{ND, FT},
+        periodic_v::Bool,
+    ) where {ND, FT}
+    n_act = patch.n_active
+    if !_is_gpu_patch(patch)
+        _build_neighbors_host!(
+            Val(ND), patch.block_coords, patch.neighbors, patch.boundary_blocks,
+            patch.rx, patch.ry, patch.rz, patch.Nv, n_act, periodic_v,
+        )
+        rebuild_csr!(patch)
+        return nothing
+    end
+    b = patch.backend
+    n_cells = length(patch.rx) * length(patch.ry) * length(patch.rz)
+    coords_h = n_act > 0 ? Array(@view(patch.block_coords[:, 1:n_act])) : zeros(Int32, 6, 0)
+    nbrs_h = zeros(Int32, 2 * (ND + 3), n_act)
+    bblocks_h = [Int[] for _ in 1:(2 * ND)]
+    _build_neighbors_host!(
+        Val(ND), coords_h, nbrs_h, bblocks_h,
+        patch.rx, patch.ry, patch.rz, patch.Nv, n_act, periodic_v,
+    )
+    if n_act > 0
+        copyto!(@view(patch.neighbors[:, 1:n_act]), Adapt.adapt(b, nbrs_h))
+    end
+    for d in 1:(2 * ND)
+        patch.boundary_blocks[d] = Adapt.adapt(b, bblocks_h[d])
+    end
+    offsets_h = Vector{Int}(undef, n_cells + 1)
+    blocks_h = Int[]
+    _rebuild_csr_host!(offsets_h, blocks_h, coords_h, patch.rx, patch.ry, patch.rz, n_act)
+    copyto!(patch.cell_offsets, offsets_h)
+    patch.cell_blocks = Adapt.adapt(b, blocks_h)
+    return nothing
+end
+
+function _allocate_f_bc(::Type{FT}, ::Val{ND}, P::Int, Pv::Int, rx, ry, rz, Nv::NTuple{3, Int}; backend::KernelAbstractions.Backend = KernelAbstractions.CPU()) where {ND, FT}
     nf = P^(ND - 1)
     nv_tot = Nv[1] * Nv[2] * Nv[3]
     nx, ny, nz = length(rx), length(ry), length(rz)
-    bufs = Array{FT, 6}[]
-    # ±x faces (each has ny * nz spatial face cells)
-    push!(bufs, zeros(FT, Pv, Pv, Pv, nf, ny * nz, nv_tot))
-    push!(bufs, zeros(FT, Pv, Pv, Pv, nf, ny * nz, nv_tot))
+    is_gpu = _is_gpu_backend(backend)
+    mk(a, b, c, d, e, f) = is_gpu ? KernelAbstractions.zeros(backend, FT, a, b, c, d, e, f) : zeros(FT, a, b, c, d, e, f)
+    f1 = mk(Pv, Pv, Pv, nf, ny * nz, nv_tot)
+    f2 = mk(Pv, Pv, Pv, nf, ny * nz, nv_tot)
+    bufs = typeof(f1)[f1, f2]
     if ND >= 2
-        push!(bufs, zeros(FT, Pv, Pv, Pv, nf, nx * nz, nv_tot))
-        push!(bufs, zeros(FT, Pv, Pv, Pv, nf, nx * nz, nv_tot))
+        push!(bufs, mk(Pv, Pv, Pv, nf, nx * nz, nv_tot))
+        push!(bufs, mk(Pv, Pv, Pv, nf, nx * nz, nv_tot))
     end
     if ND >= 3
-        push!(bufs, zeros(FT, Pv, Pv, Pv, nf, nx * ny, nv_tot))
-        push!(bufs, zeros(FT, Pv, Pv, Pv, nf, nx * ny, nv_tot))
+        push!(bufs, mk(Pv, Pv, Pv, nf, nx * ny, nv_tot))
+        push!(bufs, mk(Pv, Pv, Pv, nf, nx * ny, nv_tot))
     end
     return bufs
 end
@@ -283,7 +378,8 @@ function create_phase_patch(
         max_blocks::Int = 0,
         low_storage::Bool = false,
         sparse_growth_factor::Real = 1.5,
-    ) where {ND, FT <: AbstractFloat}
+        backend::B = KernelAbstractions.CPU(),
+    ) where {ND, FT <: AbstractFloat, B <: KernelAbstractions.Backend}
     gf = Float64(sparse_growth_factor)
     gf > 1.0 || throw(ArgumentError("sparse_growth_factor must be > 1.0, got $sparse_growth_factor"))
     rx, ry, rz = AMReX.bounds(vbx)
@@ -292,35 +388,42 @@ function create_phase_patch(
     nx, ny, nz = length(rx), length(ry), length(rz)
     n_dense = nx * ny * nz * nvx * nvy * nvz
     cap = sparse ? (max_blocks > 0 ? min(max_blocks, n_dense) : n_dense) : n_dense
+    is_gpu = _is_gpu_backend(backend)
 
     n_sp_nodes = P^ND
-    f = zeros(FT, Pv, Pv, Pv, n_sp_nodes, cap)
-    f0 = zeros(FT, Pv, Pv, Pv, n_sp_nodes, cap)
-    rhs = low_storage ? zeros(FT, 0, 0, 0, 0, 0) : zeros(FT, Pv, Pv, Pv, n_sp_nodes, cap)
-    coords = zeros(Int32, 6, cap)
-    nbrs = zeros(Int32, 2 * (ND + 3), cap)
-    f_bc = _allocate_f_bc(FT, Val(ND), P, Pv, rx, ry, rz, grid.Nv)
+    f = is_gpu ? KernelAbstractions.zeros(backend, FT, Pv, Pv, Pv, n_sp_nodes, cap) : zeros(FT, Pv, Pv, Pv, n_sp_nodes, cap)
+    f0 = is_gpu ? KernelAbstractions.zeros(backend, FT, Pv, Pv, Pv, n_sp_nodes, cap) : zeros(FT, Pv, Pv, Pv, n_sp_nodes, cap)
+    rhs = low_storage ?
+        (is_gpu ? KernelAbstractions.zeros(backend, FT, 0, 0, 0, 0, 0) : zeros(FT, 0, 0, 0, 0, 0)) :
+        (is_gpu ? KernelAbstractions.zeros(backend, FT, Pv, Pv, Pv, n_sp_nodes, cap) : zeros(FT, Pv, Pv, Pv, n_sp_nodes, cap))
+    coords_h = zeros(Int32, 6, cap)
+    f_bc = _allocate_f_bc(FT, Val(ND), P, Pv, rx, ry, rz, grid.Nv; backend = backend)
 
     n_act = sparse ? 0 : n_dense
     if !sparse
         b = 0
         @inbounds for ivz in 1:nvz, ivy in 1:nvy, ivx in 1:nvx, k in rz, j in ry, i in rx
             b += 1
-            coords[1, b] = Int32(i)
-            coords[2, b] = Int32(j)
-            coords[3, b] = Int32(k)
-            coords[4, b] = Int32(ivx)
-            coords[5, b] = Int32(ivy)
-            coords[6, b] = Int32(ivz)
+            coords_h[1, b] = Int32(i)
+            coords_h[2, b] = Int32(j)
+            coords_h[3, b] = Int32(k)
+            coords_h[4, b] = Int32(ivx)
+            coords_h[5, b] = Int32(ivy)
+            coords_h[6, b] = Int32(ivz)
         end
     end
 
-    bblocks = [Int[] for _ in 1:(2 * ND)]
-    cell_offsets = ones(Int, nx * ny * nz + 1)
-    cell_blocks = Int[]
-    patch = PhasePatch{ND, FT}(
+    coords = is_gpu ? Adapt.adapt(backend, coords_h) : coords_h
+    nbrs = is_gpu ? KernelAbstractions.zeros(backend, Int32, 2 * (ND + 3), cap) : zeros(Int32, 2 * (ND + 3), cap)
+    b0 = is_gpu ? Adapt.adapt(backend, Int[]) : Int[]
+    bblocks = typeof(b0)[is_gpu ? Adapt.adapt(backend, Int[]) : Int[] for _ in 1:(2 * ND)]
+    offsets_h = ones(Int, nx * ny * nz + 1)
+    cell_offsets = is_gpu ? Adapt.adapt(backend, offsets_h) : offsets_h
+    cell_blocks = b0
+
+    patch = PhasePatch{ND, FT, B, typeof(f), typeof(f_bc[1]), typeof(coords), typeof(cell_offsets)}(
         gid, rx, ry, rz, P, Pv, grid.Nv, sparse, n_act, cap, gf,
-        f, f0, rhs, coords, nbrs, f_bc, bblocks, cell_offsets, cell_blocks,
+        f, f0, rhs, coords, nbrs, f_bc, bblocks, cell_offsets, cell_blocks, backend,
     )
     if !sparse
         _build_patch_neighbors!(patch, grid.periodic_v)
@@ -328,7 +431,7 @@ function create_phase_patch(
     return patch
 end
 
-struct MPISendFace{FT <: AbstractFloat}
+struct MPISendFace{FT <: AbstractFloat, A6 <: AbstractArray{FT, 6}}
     src_gid::Int
     peer_rank::Cint
     ax::Int
@@ -337,10 +440,10 @@ struct MPISendFace{FT <: AbstractFloat}
     full_face::Bool       # true => fc_to_slot[fc] == fc for all face cells
     fc_to_slot::Vector{Int}
     n_cells::Int
-    buf::Array{FT, 6}     # (Pv, Pv, Pv, nf, n_cells, nv_tot)
+    buf::A6               # (Pv, Pv, Pv, nf, n_cells, nv_tot)
 end
 
-struct MPIRecvFace{FT <: AbstractFloat}
+struct MPIRecvFace{FT <: AbstractFloat, A6 <: AbstractArray{FT, 6}}
     dst_gid::Int
     peer_rank::Cint
     ax::Int
@@ -348,29 +451,29 @@ struct MPIRecvFace{FT <: AbstractFloat}
     tag::Cint
     direct::Bool          # true => MPI_Irecv writes directly into dst_patch.f_bc[bc_idx]
     dst_fc::Vector{Int}   # face-cell indices in dst_patch.f_bc[bc_idx] when !direct
-    buf::Array{FT, 6}     # empty when direct, else (Pv, Pv, Pv, nf, length(dst_fc), nv_tot)
+    buf::A6               # empty when direct, else (Pv, Pv, Pv, nf, length(dst_fc), nv_tot)
 end
 
-struct MPIGhostPlan{FT <: AbstractFloat}
-    sends::Vector{MPISendFace{FT}}
-    recvs::Vector{MPIRecvFace{FT}}
+struct MPIGhostPlan{FT <: AbstractFloat, A6 <: AbstractArray{FT, 6}}
+    sends::Vector{MPISendFace{FT, A6}}
+    recvs::Vector{MPIRecvFace{FT, A6}}
     reqs::AMReX.MPIRequestBuffer
 end
 
 """
-    PhaseSpaceLevel{ND, FT}
+    PhaseSpaceLevel{ND, FT, PP, MP}
 
 Holds all local `PhasePatch`es on one AMR level (keyed by AMReX `grid_index`),
 along with a precomputed `MPIGhostPlan` for direct face-only non-blocking MPI
-exchanges (`MPI_Irecv`/`MPI_Isend`/`MPI_Waitall`) overlapped with multi-threaded
-intra-rank face copies.
+exchanges (`MPI_Irecv`/`MPI_Isend`/`MPI_Waitall`) overlapped with multi-threaded /
+GPU intra-rank face copies.
 """
-struct PhaseSpaceLevel{ND, FT <: AbstractFloat}
+struct PhaseSpaceLevel{ND, FT <: AbstractFloat, PP <: PhasePatch{ND, FT}, MP}
     lev::Int
-    patches::Dict{Int, PhasePatch{ND, FT}}
-    patch_list::Vector{PhasePatch{ND, FT}}
+    patches::Dict{Int, PP}
+    patch_list::Vector{PP}
     chunk_v::Int
-    mpi_plan::Union{Nothing, MPIGhostPlan{FT}}
+    mpi_plan::MP
 end
 
 function _build_mpi_ghost_plan(
@@ -379,8 +482,9 @@ function _build_mpi_ghost_plan(
         lev::Int,
         ba::AMReX.JlBoxArray,
         dm::AMReX.JlDistributionMapping,
-        patches::Dict{Int, PhasePatch{ND, FT}},
-    ) where {ND, FT <: AbstractFloat}
+        patches::Dict{Int, PP},
+        ::Type{A6} = Array{FT, 6},
+    ) where {ND, FT <: AbstractFloat, PP <: PhasePatch{ND, FT}, A6 <: AbstractArray{FT, 6}}
     nprocs = Int(AMReX.parallel_nprocs())
     nprocs <= 1 && return nothing
 
@@ -405,8 +509,8 @@ function _build_mpi_ghost_plan(
         ranks[g + 1] = Int(AMReX.get_rank(dm, Int64(g)))
     end
 
-    sends = MPISendFace{FT}[]
-    recvs = MPIRecvFace{FT}[]
+    sends = MPISendFace{FT, Array{FT, 6}}[]
+    recvs = MPIRecvFace{FT, Array{FT, 6}}[]
 
     for ax in 1:ND
         dlo = dom_lo[ax]
@@ -465,7 +569,7 @@ function _build_mpi_ghost_plan(
                         end
                         full = (n_ov == n_src_fc) && all(idx -> fc_to_slot[idx] == idx, 1:n_src_fc)
                         buf = zeros(FT, Pv, Pv, Pv, nf, n_ov, nv_tot)
-                        push!(sends, MPISendFace{FT}(sg, Cint(dr), ax, src_side, tag, full, fc_to_slot, n_ov, buf))
+                        push!(sends, MPISendFace{FT, Array{FT, 6}}(sg, Cint(dr), ax, src_side, tag, full, fc_to_slot, n_ov, buf))
                     else
                         # dr == myproc
                         n_dst_fc = ax == 1 ? (length(dry_b) * length(drz_b)) :
@@ -481,7 +585,7 @@ function _build_mpi_ghost_plan(
                         end
                         direct = (n_ov == n_dst_fc) && all(idx -> dst_fc[idx] == idx, 1:n_dst_fc)
                         buf = direct ? zeros(FT, 0, 0, 0, 0, 0, 0) : zeros(FT, Pv, Pv, Pv, nf, n_ov, nv_tot)
-                        push!(recvs, MPIRecvFace{FT}(dg, Cint(sr), ax, dst_side, tag, direct, dst_fc, buf))
+                        push!(recvs, MPIRecvFace{FT, Array{FT, 6}}(dg, Cint(sr), ax, dst_side, tag, direct, dst_fc, buf))
                     end
                 end
             end
@@ -489,7 +593,7 @@ function _build_mpi_ghost_plan(
     end
 
     reqs = AMReX.MPIRequestBuffer(length(sends) + length(recvs))
-    return MPIGhostPlan{FT}(sends, recvs, reqs)
+    return MPIGhostPlan{FT, Array{FT, 6}}(sends, recvs, reqs)
 end
 
 function PhaseSpaceLevel(
@@ -501,6 +605,7 @@ function PhaseSpaceLevel(
         sparse_growth_factor::Real = 1.5,
         low_storage::Bool = false,
         chunk_v::Int = 8,
+        backend::KernelAbstractions.Backend = KernelAbstractions.CPU(),
     ) where {ND, FT <: AbstractFloat}
     ba = AMReX.box_array(grid, lev)
     dm = AMReX.dist_map(grid, lev)
@@ -509,8 +614,8 @@ function PhaseSpaceLevel(
 
     myproc = Int(AMReX.parallel_myproc())
     n_boxes = Int(AMReX.size(ba))
-    patches = Dict{Int, PhasePatch{ND, FT}}()
-    patch_list = PhasePatch{ND, FT}[]
+    patch_pairs = Pair{Int, PhasePatch{ND, FT}}[]
+    first_patch = nothing
     for g in 0:(n_boxes - 1)
         Int(AMReX.get_rank(dm, Int64(g))) == myproc || continue
         vbx = AMReX.get_box(ba, Int64(g))
@@ -520,14 +625,38 @@ function PhaseSpaceLevel(
         p = create_phase_patch(
             FT, g, vbx, grid;
             sparse = sparse, max_blocks = cap, low_storage = low_storage,
-            sparse_growth_factor = sparse_growth_factor,
+            sparse_growth_factor = sparse_growth_factor, backend = backend,
         )
-        patches[g] = p
-        push!(patch_list, p)
+        if first_patch === nothing
+            first_patch = p
+        end
+        push!(patch_pairs, g => p)
+    end
+
+    PP = if first_patch !== nothing
+        typeof(first_patch)
+    else
+        sample_box = AMReX.get_box(ba, Int64(0))
+        typeof(
+            create_phase_patch(
+                FT, 0, sample_box, grid;
+                sparse = true, max_blocks = 0, low_storage = low_storage,
+                sparse_growth_factor = sparse_growth_factor, backend = backend,
+            )
+        )
+    end
+    patches = Dict{Int, PP}()
+    patch_list = PP[]
+    sizehint!(patches, length(patch_pairs))
+    sizehint!(patch_list, length(patch_pairs))
+    for (g, p) in patch_pairs
+        pt = p::PP
+        patches[g] = pt
+        push!(patch_list, pt)
     end
 
     mpi_plan = _build_mpi_ghost_plan(FT, grid, lev, ba, dm, patches)
-    return PhaseSpaceLevel{ND, FT}(lev, patches, patch_list, cv, mpi_plan)
+    return PhaseSpaceLevel{ND, FT, PP, typeof(mpi_plan)}(lev, patches, patch_list, cv, mpi_plan)
 end
 
 # Extract face node index (1..P^ND) given spatial axis (1=x, 2=y, 3=z), face_a ∈ {1, P},
@@ -564,6 +693,9 @@ function exchange_vlasov_ghosts!(
         grid::DGGrid{ND};
         bc_type::Symbol = :outflow,
     ) where {ND, FT}
+    if !isempty(ps.patch_list) && _is_gpu_patch(ps.patch_list[1])
+        return _gpu_exchange_vlasov_ghosts!(ps, geom, grid; bc_type = bc_type)
+    end
     P, Pv = grid.P, grid.Pv
     nf = ND == 1 ? 1 : P^(ND - 1)
 
@@ -745,9 +877,9 @@ function _unpack_mpi_recv_face!(
 end
 
 @inline function _find_local_patch(
-        patches::Vector{PhasePatch{ND, FT}},
+        patches::Vector{PP},
         i::Int, j::Int, k::Int,
-    ) where {ND, FT}
+    ) where {ND, FT, PP <: PhasePatch{ND, FT}}
     @inbounds for p in patches
         if (i in p.rx) && (j in p.ry) && (k in p.rz)
             return p
@@ -895,7 +1027,7 @@ end
 end
 
 function _copy_face_multipatch!(
-        patch_list::Vector{PhasePatch{ND, FT}},
+        patch_list::Vector{PP},
         f::Array{FT, 5},
         coords::Matrix{Int32},
         blist::Vector{Int},
@@ -908,7 +1040,7 @@ function _copy_face_multipatch!(
         P::Int,
         Pv::Int,
         nf::Int,
-    ) where {ND, AX, FT}
+    ) where {ND, AX, FT, PP <: PhasePatch{ND, FT}}
     n_b = length(blist)
     if n_b >= _MIN_FACE_BATCH
         @_cpu_batch for idx in 1:n_b
@@ -923,7 +1055,7 @@ function _copy_face_multipatch!(
 end
 
 function _exchange_axis_local!(
-        patch_list::Vector{PhasePatch{ND, FT}},
+        patch_list::Vector{PP},
         vnd::Val{ND},
         vax::Val{AX},
         P::Int,
@@ -934,7 +1066,7 @@ function _exchange_axis_local!(
         is_per::Bool,
         bc_type::Symbol,
         single_rank::Bool,
-    ) where {ND, AX, FT}
+    ) where {ND, AX, FT, PP <: PhasePatch{ND, FT}}
     bc_lo_idx = 2 * AX - 1
     bc_hi_idx = 2 * AX
     single_patch = single_rank && (length(patch_list) == 1)
@@ -1005,6 +1137,9 @@ function active_block_ratio(ps::PhaseSpaceLevel{ND}, grid::DGGrid{ND})::Float64 
 end
 
 function _compact_patch!(patch::PhasePatch{ND, FT}, keep::Vector{Int}, periodic_v::Bool) where {ND, FT}
+    if _is_gpu_patch(patch)
+        return _gpu_compact_patch!(patch, keep, periodic_v)
+    end
     n_new = length(keep)
     if n_new == 0
         patch.n_active = 0
@@ -1038,6 +1173,9 @@ function activate_halo_blocks!(
         grid::DGGrid{ND};
         f_spawn::Real = 1.0e-7,
     )::Int where {ND, FT}
+    if !isempty(ps.patch_list) && _is_gpu_patch(ps.patch_list[1])
+        return _gpu_activate_halo_blocks!(ps, grid; f_spawn = f_spawn)
+    end
     nvx, nvy, nvz = grid.Nv
     Pv = grid.Pv
     thresh = FT(f_spawn)
@@ -1120,6 +1258,9 @@ function prune_empty_blocks!(
         grid::DGGrid{ND};
         f_prune::Real = 1.0e-9,
     )::Int where {ND, FT}
+    if !isempty(ps.patch_list) && _is_gpu_patch(ps.patch_list[1])
+        return _gpu_prune_empty_blocks!(ps, grid; f_prune = f_prune)
+    end
     thresh = FT(f_prune)
     total_pruned = 0
     ndirs = 2 * (ND + 3)
@@ -1184,6 +1325,12 @@ function set_cells_maxwellian!(
         pred_fn::F;
         f_thresh::Real = 1.0e-7,
     ) where {ND, FT, P, Pv, F}
+    if (!isempty(ps.patch_list) && _is_gpu_patch(ps.patch_list[1])) || grid.is_gpu
+        return _gpu_set_cells_maxwellian!(
+            ps, basis_x, basis_v, grid, n_mf, ux_mf, uy_mf, uz_mf, vth_mf,
+            cell_status_mf, pred_fn; f_thresh = f_thresh,
+        )
+    end
     _ = basis_x
     ξv = basis_v.ξ
     nvx, nvy, nvz = grid.Nv

@@ -171,6 +171,7 @@ function update_ionosphere!(
         grid::DGGrid{3},
         t::Real = 0.0,
     ) where {FT, P}
+    grid.is_gpu && return _gpu_update_ionosphere!(iono, fields, basis, grid, t)
     sol = iono.solver
     frame = sol.frame
     nt, np = sol.n_theta, sol.n_phi
@@ -308,6 +309,7 @@ function apply_ionosphere_fields_3d!(
         grid::DGGrid{3},
         lev::Int = 0,
     ) where {FT, P}
+    grid.is_gpu && return _gpu_apply_ionosphere_fields_3d!(fields, iono, basis, grid, lev)
     L = lev + 1
     sol = iono.solver
     frame = sol.frame
@@ -482,6 +484,7 @@ function apply_ionosphere_particles_3d!(
         grid::DGGrid{3},
         lev::Int = 0,
     ) where {FT_f, FT, P, Pv}
+    _is_gpu_ps(ps) && return _gpu_apply_ionosphere_particles_3d!(ps, iono, basis_x, basis_v, grid, lev)
     sol = iono.solver
     frame = sol.frame
     view = ionosphere_field_view(sol)

@@ -46,6 +46,7 @@ function boris_rotation_step!(
         grid::DGGrid{ND},
         dt::Real,
     ) where {ND, FT, Pv}
+    _is_gpu_ps(ps) && return _gpu_boris_rotation_step!(ps, fields, basis_v, grid, dt)
     L = ps.lev + 1
     dt_f = Float64(dt)
     qm_dt = grid.qm * dt_f
@@ -166,7 +167,12 @@ Strang-split Boris-rotation hybrid step:
 `B(dt/2)` -> `BorisRotate(dt/2)` -> `Explicit Vlasov (x + E-only, dt)` -> `BorisRotate(dt/2)` -> `B(dt/2)`.
 """
 function boris_strang_hybrid_step!(sim, dt::Real)
-    dt_f = Float64(dt)
+    return _with_gpu_stream(sim.grid; sync_on_exit = false) do
+        _boris_strang_hybrid_step_impl!(sim, Float64(dt))
+    end
+end
+
+function _boris_strang_hybrid_step_impl!(sim, dt_f::Float64)
     grid = sim.grid
     nlev = n_levels(grid)
     n_sub = sim.n_subcycles > 0 ? sim.n_subcycles : compute_faraday_nsub(sim, dt_f)
@@ -209,6 +215,8 @@ function boris_strang_hybrid_step!(sim, dt::Real)
         AMReX.copy!(sim.fields.By[l], saved_B[l][2], 0, 0, nn, 0)
         AMReX.copy!(sim.fields.Bz[l], saved_B[l][3], 0, 0, nn, 0)
     end
+    grid.is_gpu && AMReX.sync_julia_stream!()
+    GC.@preserve saved_B nothing
     sim.fields.has_B0 = saved_has_B0
 
     for lev in 0:(nlev - 1)
@@ -240,6 +248,7 @@ end
 
 "Classify active blocks in `ps` into core (`|v| <= r_core`) and tail (`|v| > r_core`) velocity shells."
 function classify_velocity_shells(ps::PhaseSpaceLevel{ND}, grid::DGGrid{ND}; r_core::Real = 1.5)::VelocityShells where {ND}
+    _is_gpu_ps(ps) && return _gpu_classify_velocity_shells(ps, grid; r_core = r_core)
     r2 = Float64(r_core)^2
     core = Dict{Int, Vector{Int}}()
     tail = Dict{Int, Vector{Int}}()
@@ -267,6 +276,7 @@ function _copy_patch_blocks!(
         dst_sym::Symbol,
         src_sym::Symbol,
     )
+    _is_gpu_ps(ps) && return _gpu_copy_patch_blocks!(ps, block_lists, dst_sym, src_sym)
     for (gid, patch) in ps.patches
         blist = block_lists[gid]
         isempty(blist) && continue
@@ -290,6 +300,7 @@ function _mid_patch_blocks!(
         a_sym::Symbol,
         b_sym::Symbol,
     ) where {ND, FT}
+    _is_gpu_ps(ps) && return _gpu_mid_patch_blocks!(ps, block_lists, dst_sym, a_sym, b_sym)
     half = FT(0.5)
     for (gid, patch) in ps.patches
         blist = block_lists[gid]
@@ -319,7 +330,12 @@ Second-order multi-rate Heun (SSP-RK2) Velocity-Shell Local Time Stepping:
 Coupled symmetrically via Strang-split Faraday subcycling.
 """
 function lts_hybrid_step!(sim, dt::Real; r_core::Real = sim.r_core)
-    dt_f = Float64(dt)
+    return _with_gpu_stream(sim.grid; sync_on_exit = false) do
+        _lts_hybrid_step_impl!(sim, Float64(dt), r_core)
+    end
+end
+
+function _lts_hybrid_step_impl!(sim, dt_f::Float64, r_core::Real)
     h = 0.5 * dt_f
     grid = sim.grid
     nlev = n_levels(grid)
@@ -333,7 +349,7 @@ function lts_hybrid_step!(sim, dt::Real; r_core::Real = sim.r_core)
 
     shells_by = [
         [classify_velocity_shells((ms === nothing ? sim.phase : ms.phases[s])[l], grid; r_core = r_core) for l in 1:nlev]
-        for s in 1:n_sp
+            for s in 1:n_sp
     ]
 
     for s in 1:n_sp
@@ -557,8 +573,8 @@ end
 Reusable per-patch stage registers, per-cell `(Pv^3 × Pv^3)` LAPACK block-LU buffers,
 and Krylov GMRES workspaces for `imex_ark2_hybrid_step!`.
 """
-mutable struct IMEXWorkspace{FT <: AbstractFloat}
-    const stages::Dict{NTuple{3, Int}, NTuple{5, Array{FT, 5}}}  # (s, lev, gid) => (f_n, f_star, f_stage, k1_exp, k2_exp)
+mutable struct IMEXWorkspace{FT <: AbstractFloat, Arr5 <: AbstractArray{FT, 5}}
+    const stages::Dict{NTuple{3, Int}, NTuple{5, Arr5}}  # (s, lev, gid) => (f_n, f_star, f_stage, k1_exp, k2_exp)
     lu_mats::Array{FT, 3}
     lu_ipiv::Matrix{LinearAlgebra.BlasInt}
     const b_rhs::Vector{FT}
@@ -572,11 +588,13 @@ mutable struct IMEXWorkspace{FT <: AbstractFloat}
 end
 
 function create_imex_workspace(sim; krylov_memory::Int = 20)
-    FT = eltype(sim.phase[1].patches[first(keys(sim.phase[1].patches))].f)
+    first_patch = sim.phase[1].patches[first(keys(sim.phase[1].patches))]
+    FT = eltype(first_patch.f)
+    Arr5 = typeof(first_patch.f)
     Pv = sim.grid.Pv
     P3 = Pv * Pv * Pv
     Nv_max = sim.grid.Nv[1] * sim.grid.Nv[2] * sim.grid.Nv[3]
-    stages = Dict{NTuple{3, Int}, NTuple{5, Array{FT, 5}}}()
+    stages = Dict{NTuple{3, Int}, NTuple{5, Arr5}}()
     ms = sim.multispecies
     n_sp = ms === nothing ? 1 : length(ms.species)
     nlev = n_levels(sim.grid)
@@ -590,7 +608,7 @@ function create_imex_workspace(sim; krylov_memory::Int = 20)
             )
         end
     end
-    return IMEXWorkspace{FT}(
+    return IMEXWorkspace{FT, Arr5}(
         stages,
         zeros(FT, P3, P3, Nv_max),
         zeros(LinearAlgebra.BlasInt, P3, Nv_max),
@@ -605,7 +623,7 @@ function create_imex_workspace(sim; krylov_memory::Int = 20)
     )
 end
 
-function _ensure_imex_stage_bufs!(ws::IMEXWorkspace{FT}, s::Int, lev::Int, gid::Int, patch::PhasePatch{ND, FT}) where {ND, FT}
+function _ensure_imex_stage_bufs!(ws::IMEXWorkspace{FT, Arr5}, s::Int, lev::Int, gid::Int, patch::PhasePatch{ND, FT}) where {ND, FT, Arr5}
     key = (s, lev, gid)
     bufs = get(ws.stages, key, nothing)
     if bufs === nothing || size(bufs[1]) != size(patch.f)
@@ -844,8 +862,8 @@ function _run_imex_cell_gmres!(
 end
 
 function _solve_imex_velocity_level!(
-        f_stage_map::Dict{Int, Array{FT, 5}},
-        f_star_map::Dict{Int, Array{FT, 5}},
+        f_stage_map::Dict{Int, Arr5},
+        f_star_map::Dict{Int, Arr5},
         ps::PhaseSpaceLevel{ND, FT},
         fields::DGHybridFields{ND},
         basis_v::GLLBasis{Pv, FT},
@@ -858,7 +876,11 @@ function _solve_imex_velocity_level!(
         itmax::Int,
         n_sweeps::Int,
         sweep_tol::Float64,
-    ) where {ND, FT <: LinearAlgebra.BlasReal, Pv}
+    ) where {ND, FT <: LinearAlgebra.BlasReal, Pv, Arr5 <: AbstractArray{FT, 5}}
+    _is_gpu_ps(ps) && return _gpu_solve_imex_velocity_level!(
+        f_stage_map, f_star_map, ps, fields, basis_v, grid,
+        c_dt, qm, solver, rtol, itmax, n_sweeps, sweep_tol,
+    )
     L = ps.lev + 1
     nn = fields.n_nodes
     Pv3 = Pv * Pv * Pv
@@ -990,7 +1012,7 @@ function _solve_imex_velocity_level!(
     return nothing
 end
 
-function _imex_copy_patch_arrs!(dst_map::Dict{Int, Array{FT, 5}}, src_sym::Symbol, ps::PhaseSpaceLevel{ND, FT}) where {ND, FT}
+function _imex_copy_patch_arrs!(dst_map::Dict{Int, Arr5}, src_sym::Symbol, ps::PhaseSpaceLevel{ND, FT}) where {ND, FT, Arr5 <: AbstractArray{FT, 5}}
     for (gid, patch) in ps.patches
         src = _patch_buf(patch, src_sym)
         dst = dst_map[gid]
@@ -1000,7 +1022,7 @@ function _imex_copy_patch_arrs!(dst_map::Dict{Int, Array{FT, 5}}, src_sym::Symbo
     return nothing
 end
 
-function _imex_copy_to_patch!(ps::PhaseSpaceLevel{ND, FT}, dst_sym::Symbol, src_map::Dict{Int, Array{FT, 5}}) where {ND, FT}
+function _imex_copy_to_patch!(ps::PhaseSpaceLevel{ND, FT}, dst_sym::Symbol, src_map::Dict{Int, Arr5}) where {ND, FT, Arr5 <: AbstractArray{FT, 5}}
     for (gid, patch) in ps.patches
         dst = _patch_buf(patch, dst_sym)
         src = src_map[gid]
@@ -1098,14 +1120,15 @@ function _imex_eval_lv_patch!(
 end
 
 function _imex_eval_lv_level!(
-        k_imp_map::Dict{Int, Array{FT, 5}},
-        f_src_map::Dict{Int, Array{FT, 5}},
+        k_imp_map::Dict{Int, Arr5},
+        f_src_map::Dict{Int, Arr5},
         ps::PhaseSpaceLevel{ND, FT},
         fields::DGHybridFields{ND},
         basis_v::GLLBasis{Pv, FT},
         grid::DGGrid{ND},
         qm::FT,
-    ) where {ND, FT, Pv}
+    ) where {ND, FT, Pv, Arr5 <: AbstractArray{FT, 5}}
+    _is_gpu_ps(ps) && return _gpu_imex_eval_lv_level!(k_imp_map, f_src_map, ps, fields, basis_v, grid, qm)
     L = ps.lev + 1
     has_B0 = fields.has_B0
     AMReX.each_fab(fields.Ex[L]) do mfi, _, ex_arr
@@ -1148,7 +1171,22 @@ function imex_ark2_hybrid_step!(
         ws::Union{Nothing, IMEXWorkspace} = nothing,
     )
     solver in (:gmres, :gauss_seidel) || throw(ArgumentError("solver must be :gmres or :gauss_seidel (got :$solver)"))
-    dt_f = Float64(dt)
+    return _with_gpu_stream(sim.grid; sync_on_exit = false) do
+        _imex_ark2_hybrid_step_impl!(sim, Float64(dt), tableau, solver, rtol, itmax, n_sweeps, sweep_tol, ws)
+    end
+end
+
+function _imex_ark2_hybrid_step_impl!(
+        sim,
+        dt_f::Float64,
+        tableau::ARKTableau,
+        solver::Symbol,
+        rtol::Real,
+        itmax::Int,
+        n_sweeps::Int,
+        sweep_tol::Real,
+        ws::Union{Nothing, IMEXWorkspace},
+    )
     grid = sim.grid
     nlev = n_levels(grid)
     n_sub = sim.n_subcycles > 0 ? sim.n_subcycles : compute_faraday_nsub(sim, dt_f)
@@ -1158,6 +1196,7 @@ function imex_ark2_hybrid_step!(
 
     first_patch = sim.phase[1].patches[first(keys(sim.phase[1].patches))]
     FT = eltype(first_patch.f)
+    Arr5 = typeof(first_patch.f)
     dt_ft = FT(dt_f)
     γ = FT(tableau.A_imp[2, 2])
     δ = FT(tableau.A_exp[3, 1])
@@ -1167,11 +1206,11 @@ function imex_ark2_hybrid_step!(
     _sync_amr_levels!(sim)
 
     # Map stage arrays per (s, lev, gid)
-    f_n_maps = [[Dict{Int, Array{FT, 5}}() for _ in 1:nlev] for _ in 1:n_sp]
-    f_star_maps = [[Dict{Int, Array{FT, 5}}() for _ in 1:nlev] for _ in 1:n_sp]
-    f_stage_maps = [[Dict{Int, Array{FT, 5}}() for _ in 1:nlev] for _ in 1:n_sp]
-    k1_exp_maps = [[Dict{Int, Array{FT, 5}}() for _ in 1:nlev] for _ in 1:n_sp]
-    k2_exp_maps = [[Dict{Int, Array{FT, 5}}() for _ in 1:nlev] for _ in 1:n_sp]
+    f_n_maps = [[Dict{Int, Arr5}() for _ in 1:nlev] for _ in 1:n_sp]
+    f_star_maps = [[Dict{Int, Arr5}() for _ in 1:nlev] for _ in 1:n_sp]
+    f_stage_maps = [[Dict{Int, Arr5}() for _ in 1:nlev] for _ in 1:n_sp]
+    k1_exp_maps = [[Dict{Int, Arr5}() for _ in 1:nlev] for _ in 1:n_sp]
+    k2_exp_maps = [[Dict{Int, Arr5}() for _ in 1:nlev] for _ in 1:n_sp]
 
     for s in 1:n_sp
         pl = ms === nothing ? sim.phase : ms.phases[s]
@@ -1203,14 +1242,26 @@ function imex_ark2_hybrid_step!(
             _imex_copy_patch_arrs!(k1_exp_maps[s][L], :rhs, ps)
 
             # Stage 2 predictor: f* = f^n + γ dt k1_exp -> put into patch.f to refresh E
-            for (gid, patch) in ps.patches
-                n_tot = (length(patch.f) ÷ size(patch.f, 5)) * patch.n_active
-                fn = f_n_maps[s][L][gid]; fs_star = f_star_maps[s][L][gid]; k1 = k1_exp_maps[s][L][gid]
-                c_gdt = γ * dt_ft
-                @inbounds @muladd for i in 1:n_tot
-                    val = fn[i] + c_gdt * k1[i]
-                    fs_star[i] = val
-                    patch.f[i] = val
+            c_gdt = γ * dt_ft
+            if _is_gpu_ps(ps)
+                for patch in ps.patch_list
+                    gid = patch.gid
+                    n_act = patch.n_active
+                    n_act == 0 && continue
+                    fs_star = f_star_maps[s][L][gid]
+                    _gpu_patch_lincomb2!(fs_star, f_n_maps[s][L][gid], k1_exp_maps[s][L][gid], one(FT), c_gdt, n_act, patch.backend)
+                    n_tot = (length(patch.f) ÷ size(patch.f, 5)) * n_act
+                    copyto!(patch.f, 1, fs_star, 1, n_tot)
+                end
+            else
+                for (gid, patch) in ps.patches
+                    n_tot = (length(patch.f) ÷ size(patch.f, 5)) * patch.n_active
+                    fn = f_n_maps[s][L][gid]; fs_star = f_star_maps[s][L][gid]; k1 = k1_exp_maps[s][L][gid]
+                    @inbounds @muladd for i in 1:n_tot
+                        val = fn[i] + c_gdt * k1[i]
+                        fs_star[i] = val
+                        patch.f[i] = val
+                    end
                 end
             end
         end
@@ -1262,14 +1313,26 @@ function imex_ark2_hybrid_step!(
             w1 = dt_ft * δ
             w2 = dt_ft * (one(FT) - δ)
             w3 = dt_ft * (one(FT) - γ)
-            for (gid, patch) in ps.patches
-                n_tot = (length(patch.f) ÷ size(patch.f, 5)) * patch.n_active
-                fn = f_n_maps[s][L][gid]; fs_star = f_star_maps[s][L][gid]
-                k1 = k1_exp_maps[s][L][gid]; k2 = k2_exp_maps[s][L][gid]
-                @inbounds @muladd for i in 1:n_tot
-                    val = fn[i] + w1 * k1[i] + w2 * k2[i] + w3 * fs_star[i]
-                    fs_star[i] = val
-                    patch.f[i] = val
+            if _is_gpu_ps(ps)
+                for patch in ps.patch_list
+                    gid = patch.gid
+                    n_act = patch.n_active
+                    n_act == 0 && continue
+                    fs_star = f_star_maps[s][L][gid]
+                    _gpu_patch_blend3!(fs_star, f_n_maps[s][L][gid], k1_exp_maps[s][L][gid], k2_exp_maps[s][L][gid], fs_star, w1, w2, w3, n_act, patch.backend)
+                    n_tot = (length(patch.f) ÷ size(patch.f, 5)) * n_act
+                    copyto!(patch.f, 1, fs_star, 1, n_tot)
+                end
+            else
+                for (gid, patch) in ps.patches
+                    n_tot = (length(patch.f) ÷ size(patch.f, 5)) * patch.n_active
+                    fn = f_n_maps[s][L][gid]; fs_star = f_star_maps[s][L][gid]
+                    k1 = k1_exp_maps[s][L][gid]; k2 = k2_exp_maps[s][L][gid]
+                    @inbounds @muladd for i in 1:n_tot
+                        val = fn[i] + w1 * k1[i] + w2 * k2[i] + w3 * fs_star[i]
+                        fs_star[i] = val
+                        patch.f[i] = val
+                    end
                 end
             end
         end

@@ -23,9 +23,9 @@ Oxygen() = IonSpecies(:oxygen, 1.0 / 16.0, 1.0, 16.0)
 Stores per-species `PhaseSpaceLevel` hierarchies and per-species moment `MultiFab`s
 (`n_s, ux_s, uy_s, uz_s`) across AMR levels.
 """
-struct MultiSpeciesState{ND, FT <: AbstractFloat}
+struct MultiSpeciesState{ND, FT <: AbstractFloat, PS <: PhaseSpaceLevel{ND, FT}}
     species::Vector{IonSpecies}
-    phases::Vector{Vector{PhaseSpaceLevel{ND, FT}}}
+    phases::Vector{Vector{PS}}
     n_s::Vector{Vector{AMReX.JlMultiFabAllocated}}
     ux_s::Vector{Vector{AMReX.JlMultiFabAllocated}}
     uy_s::Vector{Vector{AMReX.JlMultiFabAllocated}}
@@ -41,6 +41,7 @@ function MultiSpeciesState(
         sparse_growth_factor::Real = 1.5,
         low_storage::Bool = false,
         chunk_v::Int = 8,
+        backend::KernelAbstractions.Backend = KernelAbstractions.CPU(),
     ) where {ND, FT <: AbstractFloat}
     ns = length(species)
     nlev = n_levels(grid)
@@ -51,12 +52,14 @@ function MultiSpeciesState(
                 FT, grid, lev;
                 sparse = sparse, max_blocks_per_cell = max_blocks_per_cell,
                 sparse_growth_factor = sparse_growth_factor,
-                low_storage = low_storage, chunk_v = chunk_v,
+                low_storage = low_storage, chunk_v = chunk_v, backend = backend,
             ) for lev in 0:(nlev - 1)
         ] for _ in 1:ns
     ]
     alloc_s() = [[allocate_field_mf(grid, lev, nn, 1; init_val = 0.0) for lev in 0:(nlev - 1)] for _ in 1:ns]
-    return MultiSpeciesState{ND, FT}(species, phases, alloc_s(), alloc_s(), alloc_s(), alloc_s())
+    return MultiSpeciesState{ND, FT, eltype(eltype(phases))}(
+        species, phases, alloc_s(), alloc_s(), alloc_s(), alloc_s(),
+    )
 end
 
 """
@@ -75,6 +78,9 @@ function compute_multispecies_moments!(
         n_floor::Real = 1.0e-4,
     ) where {ND, FT, Pv}
     L = lev + 1
+    if grid.is_gpu || _is_gpu_ps(ms.phases[1][L])
+        return _gpu_compute_multispecies_moments!(fields, ms, basis_v, grid, lev; n_floor = n_floor)
+    end
     nn = fields.n_nodes
     nf = Float64(n_floor)
 
@@ -246,6 +252,13 @@ function compute_pressure_moments!(
     )
     L = lev + 1
     grid = sim.grid
+    ps_check = sim.multispecies !== nothing ? sim.multispecies.phases[1][L] : sim.phase[L]
+    if grid.is_gpu || _is_gpu_ps(ps_check)
+        return _gpu_compute_pressure_moments!(
+            rho_mf, mx_mf, my_mf, mz_mf, pxx_mf, pyy_mf, pzz_mf, pxy_mf, pxz_mf, pyz_mf,
+            sim, lev; n_floor = n_floor,
+        )
+    end
     nn = grid.P^ndim_spatial(grid)
     nf = Float64(n_floor)
 

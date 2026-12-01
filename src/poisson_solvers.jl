@@ -15,6 +15,9 @@ function solve_poisson_1d!(
         lev::Int = 0;
         n_bg::Real = 1.0,
     ) where {P}
+    if grid.is_gpu
+        return _gpu_solve_poisson_1d!(fields, basis, grid, lev; n_bg = n_bg)
+    end
     L = lev + 1
     geom = AMReX.geometry(grid, lev)
     dx = AMReX.cell_sizes(grid, lev)[1]
@@ -113,6 +116,9 @@ function solve_poisson_amrex!(
         n_bg::Real = 1.0,
         reltol::Real = 1.0e-10,
     ) where {ND, P}
+    if grid.is_gpu
+        return _gpu_solve_poisson_amrex!(fields, basis, grid, lev; n_bg = n_bg, reltol = reltol)
+    end
     L = lev + 1
     nn = fields.n_nodes
     geom = AMReX.geometry(grid, lev)
@@ -209,6 +215,8 @@ function solve_poisson!(
         return solve_poisson_1d!(fields, basis, grid, lev; n_bg = n_bg)
     elseif method === :amrex_mlmg
         return solve_poisson_amrex!(fields, basis, grid, lev; n_bg = n_bg, reltol = rtol)
+    elseif grid.is_gpu
+        return _gpu_solve_poisson_dg_krylov!(fields, basis, grid, lev; n_bg = n_bg, rtol = rtol)
     end
 
     # High-order nodal SBP-SAT DG Krylov solve: -∇²Φ = n - n_bg
@@ -289,6 +297,13 @@ function solve_quasineutral!(
         n_floor::Real = 1.0e-4,
         rtol::Real = 1.0e-9,
     ) where {ND, P}
+    if grid.is_gpu
+        return _gpu_solve_quasineutral!(
+            fields, basis, grid, lev;
+            Te = Te, nu_en = nu_en, electron_mass = electron_mass,
+            E0 = E0, un = un, n_floor = n_floor, rtol = rtol,
+        )
+    end
     L = lev + 1
     nn = fields.n_nodes
     geom = AMReX.geometry(grid, lev)
