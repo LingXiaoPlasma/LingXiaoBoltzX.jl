@@ -66,7 +66,7 @@ Cell markers:
 | :--- | :---: | :--- |
 | Multi-threaded CPU (`Threads.@threads :static`) | ✓ | Default backend; SIMD stride-1 along `vx` |
 | Multi-patch & Distributed MPI (`AMReX.jl`) | ✓ | Verified on 1 and 2 MPI ranks (`test/test_mpi_parity.jl`) |
-| GPU (`KernelAbstractions.jl` + `LingXiaoBaseCUDAExt`) | exp | `ka_vlasov_stage_update_1d!` verified on CPU; CUDA weakdep extension provided via `LingXiaoBase` |
+| GPU (`KernelAbstractions.jl` + `AMReXCUDAExt` + `LingXiaoBaseCUDAExt`) | ✓ (CUDA, local-only) | Full 1D3V/2D3V/3D3V GPU solver: `PhasePatch` (`CuArray`), CSR moments/limiters/collisions (`BGK`, `Dougherty`), `:ssprk3`/`:lowstorage_rk2`/`:implicit_midpoint`/`:imex_ark2`/`:lts`/`:boris_strang`/`:poisson_rk2`/`:quasineutral`, 2-level AMR mortars, obstacles, multi-species, `Float64` & `Float32`/`F32_AMReX32`, multi-rank MPI (`amrex_gpu_aware_mpi()` direct or host-staged). Verified locally on RTX 5070 under `CUDA.allowscalar(false)` (`test/test_gpu_backend.jl`, no GPU runner in default PR CI) |
 | Native AMReX plotfiles (`write_dg_plotfile`) | ✓ | Cell-averaged fields + moments for ParaView/VisIt/yt (`test_io.jl`) |
 | VisMF + JLD2 Checkpoints (`save_checkpoint`, `load_checkpoint!`) | ✓ | Exact restart of AMReX `MultiFab`s and `PhasePatch` buffers (`test_checkpoint_and_vdf.jl`) |
 | 3D VDF VTK Export (`write_vtk_vdf`) | ✓ | Rectilinear `.vtr` export via `WriteVTK.jl` (`test_checkpoint_and_vdf.jl`) |
