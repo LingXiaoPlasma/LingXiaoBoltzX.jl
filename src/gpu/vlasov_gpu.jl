@@ -993,7 +993,7 @@ function _gpu_exchange_vlasov_ghosts!(
             return nothing
         end
 
-        # Multi-rank MPI path: pack on device, stage to host MPI buffers, overlap local GPU exchanges
+        # Multi-rank MPI path: pack on device, use direct GPU-aware MPI when enabled or host-stage otherwise
         sends = plan.sends
         recvs = plan.recvs
         patches = ps.patches
@@ -1018,43 +1018,81 @@ function _gpu_exchange_vlasov_ghosts!(
         end
         KernelAbstractions.synchronize(backend)
 
-        recv_host_bufs = [
-            rf.direct ? Array{FT, 6}(undef, size(patches[rf.dst_gid].f_bc[2 * (rf.ax - 1) + rf.dst_side])) : nothing
-                for rf in recvs
-        ]
-        GC.@preserve sends recvs reqs patch_list recv_host_bufs begin
-            req_idx = 0
-            for (i, rf) in enumerate(recvs)
-                req_idx += 1
-                rbuf = rf.direct ? recv_host_bufs[i] : rf.buf
-                AMReX.parallel_irecv!(rbuf, rf.peer_rank, rf.tag, reqs, req_idx)
-            end
+        if AMReX.amrex_gpu_aware_mpi()
+            dev_recv_bufs = [
+                rf.direct ? patches[rf.dst_gid].f_bc[2 * (rf.ax - 1) + rf.dst_side] :
+                    KernelAbstractions.zeros(backend, FT, size(rf.buf))
+                    for rf in recvs
+            ]
+            GC.@preserve sends recvs reqs patch_list dev_send_bufs dev_recv_bufs begin
+                req_idx = 0
+                for (i, rf) in enumerate(recvs)
+                    req_idx += 1
+                    AMReX.parallel_irecv!(dev_recv_bufs[i], rf.peer_rank, rf.tag, reqs, req_idx)
+                end
 
-            for (i, sf) in enumerate(sends)
-                req_idx += 1
-                copyto!(sf.buf, dev_send_bufs[i])
-                AMReX.parallel_isend!(sf.buf, sf.peer_rank, sf.tag, reqs, req_idx)
-            end
+                for (i, sf) in enumerate(sends)
+                    req_idx += 1
+                    AMReX.parallel_isend!(dev_send_bufs[i], sf.peer_rank, sf.tag, reqs, req_idx)
+                end
 
-            _gpu_exchange_axis_local!(patch_list, Val(ND), Val(1), P, Pv, nf, dom_lo[1], dom_hi[1], grid.is_periodic[1], bc_type, false)
-            ND >= 2 && _gpu_exchange_axis_local!(patch_list, Val(ND), Val(2), P, Pv, nf, dom_lo[2], dom_hi[2], grid.is_periodic[2], bc_type, false)
-            ND >= 3 && _gpu_exchange_axis_local!(patch_list, Val(ND), Val(3), P, Pv, nf, dom_lo[3], dom_hi[3], grid.is_periodic[3], bc_type, false)
+                _gpu_exchange_axis_local!(patch_list, Val(ND), Val(1), P, Pv, nf, dom_lo[1], dom_hi[1], grid.is_periodic[1], bc_type, false)
+                ND >= 2 && _gpu_exchange_axis_local!(patch_list, Val(ND), Val(2), P, Pv, nf, dom_lo[2], dom_hi[2], grid.is_periodic[2], bc_type, false)
+                ND >= 3 && _gpu_exchange_axis_local!(patch_list, Val(ND), Val(3), P, Pv, nf, dom_lo[3], dom_hi[3], grid.is_periodic[3], bc_type, false)
 
-            AMReX.parallel_waitall!(reqs, req_idx)
+                AMReX.parallel_waitall!(reqs, req_idx)
 
-            for (i, rf) in enumerate(recvs)
-                dst_patch = patches[rf.dst_gid]
-                bc_idx = 2 * (rf.ax - 1) + rf.dst_side
-                dst_bc = dst_patch.f_bc[bc_idx]
-                if rf.direct
-                    copyto!(dst_bc, recv_host_bufs[i])
-                else
-                    dev_rbuf = Adapt.adapt(backend, rf.buf)
+                for (i, rf) in enumerate(recvs)
+                    rf.direct && continue
+                    dst_patch = patches[rf.dst_gid]
+                    bc_idx = 2 * (rf.ax - 1) + rf.dst_side
+                    dst_bc = dst_patch.f_bc[bc_idx]
                     dst_fc_dev = Adapt.adapt(backend, rf.dst_fc)
                     _gpu_unpack_mpi_recv_kernel!(backend)(
-                        dst_bc, dev_rbuf, dst_fc_dev;
+                        dst_bc, dev_recv_bufs[i], dst_fc_dev;
                         ndrange = size(rf.buf),
                     )
+                end
+            end
+        else
+            recv_host_bufs = [
+                rf.direct ? Array{FT, 6}(undef, size(patches[rf.dst_gid].f_bc[2 * (rf.ax - 1) + rf.dst_side])) : nothing
+                    for rf in recvs
+            ]
+            GC.@preserve sends recvs reqs patch_list recv_host_bufs begin
+                req_idx = 0
+                for (i, rf) in enumerate(recvs)
+                    req_idx += 1
+                    rbuf = rf.direct ? recv_host_bufs[i] : rf.buf
+                    AMReX.parallel_irecv!(rbuf, rf.peer_rank, rf.tag, reqs, req_idx)
+                end
+
+                for (i, sf) in enumerate(sends)
+                    req_idx += 1
+                    copyto!(sf.buf, dev_send_bufs[i])
+                    AMReX.parallel_isend!(sf.buf, sf.peer_rank, sf.tag, reqs, req_idx)
+                end
+
+                _gpu_exchange_axis_local!(patch_list, Val(ND), Val(1), P, Pv, nf, dom_lo[1], dom_hi[1], grid.is_periodic[1], bc_type, false)
+                ND >= 2 && _gpu_exchange_axis_local!(patch_list, Val(ND), Val(2), P, Pv, nf, dom_lo[2], dom_hi[2], grid.is_periodic[2], bc_type, false)
+                ND >= 3 && _gpu_exchange_axis_local!(patch_list, Val(ND), Val(3), P, Pv, nf, dom_lo[3], dom_hi[3], grid.is_periodic[3], bc_type, false)
+
+                AMReX.parallel_waitall!(reqs, req_idx)
+
+                for (i, rf) in enumerate(recvs)
+                    dst_patch = patches[rf.dst_gid]
+                    bc_idx = 2 * (rf.ax - 1) + rf.dst_side
+                    dst_bc = dst_patch.f_bc[bc_idx]
+                    if rf.direct
+                        copyto!(dst_bc, recv_host_bufs[i])
+                    else
+                        dev_rbuf = Adapt.adapt(backend, rf.buf)
+                        dst_fc_dev = Adapt.adapt(backend, rf.dst_fc)
+                        _gpu_unpack_mpi_recv_kernel!(backend)(
+                            dst_bc, dev_rbuf, dst_fc_dev;
+                            ndrange = size(rf.buf),
+                        )
+                    end
                 end
             end
         end
