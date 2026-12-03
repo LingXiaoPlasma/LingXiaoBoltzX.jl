@@ -84,6 +84,21 @@ function _run_parity_suite()
     step!(s1_f32; dt = 0.005)
     res["1d_f32"] = _gpu_dump_sim_state(s1_f32)
 
+    s2_f32 = Simulation(; dim = 2, N_cells = (8, 8), x_bounds = ((0.0, 4.0), (0.0, 4.0)), Nv = (4, 4, 4), v_bounds = vb3, P = 3, FT = Float32, max_grid_size = 4, n_subcycles = 4, use_limiter = true)
+    init_alfven_wave_2d!(s2_f32; Bx0 = 1.0, dB = 0.05, vth = 0.5)
+    step!(s2_f32; dt = 0.005)
+    res["2d_f32"] = _gpu_dump_sim_state(s2_f32)
+
+    s3_f32 = Simulation(; dim = 3, N_cells = (4, 4, 4), x_bounds = ((0.0, 4.0), (0.0, 4.0), (0.0, 4.0)), Nv = (4, 4, 4), v_bounds = vb3, P = 2, FT = Float32, max_grid_size = 4, n_subcycles = 2, use_limiter = true)
+    init_alfven_wave_3d!(s3_f32; Bx0 = 1.0, dB = 0.05, vth = 0.5)
+    step!(s3_f32; dt = 0.005)
+    res["3d_f32"] = _gpu_dump_sim_state(s3_f32)
+
+    s2_f32_sp = Simulation(; dim = 2, N_cells = (8, 8), x_bounds = ((0.0, 4.0), (0.0, 4.0)), Nv = (4, 4, 4), v_bounds = vb3, P = 2, FT = Float32, sparse = true, adapt_sparse = true, f_spawn = 1.0e-5, f_prune = 1.0e-7, limiter_mode = :moment_preserving, use_limiter = true, max_grid_size = 4, n_subcycles = 4)
+    init_alfven_wave_2d!(s2_f32_sp; Bx0 = 1.0, dB = 0.05, vth = 0.5)
+    step!(s2_f32_sp; dt = 0.005)
+    res["2d_f32_sparse"] = _gpu_dump_sim_state(s2_f32_sp)
+
     s2 = Simulation(; dim = 2, N_cells = (8, 8), x_bounds = ((0.0, 4.0), (0.0, 4.0)), Nv = (4, 4, 4), v_bounds = vb3, P = 3, max_grid_size = 4, n_subcycles = 4, use_limiter = true)
     init_alfven_wave_2d!(s2; Bx0 = 1.0, dB = 0.05, vth = 0.5)
     step!(s2; dt = 0.01)
@@ -261,26 +276,32 @@ if haskey(ENV, "LINGXIAO_GPU_PARITY_OUT")
 elseif AMReX.is_gpu_build()
     @testset "LingXiaoBoltzX NVIDIA GPU vs CPU Parity" begin
         gpu_res = _run_parity_suite()
-        ref_file = tempname() * ".jls"
-        clean_env = copy(ENV)
-        for k in collect(keys(clean_env))
-            if startswith(k, "PMIX_") || startswith(k, "OMPI_") || startswith(k, "PMI_") || k == "LINGXIAO_GPU_PARITY_IN"
-                delete!(clean_env, k)
+        cpu_res = if haskey(ENV, "LINGXIAO_GPU_PARITY_REF")
+            open(deserialize, ENV["LINGXIAO_GPU_PARITY_REF"])
+        else
+            ref_file = tempname() * ".jls"
+            clean_env = copy(ENV)
+            for k in collect(keys(clean_env))
+                if startswith(k, "PMIX_") || startswith(k, "OMPI_") || startswith(k, "PMI_") || k == "LINGXIAO_GPU_PARITY_IN"
+                    delete!(clean_env, k)
+                end
             end
+            clean_env["LINGXIAO_GPU_PARITY_OUT"] = ref_file
+            clean_env["JULIA_NUM_PRECOMPILE_TASKS"] = "2"
+            clean_env["OMP_NUM_THREADS"] = "1"
+            clean_env["OPENBLAS_NUM_THREADS"] = "1"
+            pkg_root = dirname(@__DIR__)
+            run(setenv(`$(Base.julia_cmd()) --project=$pkg_root $(@__FILE__)`, clean_env))
+            res_tmp = open(deserialize, ref_file)
+            rm(ref_file; force = true)
+            res_tmp
         end
-        clean_env["LINGXIAO_GPU_PARITY_OUT"] = ref_file
-        clean_env["JULIA_NUM_PRECOMPILE_TASKS"] = "2"
-        clean_env["OMP_NUM_THREADS"] = "1"
-        clean_env["OPENBLAS_NUM_THREADS"] = "1"
-        pkg_root = dirname(@__DIR__)
-        run(setenv(`$(Base.julia_cmd()) --project=$pkg_root $(@__FILE__)`, clean_env))
-        cpu_res = open(deserialize, ref_file)
-        rm(ref_file; force = true)
 
         for tag in sort!(collect(keys(gpu_res)))
             g = gpu_res[tag]; c = cpu_res[tag]
-            rtol_val = tag == "1d_f32" ? 1.0e-4 : (startswith(tag, "cfl_imex") || tag == "iono_3d" ? 1.0e-7 : 1.0e-11)
-            atol_val = tag == "1d_f32" ? 1.0e-5 : (startswith(tag, "cfl_imex") || tag == "iono_3d" ? 1.0e-8 : 1.0e-12)
+            is_f32 = endswith(tag, "_f32") || occursin("_f32_", tag)
+            rtol_val = is_f32 ? 1.0e-5 : (startswith(tag, "cfl_imex") || tag == "iono_3d" ? 1.0e-7 : 1.0e-11)
+            atol_val = is_f32 ? 1.0e-5 : (startswith(tag, "cfl_imex") || tag == "iono_3d" ? 1.0e-8 : 1.0e-12)
             @testset "$tag" begin
                 @test g["n_active"] == c["n_active"]
                 for k in ("Bx", "By", "Bz", "Ex", "Ey", "Ez", "n", "ux", "Pe", "f")
