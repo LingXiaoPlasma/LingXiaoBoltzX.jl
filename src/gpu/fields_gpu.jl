@@ -927,7 +927,7 @@ const _REDUCE_WG = 64
         @Const(bx_d), @Const(by_d), @Const(bz_d),
         @Const(b0x_d), @Const(b0y_d), @Const(b0z_d),
         @Const(ux_d), @Const(uy_d), @Const(uz_d), @Const(n_d),
-        nn::Int, has_B0::Bool,
+        @Const(mask_d), nn::Int, has_B0::Bool, has_mask::Bool,
     )
     tid = @index(Local)
     fab = @index(Group)
@@ -944,6 +944,7 @@ const _REDUCE_WG = 64
         b0x = b0x_d.entries[fab].arr; b0y = b0y_d.entries[fab].arr; b0z = b0z_d.entries[fab].arr
         ux = ux_d.entries[fab].arr; uy = uy_d.entries[fab].arr; uz = uz_d.entries[fab].arr
         na = n_d.entries[fab].arr
+        ct_a = mask_d.entries[fab].arr
 
         b2m = 0.0; u2m = 0.0; nmn = Inf
         ic = tid
@@ -951,13 +952,15 @@ const _REDUCE_WG = 64
             rem0 = ic - 1
             di = rem0 % nx; rem1 = rem0 ÷ nx; dj = rem1 % ny; dk = rem1 ÷ ny
             i = ilo + di; j = jlo + dj; k = klo + dk
-            for c in 1:nn
-                btx = bx[i, j, k, c] + (has_B0 ? b0x[i, j, k, c] : 0.0)
-                bty = by[i, j, k, c] + (has_B0 ? b0y[i, j, k, c] : 0.0)
-                btz = bz[i, j, k, c] + (has_B0 ? b0z[i, j, k, c] : 0.0)
-                b2m = max(b2m, btx * btx + bty * bty + btz * btz)
-                u2m = max(u2m, ux[i, j, k, c]^2 + uy[i, j, k, c]^2 + uz[i, j, k, c]^2)
-                nmn = min(nmn, na[i, j, k, c])
+            if !(has_mask && ct_a[i, j, k, 1] == Int32(2))
+                for c in 1:nn
+                    btx = bx[i, j, k, c] + (has_B0 ? b0x[i, j, k, c] : 0.0)
+                    bty = by[i, j, k, c] + (has_B0 ? b0y[i, j, k, c] : 0.0)
+                    btz = bz[i, j, k, c] + (has_B0 ? b0z[i, j, k, c] : 0.0)
+                    b2m = max(b2m, btx * btx + bty * bty + btz * btz)
+                    u2m = max(u2m, ux[i, j, k, c]^2 + uy[i, j, k, c]^2 + uz[i, j, k, c]^2)
+                    nmn = min(nmn, na[i, j, k, c])
+                end
             end
             ic += _REDUCE_WG
         end
@@ -985,6 +988,7 @@ function _gpu_faraday_cfl_bounds(sim)::NTuple{3, Float64}
     grid = sim.grid
     nn = sim.fields.n_nodes
     has_B0 = sim.fields.has_B0
+    has_mask = sim.obstacle_masks !== nothing
     b = cuda_backend()
     loc_bmax = 0.0; loc_umax = 0.0; loc_nmin = Inf
     _with_gpu_stream(grid; sync_on_exit = true) do
@@ -997,11 +1001,12 @@ function _gpu_faraday_cfl_bounds(sim)::NTuple{3, Float64}
             b0x_d = has_B0 ? _mf_desc(sim.fields.B0x[L]) : bx_d
             b0y_d = has_B0 ? _mf_desc(sim.fields.B0y[L]) : _mf_desc(sim.fields.By[L])
             b0z_d = has_B0 ? _mf_desc(sim.fields.B0z[L]) : _mf_desc(sim.fields.Bz[L])
+            mask_d = has_mask ? _mf_desc(sim.obstacle_masks[L]) : bx_d
             _gpu_faraday_cfl_reduce_kernel!(b, _REDUCE_WG)(
                 out_d, bx_d, _mf_desc(sim.fields.By[L]), _mf_desc(sim.fields.Bz[L]),
                 b0x_d, b0y_d, b0z_d,
                 _mf_desc(sim.fields.ux[L]), _mf_desc(sim.fields.uy[L]), _mf_desc(sim.fields.uz[L]),
-                _mf_desc(sim.fields.n[L]), nn, has_B0;
+                _mf_desc(sim.fields.n[L]), mask_d, nn, has_B0, has_mask;
                 ndrange = _REDUCE_WG * nfabs,
             )
             KernelAbstractions.synchronize(b)
@@ -2036,10 +2041,12 @@ end
 end
 
 @kernel function _gpu_domain_bc_fields_kernel!(
-        @Const(bx_d), @Const(by_d), @Const(bz_d),
+        @Const(bx_d), @Const(by_d), @Const(bz_d), @Const(psi_d),
+        @Const(b0x_d), @Const(b0y_d), @Const(b0z_d),
         @Const(ex_d), @Const(ey_d), @Const(ez_d),
         dlo::NTuple{3, Int}, dhi::NTuple{3, Int},
         kinds::NTuple{6, Int32}, bsws::NTuple{6, SVector{3, Float64}},
+        shields::NTuple{6, Bool}, has_B0::Bool,
         P::Int, ::Val{ND},
     ) where {ND}
     i0, j0, k0_fab = @index(Global, NTuple)
@@ -2053,19 +2060,24 @@ end
                 if i0 <= nx && j0 <= ny && (k_loc + 1) <= nz
                     i = Int(e.valid_lo[1]) + i0 - 1; j = Int(e.valid_lo[2]) + j0 - 1; k = Int(e.valid_lo[3]) + k_loc
                     bx_a = e.arr; by_a = by_d.entries[fab].arr; bz_a = bz_d.entries[fab].arr
+                    psi_a = psi_d.entries[fab].arr
+                    b0x_a = b0x_d.entries[fab].arr; b0y_a = b0y_d.entries[fab].arr; b0z_a = b0z_d.entries[fab].arr
                     ex_a = ex_d.entries[fab].arr; ey_a = ey_d.entries[fab].arr; ez_a = ez_d.entries[fab].arr
                     nf = P^(ND - 1)
-                    for ax in 1:ND
-                        coord = ax == 1 ? i : (ax == 2 ? j : k)
-                        for side in 1:2
-                            face_idx = 2 * (ax - 1) + side
-                            kcode = kinds[face_idx]
-                            kcode == Int32(0) && continue
-                            dom_edge = side == 1 ? dlo[ax] : dhi[ax]
-                            coord == dom_edge || continue
+                    for pass in 1:2
+                        for ax in 1:ND
+                            coord = ax == 1 ? i : (ax == 2 ? j : k)
+                            for side in 1:2
+                                face_idx = 2 * (ax - 1) + side
+                                kcode = kinds[face_idx]
+                                kcode == Int32(0) && continue
+                                ((pass == 2) == (kcode == Int32(3))) || continue
+                                dom_edge = side == 1 ? dlo[ax] : dhi[ax]
+                                coord == dom_edge || continue
                             face_a = side == 1 ? 1 : P
                             inner_a = side == 1 ? 2 : P - 1
                             bsw = bsws[face_idx]
+                            shield = shields[face_idx] && has_B0
                             for s in 1:nf
                                 sp_f = if ND == 1
                                     face_a
@@ -2093,19 +2105,114 @@ end
                                 end
                                 if kcode == Int32(3)
                                     if ND >= 2
-                                        bx_a[i, j, k, sp_f] = bsw[1]
+                                        bx_a[i, j, k, sp_f] = bsw[1] - (shield ? b0x_a[i, j, k, sp_f] : 0.0)
                                     end
-                                    by_a[i, j, k, sp_f] = bsw[2]; bz_a[i, j, k, sp_f] = bsw[3]
+                                    by_a[i, j, k, sp_f] = bsw[2] - (shield ? b0y_a[i, j, k, sp_f] : 0.0)
+                                    bz_a[i, j, k, sp_f] = bsw[3] - (shield ? b0z_a[i, j, k, sp_f] : 0.0)
+                                    psi_a[i, j, k, sp_f] = 0.0
                                 elseif kcode == Int32(1) || kcode == Int32(2)
                                     if ND >= 2
                                         bx_a[i, j, k, sp_f] = bx_a[i, j, k, sp_i]
                                     end
                                     by_a[i, j, k, sp_f] = by_a[i, j, k, sp_i]; bz_a[i, j, k, sp_f] = bz_a[i, j, k, sp_i]
+                                    psi_a[i, j, k, sp_f] = psi_a[i, j, k, sp_i]
                                 elseif kcode == Int32(4)
                                     if ND >= 2
                                         bx_a[i, j, k, sp_f] = bx_a[i, j, k, sp_i]
                                     end
                                     by_a[i, j, k, sp_f] = by_a[i, j, k, sp_i]; bz_a[i, j, k, sp_f] = bz_a[i, j, k, sp_i]
+                                    if ax == 1
+                                        ey_a[i, j, k, sp_f] = 0.0; ez_a[i, j, k, sp_f] = 0.0
+                                    elseif ax == 2
+                                        ex_a[i, j, k, sp_f] = 0.0; ez_a[i, j, k, sp_f] = 0.0
+                                    else
+                                        ex_a[i, j, k, sp_f] = 0.0; ey_a[i, j, k, sp_f] = 0.0
+                                    end
+                                end
+                            end
+                        end
+                    end
+                    end
+                end
+            end
+        end
+    end
+end
+
+function _gpu_apply_domain_boundaries_fields!(
+        fields::DGHybridFields{ND}, grid::DGGrid{ND}, bcs::DomainBoundaries, lev::Int = 0,
+    ) where {ND}
+    L = lev + 1; P = grid.P
+    has_B0 = fields.has_B0
+    geom = AMReX.geometry(grid, lev); dom = AMReX.domain(geom)
+    drx, dry, drz = AMReX.bounds(dom)
+    dlo = (first(drx), first(dry), first(drz)); dhi = (last(drx), last(dry), last(drz))
+    kinds = ntuple(i -> _facebc_kind_code(bcs.faces[i].field_kind), 6)
+    bsws = ntuple(i -> bcs.faces[i].B_sw, 6)
+    shields = ntuple(i -> bcs.faces[i].shield_B0, 6)
+    bx_d = _mf_desc(fields.Bx[L]); bx_d.n_fabs == 0 && return nothing
+    b0x_d = has_B0 ? _mf_desc(fields.B0x[L]) : bx_d
+    b0y_d = has_B0 ? _mf_desc(fields.B0y[L]) : _mf_desc(fields.By[L])
+    b0z_d = has_B0 ? _mf_desc(fields.B0z[L]) : _mf_desc(fields.Bz[L])
+    mx, my, mz = _mf_max_fab_dims(fields.Bx[L])
+    _with_gpu_stream(grid; sync_on_exit = false) do
+        _gpu_domain_bc_fields_kernel!(cuda_backend(), _choose_wg(mx, my, mz))(
+            bx_d, _mf_desc(fields.By[L]), _mf_desc(fields.Bz[L]), _mf_desc(fields.psi[L]),
+            b0x_d, b0y_d, b0z_d,
+            _mf_desc(fields.Ex[L]), _mf_desc(fields.Ey[L]), _mf_desc(fields.Ez[L]),
+            dlo, dhi, kinds, bsws, shields, has_B0, P, Val(ND);
+            ndrange = (mx, my, mz * bx_d.n_fabs),
+        )
+    end
+    return nothing
+end
+
+@kernel function _gpu_domain_bc_E_kernel!(
+        @Const(ex_d), @Const(ey_d), @Const(ez_d),
+        dlo::NTuple{3, Int}, dhi::NTuple{3, Int},
+        kinds::NTuple{6, Int32}, esws::NTuple{6, SVector{3, Float64}},
+        P::Int, ::Val{ND},
+    ) where {ND}
+    i0, j0, k0_fab = @index(Global, NTuple)
+    @inbounds begin
+        n_fabs = ex_d.n_fabs
+        if n_fabs > 0
+            mnz = ex_d.mnz
+            fab = (k0_fab - 1) ÷ mnz + 1; k_loc = (k0_fab - 1) % mnz
+            if fab <= n_fabs
+                e = ex_d.entries[fab]; nx = Int(e.valid_dims[1]); ny = Int(e.valid_dims[2]); nz = Int(e.valid_dims[3])
+                if i0 <= nx && j0 <= ny && (k_loc + 1) <= nz
+                    i = Int(e.valid_lo[1]) + i0 - 1; j = Int(e.valid_lo[2]) + j0 - 1; k = Int(e.valid_lo[3]) + k_loc
+                    ex_a = e.arr; ey_a = ey_d.entries[fab].arr; ez_a = ez_d.entries[fab].arr
+                    nf = P^(ND - 1)
+                    for ax in 1:ND
+                        coord = ax == 1 ? i : (ax == 2 ? j : k)
+                        for side in 1:2
+                            face_idx = 2 * (ax - 1) + side
+                            kcode = kinds[face_idx]
+                            (kcode == Int32(3) || kcode == Int32(4)) || continue
+                            dom_edge = side == 1 ? dlo[ax] : dhi[ax]
+                            coord == dom_edge || continue
+                            face_a = side == 1 ? 1 : P
+                            esw = esws[face_idx]
+                            for s in 1:nf
+                                sp_f = if ND == 1
+                                    face_a
+                                elseif ND == 2
+                                    ax == 1 ? _vol_node_from_face(Val(2), Val(1), face_a, s, P) :
+                                        _vol_node_from_face(Val(2), Val(2), face_a, s, P)
+                                else
+                                    ax == 1 ? _vol_node_from_face(Val(3), Val(1), face_a, s, P) :
+                                        (
+                                            ax == 2 ? _vol_node_from_face(Val(3), Val(2), face_a, s, P) :
+                                            _vol_node_from_face(Val(3), Val(3), face_a, s, P)
+                                        )
+                                end
+                                if kcode == Int32(3)
+                                    ex_a[i, j, k, sp_f] = esw[1]
+                                    ey_a[i, j, k, sp_f] = esw[2]
+                                    ez_a[i, j, k, sp_f] = esw[3]
+                                else
                                     if ax == 1
                                         ey_a[i, j, k, sp_f] = 0.0; ez_a[i, j, k, sp_f] = 0.0
                                     elseif ax == 2
@@ -2123,23 +2230,22 @@ end
     end
 end
 
-function _gpu_apply_domain_boundaries_fields!(
+function _gpu_apply_domain_boundaries_E!(
         fields::DGHybridFields{ND}, grid::DGGrid{ND}, bcs::DomainBoundaries, lev::Int = 0,
     ) where {ND}
     L = lev + 1; P = grid.P
     geom = AMReX.geometry(grid, lev); dom = AMReX.domain(geom)
     drx, dry, drz = AMReX.bounds(dom)
     dlo = (first(drx), first(dry), first(drz)); dhi = (last(drx), last(dry), last(drz))
-    kinds = ntuple(i -> _facebc_kind_code(bcs.faces[i].kind), 6)
-    bsws = ntuple(i -> bcs.faces[i].B_sw, 6)
-    bx_d = _mf_desc(fields.Bx[L]); bx_d.n_fabs == 0 && return nothing
-    mx, my, mz = _mf_max_fab_dims(fields.Bx[L])
+    kinds = ntuple(i -> _facebc_kind_code(bcs.faces[i].field_kind), 6)
+    esws = ntuple(i -> bcs.faces[i].E_sw, 6)
+    ex_d = _mf_desc(fields.Ex[L]); ex_d.n_fabs == 0 && return nothing
+    mx, my, mz = _mf_max_fab_dims(fields.Ex[L])
     _with_gpu_stream(grid; sync_on_exit = false) do
-        _gpu_domain_bc_fields_kernel!(cuda_backend(), _choose_wg(mx, my, mz))(
-            bx_d, _mf_desc(fields.By[L]), _mf_desc(fields.Bz[L]),
-            _mf_desc(fields.Ex[L]), _mf_desc(fields.Ey[L]), _mf_desc(fields.Ez[L]),
-            dlo, dhi, kinds, bsws, P, Val(ND);
-            ndrange = (mx, my, mz * bx_d.n_fabs),
+        _gpu_domain_bc_E_kernel!(cuda_backend(), _choose_wg(mx, my, mz))(
+            ex_d, _mf_desc(fields.Ey[L]), _mf_desc(fields.Ez[L]),
+            dlo, dhi, kinds, esws, P, Val(ND);
+            ndrange = (mx, my, mz * ex_d.n_fabs),
         )
     end
     return nothing
@@ -2804,7 +2910,7 @@ end
         @Const(ex_d), @Const(ey_d), @Const(ez_d),
         @Const(bx_d), @Const(by_d), @Const(bz_d),
         @Const(b0x_d), @Const(b0y_d), @Const(b0z_d),
-        nn::Int, has_B0::Bool,
+        @Const(mask_d), nn::Int, has_B0::Bool, has_mask::Bool,
     )
     tid = @index(Local); fab = @index(Group)
     s_em = @localmem Float64 _REDUCE_WG
@@ -2816,21 +2922,24 @@ end
         ex = e.arr; ey = ey_d.entries[fab].arr; ez = ez_d.entries[fab].arr
         bx = bx_d.entries[fab].arr; by = by_d.entries[fab].arr; bz = bz_d.entries[fab].arr
         b0x = b0x_d.entries[fab].arr; b0y = b0y_d.entries[fab].arr; b0z = b0z_d.entries[fab].arr
+        ct_a = mask_d.entries[fab].arr
 
         em_loc = 0.0; bm_loc = 0.0
         ic = tid
         while ic <= ncells
             rem0 = ic - 1; di = rem0 % nx; rem1 = rem0 ÷ nx; dj = rem1 % ny; dk = rem1 ÷ ny
             i = ilo + di; j = jlo + dj; k = klo + dk
-            for c in 1:nn
-                em_loc = max(em_loc, max(abs(ex[i, j, k, c]), max(abs(ey[i, j, k, c]), abs(ez[i, j, k, c]))))
-                if has_B0
-                    bt2 = (bx[i, j, k, c] + b0x[i, j, k, c])^2 +
-                        (by[i, j, k, c] + b0y[i, j, k, c])^2 +
-                        (bz[i, j, k, c] + b0z[i, j, k, c])^2
-                    bm_loc = max(bm_loc, sqrt(bt2))
-                else
-                    bm_loc = max(bm_loc, max(abs(bx[i, j, k, c]), max(abs(by[i, j, k, c]), abs(bz[i, j, k, c]))))
+            if !(has_mask && ct_a[i, j, k, 1] == Int32(2))
+                for c in 1:nn
+                    em_loc = max(em_loc, max(abs(ex[i, j, k, c]), max(abs(ey[i, j, k, c]), abs(ez[i, j, k, c]))))
+                    if has_B0
+                        bt2 = (bx[i, j, k, c] + b0x[i, j, k, c])^2 +
+                            (by[i, j, k, c] + b0y[i, j, k, c])^2 +
+                            (bz[i, j, k, c] + b0z[i, j, k, c])^2
+                        bm_loc = max(bm_loc, sqrt(bt2))
+                    else
+                        bm_loc = max(bm_loc, max(abs(bx[i, j, k, c]), max(abs(by[i, j, k, c]), abs(bz[i, j, k, c]))))
+                    end
                 end
             end
             ic += _REDUCE_WG
@@ -2855,7 +2964,9 @@ end
 
 function _gpu_vlasov_dt_field_bounds(sim)::Tuple{Float64, Float64}
     grid = sim.grid; ND = ndim_spatial(grid)
-    nn = sim.fields.n_nodes; has_B0 = sim.fields.has_B0; b = cuda_backend()
+    nn = sim.fields.n_nodes; has_B0 = sim.fields.has_B0
+    has_mask = sim.obstacle_masks !== nothing
+    b = cuda_backend()
     loc_emax = 0.0; loc_bmax = ND == 1 ? abs(grid.Bx0) : 0.0
     _with_gpu_stream(grid; sync_on_exit = true) do
         for lev in 0:finest_level(grid)
@@ -2867,9 +2978,10 @@ function _gpu_vlasov_dt_field_bounds(sim)::Tuple{Float64, Float64}
             b0x_d = has_B0 ? _mf_desc(sim.fields.B0x[L]) : bx_d
             b0y_d = has_B0 ? _mf_desc(sim.fields.B0y[L]) : by_d
             b0z_d = has_B0 ? _mf_desc(sim.fields.B0z[L]) : bz_d
+            mask_d = has_mask ? _mf_desc(sim.obstacle_masks[L]) : bx_d
             _gpu_vlasov_dt_reduce_kernel!(b, _REDUCE_WG)(
                 out_d, ex_d, _mf_desc(sim.fields.Ey[L]), _mf_desc(sim.fields.Ez[L]),
-                bx_d, by_d, bz_d, b0x_d, b0y_d, b0z_d, nn, has_B0;
+                bx_d, by_d, bz_d, b0x_d, b0y_d, b0z_d, mask_d, nn, has_B0, has_mask;
                 ndrange = _REDUCE_WG * nfabs,
             )
             KernelAbstractions.synchronize(b)

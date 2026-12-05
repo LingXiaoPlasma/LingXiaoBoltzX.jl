@@ -2037,6 +2037,9 @@ function regrid_simulation!(sim, tag_fn::Function)
     empty!(sim.amr_mortar_plans)
     empty!(sim.fields.closure_ws.slots)
     empty!(sim.fields.closure_ws.obstacle_laplace)
+    if sim.fields.has_B0 && sim.background_field !== nothing
+        fill_background_field!(sim.fields, sim.background_field, sim.basis_f64, grid)
+    end
     if sim.obstacle !== nothing
         sim.obstacle_masks = build_obstacle_masks(sim.obstacle, sim.basis_f64, grid)
     end

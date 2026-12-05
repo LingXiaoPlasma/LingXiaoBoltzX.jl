@@ -148,7 +148,7 @@ end
             Mv = SMatrix{Pv, Pv, Float64, Pv * Pv}
             PP = PhasePatch{ND, Float64, KernelAbstractions.CPU, Array{Float64, 5}, Array{Float64, 6}, Matrix{Int32}, Vector{Int}}
             PS = PhaseSpaceLevel{ND, Float64, PP, Nothing}
-            SimT = Simulation{ND, Float64, P, Pv, Mx, Mv, Mx, NormalizedUnits, Nothing, Nothing, Nothing, Nothing, Nothing, Nothing, KernelAbstractions.CPU, PS}
+            SimT = Simulation{ND, Float64, P, Pv, Mx, Mv, Mx, NormalizedUnits, Nothing, Nothing, Nothing, Nothing, Nothing, Nothing, Nothing, KernelAbstractions.CPU, PS}
             precompile(DGGrid{ND}, (NTuple{ND, Int}, NTuple{ND, Tuple{Float64, Float64}}, NTuple{3, Int}, NTuple{3, Tuple{Float64, Float64}}))
             precompile(DGHybridFields, (DGGrid{ND},))
             precompile(PhaseSpaceLevel, (Type{Float64}, DGGrid{ND}, Int))
@@ -212,9 +212,9 @@ end
         PP1 = PhasePatch{1, Float64, KernelAbstractions.CPU, Array{Float64, 5}, Array{Float64, 6}, Matrix{Int32}, Vector{Int}}
         PP2 = PhasePatch{2, Float64, KernelAbstractions.CPU, Array{Float64, 5}, Array{Float64, 6}, Matrix{Int32}, Vector{Int}}
         PP3 = PhasePatch{3, Float64, KernelAbstractions.CPU, Array{Float64, 5}, Array{Float64, 6}, Matrix{Int32}, Vector{Int}}
-        precompile(init_alfven_wave_1d!, (Simulation{1, Float64, 4, 4, M4, M4, M4, NormalizedUnits, Nothing, Nothing, Nothing, Nothing, Nothing, Nothing, KernelAbstractions.CPU, PhaseSpaceLevel{1, Float64, PP1, Nothing}},))
-        precompile(init_alfven_wave_2d!, (Simulation{2, Float64, 4, 4, M4, M4, M4, NormalizedUnits, Nothing, Nothing, Nothing, Nothing, Nothing, Nothing, KernelAbstractions.CPU, PhaseSpaceLevel{2, Float64, PP2, Nothing}},))
-        precompile(init_alfven_wave_2d!, (Simulation{2, Float64, 3, 3, M3, M3, M3, NormalizedUnits, Nothing, Nothing, Nothing, Nothing, Nothing, Nothing, KernelAbstractions.CPU, PhaseSpaceLevel{2, Float64, PP2, Nothing}},))
-        precompile(init_alfven_wave_3d!, (Simulation{3, Float64, 4, 4, M4, M4, M4, NormalizedUnits, Nothing, Nothing, Nothing, Nothing, Nothing, Nothing, KernelAbstractions.CPU, PhaseSpaceLevel{3, Float64, PP3, Nothing}},))
+        precompile(init_alfven_wave_1d!, (Simulation{1, Float64, 4, 4, M4, M4, M4, NormalizedUnits, Nothing, Nothing, Nothing, Nothing, Nothing, Nothing, Nothing, KernelAbstractions.CPU, PhaseSpaceLevel{1, Float64, PP1, Nothing}},))
+        precompile(init_alfven_wave_2d!, (Simulation{2, Float64, 4, 4, M4, M4, M4, NormalizedUnits, Nothing, Nothing, Nothing, Nothing, Nothing, Nothing, Nothing, KernelAbstractions.CPU, PhaseSpaceLevel{2, Float64, PP2, Nothing}},))
+        precompile(init_alfven_wave_2d!, (Simulation{2, Float64, 3, 3, M3, M3, M3, NormalizedUnits, Nothing, Nothing, Nothing, Nothing, Nothing, Nothing, Nothing, KernelAbstractions.CPU, PhaseSpaceLevel{2, Float64, PP2, Nothing}},))
+        precompile(init_alfven_wave_3d!, (Simulation{3, Float64, 4, 4, M4, M4, M4, NormalizedUnits, Nothing, Nothing, Nothing, Nothing, Nothing, Nothing, Nothing, KernelAbstractions.CPU, PhaseSpaceLevel{3, Float64, PP3, Nothing}},))
     end
 end

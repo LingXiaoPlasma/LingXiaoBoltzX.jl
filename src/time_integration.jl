@@ -29,33 +29,51 @@ function compute_vlasov_dt(sim; c_cfl::Real = sim.cfl)::Float64
     if grid.is_gpu
         loc_emax, loc_bmax = _gpu_vlasov_dt_field_bounds(sim)
     else
+        masks = sim.obstacle_masks
         for lev in 0:lev_max
             L = lev + 1
-            for mf in (sim.fields.Ex[L], sim.fields.Ey[L], sim.fields.Ez[L])
-                for c in 0:(nn - 1)
-                    loc_emax = max(loc_emax, Float64(AMReX.norm0(mf, Int32(c), Int32(0))))
+            if masks === nothing && !has_B0
+                for mf in (sim.fields.Ex[L], sim.fields.Ey[L], sim.fields.Ez[L])
+                    for c in 0:(nn - 1)
+                        loc_emax = max(loc_emax, Float64(AMReX.norm0(mf, Int32(c), Int32(0))))
+                    end
                 end
-            end
-            for mf in (sim.fields.Bx[L], sim.fields.By[L], sim.fields.Bz[L])
-                for c in 0:(nn - 1)
-                    loc_bmax = max(loc_bmax, Float64(AMReX.norm0(mf, Int32(c), Int32(0))))
+                for mf in (sim.fields.Bx[L], sim.fields.By[L], sim.fields.Bz[L])
+                    for c in 0:(nn - 1)
+                        loc_bmax = max(loc_bmax, Float64(AMReX.norm0(mf, Int32(c), Int32(0))))
+                    end
                 end
-            end
-            if has_B0
+            else
+                has_mask = masks !== nothing
+                mask_mf = has_mask ? masks[L] : nothing
                 AMReX.each_fab(sim.fields.Bx[L]) do mfi, vbx, bx
                     by = AMReX.array4(sim.fields.By[L], mfi)
                     bz = AMReX.array4(sim.fields.Bz[L], mfi)
-                    b0x = AMReX.array4(sim.fields.B0x[L], mfi)
-                    b0y = AMReX.array4(sim.fields.B0y[L], mfi)
-                    b0z = AMReX.array4(sim.fields.B0z[L], mfi)
+                    ex = AMReX.array4(sim.fields.Ex[L], mfi)
+                    ey = AMReX.array4(sim.fields.Ey[L], mfi)
+                    ez = AMReX.array4(sim.fields.Ez[L], mfi)
+                    b0x = has_B0 ? AMReX.array4(sim.fields.B0x[L], mfi) : bx
+                    b0y = has_B0 ? AMReX.array4(sim.fields.B0y[L], mfi) : by
+                    b0z = has_B0 ? AMReX.array4(sim.fields.B0z[L], mfi) : bz
+                    ct_a = has_mask ? AMReX.iarray4(mask_mf, mfi) : nothing
                     rx, ry, rz = AMReX.bounds(vbx)
+                    emax_f = loc_emax
                     bmax_f = loc_bmax
-                    @inbounds for c in 1:nn, k in rz, j in ry, i in rx
-                        bt2 = (bx[i, j, k, c] + b0x[i, j, k, c])^2 +
-                            (by[i, j, k, c] + b0y[i, j, k, c])^2 +
-                            (bz[i, j, k, c] + b0z[i, j, k, c])^2
-                        bmax_f = max(bmax_f, sqrt(bt2))
+                    @inbounds for k in rz, j in ry, i in rx
+                        has_mask && ct_a[i, j, k, 1] == Int32(2) && continue
+                        for c in 1:nn
+                            emax_f = max(emax_f, abs(ex[i, j, k, c]), abs(ey[i, j, k, c]), abs(ez[i, j, k, c]))
+                            if has_B0
+                                bt2 = (bx[i, j, k, c] + b0x[i, j, k, c])^2 +
+                                    (by[i, j, k, c] + b0y[i, j, k, c])^2 +
+                                    (bz[i, j, k, c] + b0z[i, j, k, c])^2
+                                bmax_f = max(bmax_f, sqrt(bt2))
+                            else
+                                bmax_f = max(bmax_f, abs(bx[i, j, k, c]), abs(by[i, j, k, c]), abs(bz[i, j, k, c]))
+                            end
+                        end
                     end
+                    loc_emax = emax_f
                     loc_bmax = bmax_f
                 end
             end
@@ -286,20 +304,51 @@ struct _ObstaclePostOhm{ND, O <: AbstractObstacle, B}
 end
 @inline (p::_ObstaclePostOhm)(l::Int) = apply_obstacle_fields!(p.fields, p.obs, p.masks[l + 1], p.basis, p.grid, l)
 
+struct _DomainBCPreOhm{ND}
+    fields::DGHybridFields{ND}
+    grid::DGGrid{ND}
+    bcs::DomainBoundaries
+end
+@inline (p::_DomainBCPreOhm)(l::Int) = apply_domain_boundaries_fields!(p.fields, p.grid, p.bcs, l)
+
+struct _DomainBCPostOhm{ND}
+    fields::DGHybridFields{ND}
+    grid::DGGrid{ND}
+    bcs::DomainBoundaries
+end
+@inline (p::_DomainBCPostOhm)(l::Int) = apply_domain_boundaries_E!(p.fields, p.grid, p.bcs, l)
+
+struct _ComposedOhmHook{F1, F2}
+    f1::F1
+    f2::F2
+end
+@inline function (c::_ComposedOhmHook)(l::Int)
+    c.f1(l)
+    c.f2(l)
+    return nothing
+end
+
+@inline _compose_ohm_hook(a::Nothing, b::Nothing) = nothing
+@inline _compose_ohm_hook(a, ::Nothing) = a
+@inline _compose_ohm_hook(::Nothing, b) = b
+@inline _compose_ohm_hook(a, b) = _ComposedOhmHook(a, b)
+
 @noinline function _advance_fields_half_obstacle!(
         sim, obs::AbstractObstacle, masks::Vector{AMReX.JliMultiFabAllocated},
-        dt_half::Float64, n_half::Int,
+        dt_half::Float64, n_half::Int;
+        pre_ohm_fn = nothing,
+        post_ohm_fn = nothing,
     )
     grid = sim.grid
     nlev = n_levels(grid)
-    post_ohm = _ObstaclePostOhm(sim.fields, obs, masks, sim.basis_f64, grid)
+    post_ohm = _compose_ohm_hook(post_ohm_fn, _ObstaclePostOhm(sim.fields, obs, masks, sim.basis_f64, grid))
     if nlev > 1 && sim.field_solver !== :implicit_midpoint && n_half > 1
         dt_sub = dt_half / n_half
         for _ in 1:n_half
             for lev in 0:(nlev - 1)
                 solve_fields_subcycled!(
                     sim.fields, sim.basis_f64, grid, dt_sub, lev;
-                    n_sub = 1, post_ohm_fn = post_ohm,
+                    n_sub = 1, pre_ohm_fn = pre_ohm_fn, post_ohm_fn = post_ohm,
                     Te = sim.Te, gamma_e = sim.gamma_e, electron_model = sim.electron_model,
                     electron_mass = sim.electron_mass, nu_en = sim.nu_en, un = sim.un,
                     eta = sim.eta, eta_h = sim.eta_h, upwind_fields = sim.upwind_fields,
@@ -311,6 +360,7 @@ end
     else
         for lev in 0:(nlev - 1)
             if sim.field_solver === :implicit_midpoint
+                pre_ohm_fn !== nothing && pre_ohm_fn(lev)
                 solve_fields_implicit_midpoint!(
                     sim.fields, sim.basis_f64, grid, dt_half, lev;
                     Te = sim.Te, gamma_e = sim.gamma_e, electron_model = sim.electron_model,
@@ -322,7 +372,7 @@ end
             else
                 solve_fields_subcycled!(
                     sim.fields, sim.basis_f64, grid, dt_half, lev;
-                    n_sub = n_half, post_ohm_fn = post_ohm,
+                    n_sub = n_half, pre_ohm_fn = pre_ohm_fn, post_ohm_fn = post_ohm,
                     Te = sim.Te, gamma_e = sim.gamma_e, electron_model = sim.electron_model,
                     electron_mass = sim.electron_mass, nu_en = sim.nu_en, un = sim.un,
                     eta = sim.eta, eta_h = sim.eta_h, upwind_fields = sim.upwind_fields,
@@ -346,10 +396,18 @@ function _advance_fields_half!(
         pre_ohm_fn = nothing,
         post_ohm_fn = nothing,
     )
+    grid = sim.grid
+    bc_pre = sim.bcs !== nothing ? _DomainBCPreOhm(sim.fields, grid, sim.bcs) : nothing
+    bc_post = sim.bcs !== nothing ? _DomainBCPostOhm(sim.fields, grid, sim.bcs) : nothing
+    pre_eff = _compose_ohm_hook(bc_pre, pre_ohm_fn)
+    post_eff = _compose_ohm_hook(bc_post, post_ohm_fn)
     obs = sim.obstacle
     masks = sim.obstacle_masks
     if obs !== nothing && masks !== nothing
-        return _advance_fields_half_obstacle!(sim, obs, masks, dt_half, n_half)
+        return _advance_fields_half_obstacle!(
+            sim, obs, masks, dt_half, n_half;
+            pre_ohm_fn = pre_eff, post_ohm_fn = post_eff,
+        )
     end
     grid = sim.grid
     nlev = n_levels(grid)
@@ -361,9 +419,9 @@ function _advance_fields_half!(
     else
         nothing
     end
-    post_ohm = (iono_fn !== nothing && post_ohm_fn !== nothing) ?
-        (l -> (iono_fn(l); post_ohm_fn(l))) :
-        (iono_fn !== nothing ? iono_fn : post_ohm_fn)
+    post_ohm = (iono_fn !== nothing && post_eff !== nothing) ?
+        (l -> (iono_fn(l); post_eff(l))) :
+        (iono_fn !== nothing ? iono_fn : post_eff)
 
     if nlev > 1 && sim.field_solver !== :implicit_midpoint && n_half > 1
         # Couple coarse & fine levels between each Faraday substep so mortar ghosts stay fresh
@@ -372,7 +430,7 @@ function _advance_fields_half!(
             for lev in 0:(nlev - 1)
                 solve_fields_subcycled!(
                     sim.fields, sim.basis_f64, grid, dt_sub, lev;
-                    n_sub = 1, pre_ohm_fn = pre_ohm_fn, post_ohm_fn = post_ohm,
+                    n_sub = 1, pre_ohm_fn = pre_eff, post_ohm_fn = post_ohm,
                     Te = sim.Te, gamma_e = sim.gamma_e, electron_model = sim.electron_model,
                     electron_mass = sim.electron_mass, nu_en = sim.nu_en, un = sim.un,
                     eta = sim.eta, eta_h = sim.eta_h, upwind_fields = sim.upwind_fields,
@@ -391,7 +449,7 @@ function _advance_fields_half!(
     else
         for lev in 0:(nlev - 1)
             if sim.field_solver === :implicit_midpoint
-                pre_ohm_fn !== nothing && pre_ohm_fn(lev)
+                pre_eff !== nothing && pre_eff(lev)
                 solve_fields_implicit_midpoint!(
                     sim.fields, sim.basis_f64, grid, dt_half, lev;
                     Te = sim.Te, gamma_e = sim.gamma_e, electron_model = sim.electron_model,
@@ -403,7 +461,7 @@ function _advance_fields_half!(
             else
                 solve_fields_subcycled!(
                     sim.fields, sim.basis_f64, grid, dt_half, lev;
-                    n_sub = n_half, pre_ohm_fn = pre_ohm_fn, post_ohm_fn = post_ohm,
+                    n_sub = n_half, pre_ohm_fn = pre_eff, post_ohm_fn = post_ohm,
                     Te = sim.Te, gamma_e = sim.gamma_e, electron_model = sim.electron_model,
                     electron_mass = sim.electron_mass, nu_en = sim.nu_en, un = sim.un,
                     eta = sim.eta, eta_h = sim.eta_h, upwind_fields = sim.upwind_fields,
@@ -423,15 +481,22 @@ end
 function _refresh_ohm!(sim; pre_ohm_fn = nothing, post_ohm_fn = nothing)
     grid = sim.grid
     nlev = n_levels(grid)
+    bc_pre = sim.bcs !== nothing ? _DomainBCPreOhm(sim.fields, grid, sim.bcs) : nothing
+    bc_post = sim.bcs !== nothing ? _DomainBCPostOhm(sim.fields, grid, sim.bcs) : nothing
+    pre_eff = _compose_ohm_hook(bc_pre, pre_ohm_fn)
+    post_eff = _compose_ohm_hook(bc_post, post_ohm_fn)
+    obs_post = (sim.obstacle !== nothing && sim.obstacle_masks !== nothing) ?
+        _ObstaclePostOhm(sim.fields, sim.obstacle, sim.obstacle_masks, sim.basis_f64, grid) : nothing
+    post_eff = _compose_ohm_hook(post_eff, obs_post)
     for lev in 0:(nlev - 1)
-        pre_ohm_fn !== nothing && pre_ohm_fn(lev)
+        pre_eff !== nothing && pre_eff(lev)
         compute_ohm_electric_field!(
             sim.fields, sim.basis_f64, grid, lev;
             Te = sim.Te, gamma_e = sim.gamma_e, electron_model = sim.electron_model,
             electron_mass = sim.electron_mass, nu_en = sim.nu_en, un = sim.un,
             eta = sim.eta, n_floor = sim.n_floor,
         )
-        post_ohm_fn !== nothing && post_ohm_fn(lev)
+        post_eff !== nothing && post_eff(lev)
     end
     return nothing
 end

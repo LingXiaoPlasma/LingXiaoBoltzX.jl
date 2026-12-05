@@ -75,7 +75,7 @@ export DGHybridFields, fill_field_ghosts!, node_index_1d, node_index_2d, node_in
 export AbstractBackgroundField, UniformBackgroundField, DipoleField, LineDipole2D,
     evaluate_background_field, fill_background_field!
 export FaceBC, DomainBoundaries, BoundaryCondition1D, DomainBoundaries2D, DomainBoundaries3D,
-    apply_domain_boundaries_fields!, apply_domain_boundaries_vlasov!
+    apply_domain_boundaries_fields!, apply_domain_boundaries_E!, apply_domain_boundaries_vlasov!
 export AbstractObstacle, SphericalObstacle, CylindricalObstacle, EllipsoidalObstacle,
     is_inside_obstacle, obstacle_distance, obstacle_normal, build_obstacle_masks,
     apply_obstacle_fields!, apply_obstacle_particles!
@@ -106,7 +106,7 @@ export solve_poisson_1d!, solve_poisson_amrex!, solve_poisson!, solve_quasineutr
 export vlasov_stage_update!, compute_moments!, zhang_shu_limiter!,
     subcell_limiter!, moment_preserving_limiter!, apply_limiter!
 export VelocityShells, classify_velocity_shells, rodrigues_rotate,
-    boris_rotation_step!, boris_strang_hybrid_step!, lts_hybrid_step!,
+    boris_rotation_step!, boris_strang_hybrid_step!, compute_boris_dt, lts_hybrid_step!,
     ARKTableau, ars222, ars443, IMEXWorkspace, create_imex_workspace, imex_ark2_hybrid_step!
 export prolongate_dg_1d!, restrict_dg_1d!, prolongate_dg_2d!, restrict_dg_2d!,
     prolongate_dg_3d!, restrict_dg_3d!, prolongate_dg_child!,

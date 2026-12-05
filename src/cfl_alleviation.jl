@@ -44,12 +44,14 @@ function boris_rotation_step!(
         fields::DGHybridFields{ND},
         basis_v::GLLBasis{Pv, FT},
         grid::DGGrid{ND},
-        dt::Real,
+        dt::Real;
+        qm_override::Union{Nothing, Real} = nothing,
     ) where {ND, FT, Pv}
-    _is_gpu_ps(ps) && return _gpu_boris_rotation_step!(ps, fields, basis_v, grid, dt)
+    _is_gpu_ps(ps) && return _gpu_boris_rotation_step!(ps, fields, basis_v, grid, dt; qm_override = qm_override)
     L = ps.lev + 1
     dt_f = Float64(dt)
-    qm_dt = grid.qm * dt_f
+    qm_dt = (qm_override === nothing ? grid.qm : Float64(qm_override)) * dt_f
+    qm_dt == 0.0 && return nothing
     ξv = basis_v.ξ
     nvx, nvy, nvz = grid.Nv
     nn = grid.P^ND
@@ -161,26 +163,109 @@ function boris_rotation_step!(
 end
 
 """
-    boris_strang_hybrid_step!(sim, dt)
+    compute_boris_dt(sim; c_cfl=sim.cfl) -> Float64
+
+Compute the global MPI-consistent CFL time step for `:boris_strang`, omitting the
+`v × B` Lorentz rotation constraint (handled unconditionally by Rodrigues rotation)
+and excluding solid obstacle interiors (`cell_type == 2`).
+"""
+function compute_boris_dt(sim; c_cfl::Real = sim.cfl)::Float64
+    grid = sim.grid
+    ND = ndim_spatial(grid)
+    p = max(grid.P, grid.Pv) - 1
+    v_abs_max = max(
+        abs(grid.vmin[1]), abs(grid.vmax[1]),
+        abs(grid.vmin[2]), abs(grid.vmax[2]),
+        abs(grid.vmin[3]), abs(grid.vmax[3]),
+    )
+
+    lev_max = finest_level(grid)
+    inv_dx = AMReX.inv_cell_sizes(grid, lev_max)
+    nn = sim.fields.n_nodes
+
+    loc_emax = 0.0
+    if grid.is_gpu
+        loc_emax, _ = _gpu_vlasov_dt_field_bounds(sim)
+    else
+        masks = sim.obstacle_masks
+        has_mask = masks !== nothing
+        for lev in 0:lev_max
+            L = lev + 1
+            if !has_mask
+                for mf in (sim.fields.Ex[L], sim.fields.Ey[L], sim.fields.Ez[L])
+                    for c in 0:(nn - 1)
+                        loc_emax = max(loc_emax, Float64(AMReX.norm0(mf, Int32(c), Int32(0))))
+                    end
+                end
+            else
+                mask_mf = masks[L]
+                AMReX.each_fab(sim.fields.Ex[L]) do mfi, vbx, ex
+                    ey = AMReX.array4(sim.fields.Ey[L], mfi)
+                    ez = AMReX.array4(sim.fields.Ez[L], mfi)
+                    ct_a = AMReX.iarray4(mask_mf, mfi)
+                    rx, ry, rz = AMReX.bounds(vbx)
+                    emax_f = loc_emax
+                    @inbounds for k in rz, j in ry, i in rx
+                        ct_a[i, j, k, 1] == Int32(2) && continue
+                        for c in 1:nn
+                            emax_f = max(emax_f, abs(ex[i, j, k, c]), abs(ey[i, j, k, c]), abs(ez[i, j, k, c]))
+                        end
+                    end
+                    loc_emax = emax_f
+                end
+            end
+        end
+    end
+
+    emax = Float64(AMReX.parallel_reduce_max_real(loc_emax))
+    qm_max = sim.multispecies !== nothing ?
+        maximum(sp -> abs(sp.qm), sim.multispecies.species) : abs(grid.qm)
+    a_max = qm_max * emax
+
+    rate_x = 0.0
+    for d in 1:ND
+        rate_x += v_abs_max * inv_dx[d]
+    end
+    rate_v = a_max * (grid.dv_inv[1] + grid.dv_inv[2] + grid.dv_inv[3])
+
+    denom = max(rate_x + rate_v, 1.0e-12)
+    return (Float64(c_cfl) / (2 * p + 1)) / denom
+end
+
+"""
+    boris_strang_hybrid_step!(sim, dt; pre_ohm_fn=nothing, post_ohm_fn=nothing, pin_phase_fn=nothing)
 
 Strang-split Boris-rotation hybrid step:
 `B(dt/2)` -> `BorisRotate(dt/2)` -> `Explicit Vlasov (x + E-only, dt)` -> `BorisRotate(dt/2)` -> `B(dt/2)`.
 """
-function boris_strang_hybrid_step!(sim, dt::Real)
+function boris_strang_hybrid_step!(
+        sim, dt::Real;
+        pre_ohm_fn = nothing,
+        post_ohm_fn = nothing,
+        pin_phase_fn = nothing,
+    )
     return _with_gpu_stream(sim.grid; sync_on_exit = false) do
-        _boris_strang_hybrid_step_impl!(sim, Float64(dt))
+        _boris_strang_hybrid_step_impl!(sim, Float64(dt), pre_ohm_fn, post_ohm_fn, pin_phase_fn)
     end
 end
 
-function _boris_strang_hybrid_step_impl!(sim, dt_f::Float64)
+function _boris_strang_hybrid_step_impl!(sim, dt_f::Float64, pre_ohm_fn, post_ohm_fn, pin_phase_fn)
     grid = sim.grid
     nlev = n_levels(grid)
     n_sub = sim.n_subcycles > 0 ? sim.n_subcycles : compute_faraday_nsub(sim, dt_f)
     n_half = max(1, cld(n_sub, 2))
+    ms = sim.multispecies
+    n_sp = ms === nothing ? 1 : length(ms.species)
 
-    _advance_fields_half!(sim, 0.5 * dt_f, n_half)
-    for lev in 0:(nlev - 1)
-        boris_rotation_step!(sim.phase[lev + 1], sim.fields, sim.basis_v, grid, 0.5 * dt_f)
+    _advance_fields_half!(sim, 0.5 * dt_f, n_half; pre_ohm_fn = pre_ohm_fn, post_ohm_fn = post_ohm_fn)
+    _sync_amr_levels!(sim)
+
+    for s in 1:n_sp
+        pl = ms === nothing ? sim.phase : ms.phases[s]
+        qm_s = ms === nothing ? nothing : ms.species[s].qm
+        for lev in 0:(nlev - 1)
+            boris_rotation_step!(pl[lev + 1], sim.fields, sim.basis_v, grid, 0.5 * dt_f; qm_override = qm_s)
+        end
     end
 
     # Zero B temporarily during the spatial + E-only Vlasov RK2 step
@@ -192,23 +277,40 @@ function _boris_strang_hybrid_step_impl!(sim, dt_f::Float64)
     end
 
     # 2-stage SSP-RK2 on spatial advection + E acceleration
-    for lev in 0:(nlev - 1)
-        _copy_patch_f_to_f0!(sim.phase[lev + 1])
+    for s in 1:n_sp, lev in 0:(nlev - 1)
+        ps = ms === nothing ? sim.phase[lev + 1] : ms.phases[s][lev + 1]
+        _copy_patch_f_to_f0!(ps)
     end
-    _exchange_all_vlasov_ghosts!(sim)
-    for lev in 0:(nlev - 1)
-        vlasov_stage_update!(sim.phase[lev + 1], sim.fields, sim.basis_x, sim.basis_v, grid, 0.0, 1.0, dt_f; dest_field = :rhs, src_field = :f, base_field = :f0)
-        _swap_patch_f_rhs!(sim.phase[lev + 1])
-        sim.use_limiter && apply_limiter!(sim.phase[lev + 1], sim.basis_x, sim.basis_v, grid; mode = sim.limiter_mode)
-    end
-    _exchange_all_vlasov_ghosts!(sim)
-    for lev in 0:(nlev - 1)
-        vlasov_stage_update!(sim.phase[lev + 1], sim.fields, sim.basis_x, sim.basis_v, grid, 0.5, 0.5, 0.5 * dt_f; dest_field = :rhs, src_field = :f, base_field = :f0)
-        _swap_patch_f_rhs!(sim.phase[lev + 1])
-        sim.use_limiter && apply_limiter!(sim.phase[lev + 1], sim.basis_x, sim.basis_v, grid; mode = sim.limiter_mode)
+    for (stage_idx, (cb, cs, cdt)) in enumerate(((0.0, 1.0, dt_f), (0.5, 0.5, 0.5 * dt_f)))
+        if pin_phase_fn !== nothing
+            pin_phase_fn(stage_idx == 1 ? sim.t : sim.t + dt_f)
+        end
+        _exchange_all_vlasov_ghosts!(sim)
+        for s in 1:n_sp
+            pl = ms === nothing ? sim.phase : ms.phases[s]
+            qm_s = ms === nothing ? nothing : ms.species[s].qm
+            for lev in 0:(nlev - 1)
+                ct_imf = sim.obstacle_masks === nothing ? nothing : sim.obstacle_masks[lev + 1]
+                vlasov_stage_update!(
+                    pl[lev + 1], sim.fields, sim.basis_x, sim.basis_v, grid,
+                    cb, cs, cdt; dest_field = :rhs, src_field = :f, base_field = :f0,
+                    qm_override = qm_s, cell_type_imf = ct_imf,
+                )
+            end
+            for lev in (nlev - 1):-1:1
+                reflux_coarse_fine_vlasov!(
+                    pl[lev], pl[lev + 1], sim.basis_x, sim.basis_v, grid, cdt;
+                    dest_field = :rhs, src_field = :f,
+                )
+            end
+            for lev in 0:(nlev - 1)
+                _swap_patch_f_rhs!(pl[lev + 1])
+                sim.use_limiter && apply_limiter!(pl[lev + 1], sim.basis_x, sim.basis_v, grid; mode = sim.limiter_mode)
+            end
+        end
     end
 
-    # Restore B and apply second Boris half-rotation + Faraday half-step
+    # Restore B and apply second Boris half-rotation
     nn = sim.fields.n_nodes
     for l in 1:nlev
         AMReX.copy!(sim.fields.Bx[l], saved_B[l][1], 0, 0, nn, 0)
@@ -219,12 +321,25 @@ function _boris_strang_hybrid_step_impl!(sim, dt_f::Float64)
     GC.@preserve saved_B nothing
     sim.fields.has_B0 = saved_has_B0
 
-    for lev in 0:(nlev - 1)
-        boris_rotation_step!(sim.phase[lev + 1], sim.fields, sim.basis_v, grid, 0.5 * dt_f)
-        sim.use_limiter && apply_limiter!(sim.phase[lev + 1], sim.basis_x, sim.basis_v, grid; mode = sim.limiter_mode)
-        compute_moments!(sim.fields, sim.phase[lev + 1], sim.basis_v, grid; n_floor = sim.n_floor)
+    for s in 1:n_sp
+        pl = ms === nothing ? sim.phase : ms.phases[s]
+        qm_s = ms === nothing ? nothing : ms.species[s].qm
+        for lev in 0:(nlev - 1)
+            boris_rotation_step!(pl[lev + 1], sim.fields, sim.basis_v, grid, 0.5 * dt_f; qm_override = qm_s)
+            sim.use_limiter && apply_limiter!(pl[lev + 1], sim.basis_x, sim.basis_v, grid; mode = sim.limiter_mode)
+        end
     end
-    _advance_fields_half!(sim, 0.5 * dt_f, n_half)
+
+    _apply_boundary_hooks_after_vlasov!(sim, dt_f)
+    _recompute_all_moments!(sim)
+    _advance_fields_half!(sim, 0.5 * dt_f, n_half; pre_ohm_fn = pre_ohm_fn, post_ohm_fn = post_ohm_fn)
+
+    if sim.bcs !== nothing
+        for lev in 0:(nlev - 1)
+            apply_domain_boundaries_fields!(sim.fields, grid, sim.bcs, lev)
+        end
+    end
+    _sync_amr_levels!(sim)
     return nothing
 end
 

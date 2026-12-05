@@ -3,9 +3,9 @@
 # ==============================================================================
 
 const _VALID_OBS_FIELD_BC = (:conducting, :superconducting, :dielectric, :insulating)
-const _VALID_OBS_PARTICLE_BC = (:absorbing, :specular, :thermal)
+const _VALID_OBS_PARTICLE_BC = (:absorbing, :specular, :thermal, :reservoir)
 
-"Spherical immersed obstacle with configurable particle (`:absorbing`, `:specular`, `:thermal`) and field BCs."
+"Spherical immersed obstacle with configurable particle (`:absorbing`, `:specular`, `:thermal`, `:reservoir`) and field BCs."
 struct SphericalObstacle <: AbstractObstacle
     shape::SphereShape{Float64}
     particle_bc::Symbol
@@ -13,6 +13,11 @@ struct SphericalObstacle <: AbstractObstacle
     core_resistivity::Float64
     surface_temp::Float64
     penalization_rate::Float64
+    reservoir_n::Float64
+    reservoir_T::Float64
+    reservoir_r_max::Float64
+    reservoir_taper::Float64
+    line_tied_B1::Bool
 end
 
 @inline function Base.getproperty(o::SphericalObstacle, s::Symbol)
@@ -24,6 +29,7 @@ end
 Base.propertynames(::SphericalObstacle) = (
     :center, :radius, :shape, :particle_bc, :field_bc,
     :core_resistivity, :surface_temp, :penalization_rate,
+    :reservoir_n, :reservoir_T, :reservoir_r_max, :reservoir_taper, :line_tied_B1,
 )
 
 function SphericalObstacle(;
@@ -34,6 +40,11 @@ function SphericalObstacle(;
         core_resistivity::Real = 0.0,
         surface_temp::Real = 0.1,
         penalization_rate::Real = 0.05,
+        reservoir_n::Real = 0.35,
+        reservoir_T::Real = surface_temp,
+        reservoir_r_max::Real = 0.0,
+        reservoir_taper::Real = 0.0,
+        line_tied_B1::Bool = false,
     )
     field_bc in _VALID_OBS_FIELD_BC || throw(ArgumentError("Invalid field_bc :$field_bc"))
     particle_bc in _VALID_OBS_PARTICLE_BC || throw(ArgumentError("Invalid particle_bc :$particle_bc"))
@@ -41,6 +52,8 @@ function SphericalObstacle(;
     return SphericalObstacle(
         shape, particle_bc, field_bc,
         Float64(core_resistivity), Float64(surface_temp), Float64(penalization_rate),
+        Float64(reservoir_n), Float64(reservoir_T), Float64(reservoir_r_max),
+        Float64(reservoir_taper), line_tied_B1,
     )
 end
 
@@ -53,6 +66,11 @@ struct CylindricalObstacle <: AbstractObstacle
     core_resistivity::Float64
     surface_temp::Float64
     penalization_rate::Float64
+    reservoir_n::Float64
+    reservoir_T::Float64
+    reservoir_r_max::Float64
+    reservoir_taper::Float64
+    line_tied_B1::Bool
 end
 
 @inline function Base.getproperty(o::CylindricalObstacle, s::Symbol)
@@ -64,6 +82,7 @@ end
 Base.propertynames(::CylindricalObstacle) = (
     :center, :radius, :axis, :shape, :particle_bc, :field_bc,
     :core_resistivity, :surface_temp, :penalization_rate,
+    :reservoir_n, :reservoir_T, :reservoir_r_max, :reservoir_taper, :line_tied_B1,
 )
 
 function CylindricalObstacle(;
@@ -75,6 +94,11 @@ function CylindricalObstacle(;
         core_resistivity::Real = 0.0,
         surface_temp::Real = 0.1,
         penalization_rate::Real = 0.05,
+        reservoir_n::Real = 0.35,
+        reservoir_T::Real = surface_temp,
+        reservoir_r_max::Real = 0.0,
+        reservoir_taper::Real = 0.0,
+        line_tied_B1::Bool = false,
     )
     axis in (:x, :y, :z) || throw(ArgumentError("Invalid axis :$axis"))
     field_bc in _VALID_OBS_FIELD_BC || throw(ArgumentError("Invalid field_bc :$field_bc"))
@@ -86,6 +110,8 @@ function CylindricalObstacle(;
     return CylindricalObstacle(
         shape, axis, particle_bc, field_bc,
         Float64(core_resistivity), Float64(surface_temp), Float64(penalization_rate),
+        Float64(reservoir_n), Float64(reservoir_T), Float64(reservoir_r_max),
+        Float64(reservoir_taper), line_tied_B1,
     )
 end
 
@@ -229,10 +255,11 @@ function apply_obstacle_fields!(
     delta = min(_characteristic_length(obstacle), 1.5 * max_dx)
     is_conducting = (obstacle.field_bc === :conducting || obstacle.field_bc === :superconducting)
     decay_rate = obstacle.penalization_rate
+    line_tied = hasproperty(obstacle, :line_tied_B1) ? obstacle.line_tied_B1 : false
     _apply_brinkman_fields_mf!(
         fields.Ex[L], fields.Ey[L], fields.Ez[L], fields.psi[L],
         fields.Bx[L], fields.By[L], fields.Bz[L], mask_imf,
-        obstacle, basis.ξ, plo, dx, delta, is_conducting, decay_rate,
+        obstacle, basis.ξ, plo, dx, delta, is_conducting, decay_rate, line_tied,
         Val(ND), Val(P),
     )
     return nothing
@@ -242,7 +269,7 @@ function _apply_brinkman_fields_mf!(
         ex_mf::MF, ey_mf::MF, ez_mf::MF, psi_mf::MF,
         bx_mf::MF, by_mf::MF, bz_mf::MF, mask_imf::IM,
         obstacle::O, ξx, plo::NTuple{3, Float64}, dx::NTuple{3, Float64},
-        delta::Float64, is_conducting::Bool, decay_rate::Float64,
+        delta::Float64, is_conducting::Bool, decay_rate::Float64, line_tied::Bool,
         ::Val{ND}, ::Val{P},
     ) where {ND, P, O <: AbstractObstacle, MF <: AMReX.JlMultiFab, IM <: AMReX.JliMultiFab}
     nn = P^ND
@@ -271,7 +298,7 @@ function _apply_brinkman_fields_mf!(
                 ez_a[i, j, k, sp] *= w
                 psi_a[i, j, k, sp] *= w
                 if is_conducting
-                    b_decay = exp(-decay_rate * chi)
+                    b_decay = line_tied ? w : exp(-decay_rate * chi)
                     bx_a[i, j, k, sp] *= b_decay
                     by_a[i, j, k, sp] *= b_decay
                     bz_a[i, j, k, sp] *= b_decay
@@ -1334,6 +1361,8 @@ function apply_obstacle_particles!(
             end
         end
         return nothing
+    elseif obstacle.particle_bc === :reservoir
+        return _apply_obstacle_reservoir_cpu!(ps, obstacle, mask_imf, basis_x, basis_v, grid, lev)
     end
 
     max_dx = ND == 1 ? dx[1] : ND == 2 ? max(dx[1], dx[2]) : max(dx[1], dx[2], dx[3])
@@ -1373,6 +1402,119 @@ function apply_obstacle_particles!(
             ξx, Val(ND), Val(P), Val(Pv), vmin, dv, Nv,
             vx_tbl, vy_tbl, vz_tbl, ξv, wv, Jv, v_to_b, f_snap_buf, f_delta_buf,
         )
+    end
+    return nothing
+end
+
+function _apply_obstacle_reservoir_cpu!(
+        ps::PhaseSpaceLevel{ND, FT},
+        obstacle::AbstractObstacle,
+        mask_imf::AMReX.JliMultiFab,
+        basis_x::GLLBasis{P, FT},
+        basis_v::GLLBasis{Pv, FT},
+        grid::DGGrid{ND},
+        lev::Int,
+    ) where {ND, FT, P, Pv}
+    nn = P^ND
+    geom = AMReX.geometry(grid, lev)
+    plo = AMReX.prob_lo_tuple(geom)
+    dx = AMReX.cell_sizes(geom)
+    ξx = basis_x.ξ
+    Nv = grid.Nv
+    vmin = (Float64(grid.vmin[1]), Float64(grid.vmin[2]), Float64(grid.vmin[3]))
+    dv = (Float64(grid.dv[1]), Float64(grid.dv[2]), Float64(grid.dv[3]))
+    ξv = SVector{Pv, Float64}(basis_v.ξ)
+    wv = SVector{Pv, Float64}(basis_v.w)
+    Jv = (0.5 * dv[1]) * (0.5 * dv[2]) * (0.5 * dv[3])
+
+    n_res = max(0.0, obstacle.reservoir_n)
+    T_res = max(1.0e-8, obstacle.reservoir_T)
+    inv_2T = 0.5 / T_res
+    r_max = obstacle.reservoir_r_max > _characteristic_length(obstacle) ? obstacle.reservoir_r_max : _characteristic_length(obstacle)
+    collar_w = max(0.0, r_max - _characteristic_length(obstacle))
+
+    mx1 = Matrix{Float64}(undef, Pv, Nv[1])
+    mx2 = Matrix{Float64}(undef, Pv, Nv[2])
+    mx3 = Matrix{Float64}(undef, Pv, Nv[3])
+    s1 = 0.0; s2 = 0.0; s3 = 0.0
+    @inbounds for ivx in 1:Nv[1], β in 1:Pv
+        v = vmin[1] + dv[1] * ((ivx - 1) + (ξv[β] + 1.0) * 0.5)
+        e = exp(-(v * v) * inv_2T)
+        mx1[β, ivx] = e
+        s1 += wv[β] * (0.5 * dv[1]) * e
+    end
+    @inbounds for ivy in 1:Nv[2], γ in 1:Pv
+        v = vmin[2] + dv[2] * ((ivy - 1) + (ξv[γ] + 1.0) * 0.5)
+        e = exp(-(v * v) * inv_2T)
+        mx2[γ, ivy] = e
+        s2 += wv[γ] * (0.5 * dv[2]) * e
+    end
+    @inbounds for ivz in 1:Nv[3], δ in 1:Pv
+        v = vmin[3] + dv[3] * ((ivz - 1) + (ξv[δ] + 1.0) * 0.5)
+        e = exp(-(v * v) * inv_2T)
+        mx3[δ, ivz] = e
+        s3 += wv[δ] * (0.5 * dv[3]) * e
+    end
+    norm_q = 1.0 / max(1.0e-30, s1 * s2 * s3)
+
+    AMReX.each_fab(mask_imf) do mfi, _, _
+        gid = Int(AMReX.index(mfi))
+        patch = ps.patches[gid]
+        patch.n_active == 0 && return
+        rx, ry, rz = patch.rx, patch.ry, patch.rz
+        coords = patch.block_coords
+        offs = patch.cell_offsets
+        cblks = patch.cell_blocks
+        f = patch.f
+        nx_p = length(rx); ny_p = length(ry)
+        ix0 = first(rx); iy0 = first(ry); iz0 = first(rz)
+        @inbounds for k in rz, j in ry, i in rx
+            c_idx = (k - iz0) * nx_p * ny_p + (j - iy0) * nx_p + (i - ix0) + 1
+            r0 = offs[c_idx]; r1 = offs[c_idx + 1] - 1
+            r0 > r1 && continue
+            for sp in 1:nn
+                x, y, z = _spatial_coords_of_node(i, j, k, sp, P, ξx, plo, dx, Val(ND))
+                d = obstacle_distance(obstacle, x, y, z)
+                if d <= 0.0
+                    for idx in r0:r1
+                        b = cblks[idx]
+                        ivx, ivy, ivz = Int(coords[4, b]), Int(coords[5, b]), Int(coords[6, b])
+                        for δ in 1:Pv, γ in 1:Pv
+                            m23 = n_res * norm_q * mx2[γ, ivy] * mx3[δ, ivz]
+                            for β in 1:Pv
+                                f[β, γ, δ, sp, b] = FT(m23 * mx1[β, ivx])
+                            end
+                        end
+                    end
+                elseif collar_w > 0.0 && d < collar_w
+                    n_target = n_res * 0.5 * (1.0 + cos(pi * (d / collar_w)))
+                    n_loc = 0.0
+                    for idx in r0:r1
+                        b = cblks[idx]
+                        for δ in 1:Pv, γ in 1:Pv
+                            w23 = wv[γ] * wv[δ]
+                            for β in 1:Pv
+                                n_loc += wv[β] * w23 * Float64(f[β, γ, δ, sp, b])
+                            end
+                        end
+                    end
+                    n_loc *= Jv
+                    if n_loc < n_target
+                        dn = (n_target - n_loc) * norm_q
+                        for idx in r0:r1
+                            b = cblks[idx]
+                            ivx, ivy, ivz = Int(coords[4, b]), Int(coords[5, b]), Int(coords[6, b])
+                            for δ in 1:Pv, γ in 1:Pv
+                                m23 = dn * mx2[γ, ivy] * mx3[δ, ivz]
+                                for β in 1:Pv
+                                    f[β, γ, δ, sp, b] += FT(m23 * mx1[β, ivx])
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
     end
     return nothing
 end

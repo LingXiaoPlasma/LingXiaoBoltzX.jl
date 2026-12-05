@@ -640,8 +640,11 @@ function compute_faraday_nsub(sim, dt::Real; c_sub::Real = 0.6, min_nsub::Int = 
     else
         loc_bmax = Ref(0.0); loc_umax = Ref(0.0); loc_nmin = Ref(Inf)
         has_B0 = sim.fields.has_B0
+        masks = sim.obstacle_masks
+        has_mask = masks !== nothing
         for lev in 0:finest_level(grid)
             L = lev + 1
+            mask_mf = has_mask ? masks[L] : nothing
             AMReX.each_fab(sim.fields.Bx[L]) do mfi, vbx, bx
                 by = AMReX.array4(sim.fields.By[L], mfi); bz = AMReX.array4(sim.fields.Bz[L], mfi)
                 b0x = has_B0 ? AMReX.array4(sim.fields.B0x[L], mfi) : bx
@@ -649,15 +652,19 @@ function compute_faraday_nsub(sim, dt::Real; c_sub::Real = 0.6, min_nsub::Int = 
                 b0z = has_B0 ? AMReX.array4(sim.fields.B0z[L], mfi) : bz
                 ux = AMReX.array4(sim.fields.ux[L], mfi); uy = AMReX.array4(sim.fields.uy[L], mfi); uz = AMReX.array4(sim.fields.uz[L], mfi)
                 na = AMReX.array4(sim.fields.n[L], mfi)
+                ct_a = has_mask ? AMReX.iarray4(mask_mf, mfi) : nothing
                 rx, ry, rz = AMReX.bounds(vbx)
                 bmax_f = loc_bmax[]; umax_f = loc_umax[]; nmin_f = loc_nmin[]
-                @inbounds for c in 1:nn, k in rz, j in ry, i in rx
-                    btx = bx[i, j, k, c] + (has_B0 ? b0x[i, j, k, c] : 0.0)
-                    bty = by[i, j, k, c] + (has_B0 ? b0y[i, j, k, c] : 0.0)
-                    btz = bz[i, j, k, c] + (has_B0 ? b0z[i, j, k, c] : 0.0)
-                    bmax_f = max(bmax_f, sqrt(btx * btx + bty * bty + btz * btz))
-                    umax_f = max(umax_f, sqrt(ux[i, j, k, c]^2 + uy[i, j, k, c]^2 + uz[i, j, k, c]^2))
-                    nmin_f = min(nmin_f, na[i, j, k, c])
+                @inbounds for k in rz, j in ry, i in rx
+                    has_mask && ct_a[i, j, k, 1] == Int32(2) && continue
+                    for c in 1:nn
+                        btx = bx[i, j, k, c] + (has_B0 ? b0x[i, j, k, c] : 0.0)
+                        bty = by[i, j, k, c] + (has_B0 ? b0y[i, j, k, c] : 0.0)
+                        btz = bz[i, j, k, c] + (has_B0 ? b0z[i, j, k, c] : 0.0)
+                        bmax_f = max(bmax_f, sqrt(btx * btx + bty * bty + btz * btz))
+                        umax_f = max(umax_f, sqrt(ux[i, j, k, c]^2 + uy[i, j, k, c]^2 + uz[i, j, k, c]^2))
+                        nmin_f = min(nmin_f, na[i, j, k, c])
+                    end
                 end
                 loc_bmax[] = bmax_f; loc_umax[] = umax_f; loc_nmin[] = nmin_f
             end

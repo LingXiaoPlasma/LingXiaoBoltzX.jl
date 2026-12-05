@@ -1855,7 +1855,7 @@ end
         @Const(bx_d), @Const(by_d), @Const(bz_d), @Const(psi_d),
         @Const(mask_d), shape, ξx::SVector{P, Float64},
         plo::NTuple{3, Float64}, dx::NTuple{3, Float64},
-        delta::Float64, is_conducting::Bool, decay_rate::Float64, ::Val{ND},
+        delta::Float64, is_conducting::Bool, decay_rate::Float64, line_tied::Bool, ::Val{ND},
     ) where {P, ND}
     i0, j0, k0_fab = @index(Global, NTuple)
     @inbounds begin
@@ -1891,7 +1891,7 @@ end
                                 ez_a[i, j, k, sp] *= w
                                 psi_a[i, j, k, sp] *= w
                                 if is_conducting
-                                    b_decay = exp(-decay_rate * chi)
+                                    b_decay = line_tied ? w : exp(-decay_rate * chi)
                                     bx_a[i, j, k, sp] *= b_decay
                                     by_a[i, j, k, sp] *= b_decay
                                     bz_a[i, j, k, sp] *= b_decay
@@ -1917,6 +1917,7 @@ function _gpu_apply_brinkman_fields!(
     delta = min(_characteristic_length(obstacle), 1.5 * max_dx)
     is_conducting = (obstacle.field_bc === :conducting || obstacle.field_bc === :superconducting)
     decay_rate = obstacle.penalization_rate
+    line_tied = hasproperty(obstacle, :line_tied_B1) ? obstacle.line_tied_B1 : false
     ex_mf = fields.Ex[L]
     desc = _mf_desc(ex_mf)
     desc.n_fabs == 0 && return nothing
@@ -1928,7 +1929,7 @@ function _gpu_apply_brinkman_fields!(
             desc, _mf_desc(fields.Ey[L]), _mf_desc(fields.Ez[L]),
             _mf_desc(fields.Bx[L]), _mf_desc(fields.By[L]), _mf_desc(fields.Bz[L]),
             _mf_desc(fields.psi[L]), _mf_desc(mask_imf),
-            shape, basis.ξ, plo, dx, Float64(delta), is_conducting, Float64(decay_rate), Val(ND);
+            shape, basis.ξ, plo, dx, Float64(delta), is_conducting, Float64(decay_rate), line_tied, Val(ND);
             ndrange = (mx, my, mz * desc.n_fabs),
         )
     end
@@ -2508,6 +2509,109 @@ end
     end
 end
 
+@kernel function _gpu_obstacle_reservoir_kernel!(
+        f_arr, @Const(coords), @Const(coffsets), @Const(cblocks),
+        shape, ξx::SVector{P, Float64}, ξv::SVector{Pv, Float64}, wv::SVector{Pv, Float64},
+        plo::NTuple{3, Float64}, dx::NTuple{3, Float64},
+        vmin::NTuple{3, Float64}, dv::NTuple{3, Float64}, Jv::Float64,
+        n_res::Float64, norm_q::Float64, inv_2T::Float64, collar_w::Float64,
+        rx::UnitRange{Int}, ry::UnitRange{Int}, rz::UnitRange{Int}, ::Val{ND},
+    ) where {P, Pv, ND}
+    tid = @index(Local)
+    gidx = @index(Group)
+    wg = @uniform @groupsize()[1]
+    sm_n = @localmem Float64 _PHYS_WG
+
+    @inbounds begin
+        nn = P^ND
+        c_idx = (gidx - 1) ÷ nn + 1
+        sp = (gidx - 1) % nn + 1
+        nx_p = length(rx); ny_p = length(ry)
+        c_rem = c_idx - 1
+        dk = c_rem ÷ (nx_p * ny_p)
+        c_rem2 = c_rem - dk * nx_p * ny_p
+        dj = c_rem2 ÷ nx_p
+        di = c_rem2 - dj * nx_p
+        i = first(rx) + di; j = first(ry) + dj; k = first(rz) + dk
+
+        r0 = coffsets[c_idx]; r1 = coffsets[c_idx + 1] - 1
+        stride = r1 - r0 + 1
+        if stride > 0
+            x, y, z = _spatial_coords_of_node(i, j, k, sp, P, ξx, plo, dx, Val(ND))
+            d = Float64(signed_distance(shape, x, y, z))
+            if d <= 0.0 || (collar_w > 0.0 && d < collar_w)
+                Pv2 = Pv * Pv
+                Pv3 = Pv * Pv2
+                FT = eltype(f_arr)
+                if d <= 0.0
+                    for off in 0:wg:(stride * Pv3 - 1)
+                        lidx = off + tid - 1
+                        if lidx < stride * Pv3
+                            p_off = lidx ÷ Pv3
+                            v_lin = lidx - p_off * Pv3
+                            δ = v_lin ÷ Pv2 + 1
+                            rem_xy = v_lin - (δ - 1) * Pv2
+                            γ = rem_xy ÷ Pv + 1
+                            β = rem_xy - (γ - 1) * Pv + 1
+                            b = cblocks[r0 + p_off]
+                            vx = vmin[1] + dv[1] * (Float64(Int(coords[4, b]) - 1) + 0.5 * (ξv[β] + 1.0))
+                            vy = vmin[2] + dv[2] * (Float64(Int(coords[5, b]) - 1) + 0.5 * (ξv[γ] + 1.0))
+                            vz = vmin[3] + dv[3] * (Float64(Int(coords[6, b]) - 1) + 0.5 * (ξv[δ] + 1.0))
+                            f_arr[β, γ, δ, sp, b] = FT(n_res * norm_q * exp(-(vx * vx + vy * vy + vz * vz) * inv_2T))
+                        end
+                    end
+                else
+                    acc = 0.0
+                    for off in 0:wg:(stride * Pv3 - 1)
+                        lidx = off + tid - 1
+                        if lidx < stride * Pv3
+                            p_off = lidx ÷ Pv3
+                            v_lin = lidx - p_off * Pv3
+                            δ = v_lin ÷ Pv2 + 1
+                            rem_xy = v_lin - (δ - 1) * Pv2
+                            γ = rem_xy ÷ Pv + 1
+                            β = rem_xy - (γ - 1) * Pv + 1
+                            b = cblocks[r0 + p_off]
+                            acc += wv[β] * wv[γ] * wv[δ] * Float64(f_arr[β, γ, δ, sp, b])
+                        end
+                    end
+                    sm_n[tid] = acc * Jv
+                    @synchronize
+                    s = wg ÷ 2
+                    while s > 0
+                        if tid <= s
+                            sm_n[tid] += sm_n[tid + s]
+                        end
+                        @synchronize
+                        s ÷= 2
+                    end
+                    n_loc = sm_n[1]
+                    n_target = n_res * 0.5 * (1.0 + cos(pi * (d / collar_w)))
+                    if n_loc < n_target
+                        dn = (n_target - n_loc) * norm_q
+                        for off in 0:wg:(stride * Pv3 - 1)
+                            lidx = off + tid - 1
+                            if lidx < stride * Pv3
+                                p_off = lidx ÷ Pv3
+                                v_lin = lidx - p_off * Pv3
+                                δ = v_lin ÷ Pv2 + 1
+                                rem_xy = v_lin - (δ - 1) * Pv2
+                                γ = rem_xy ÷ Pv + 1
+                                β = rem_xy - (γ - 1) * Pv + 1
+                                b = cblocks[r0 + p_off]
+                                vx = vmin[1] + dv[1] * (Float64(Int(coords[4, b]) - 1) + 0.5 * (ξv[β] + 1.0))
+                                vy = vmin[2] + dv[2] * (Float64(Int(coords[5, b]) - 1) + 0.5 * (ξv[γ] + 1.0))
+                                vz = vmin[3] + dv[3] * (Float64(Int(coords[6, b]) - 1) + 0.5 * (ξv[δ] + 1.0))
+                                f_arr[β, γ, δ, sp, b] += FT(dn * exp(-(vx * vx + vy * vy + vz * vz) * inv_2T))
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+end
+
 # For :specular reflection, process boundary cells (`ct != 0`) using device-safe patch block copy of surface cells only
 function _gpu_apply_obstacle_particles!(
         ps::PhaseSpaceLevel{ND, FT}, obstacle, mask_imf::AMReX.JliMultiFabAllocated,
@@ -2530,6 +2634,46 @@ function _gpu_apply_obstacle_particles!(
                 _gpu_obstacle_absorbing_kernel!(patch.backend, wg_blk)(
                     patch.f, patch.block_coords, ct_arr, shape, ξx, plo, dx, Val(ND), Val(Pv);
                     ndrange = (Pv, Pv, Pv, nn, patch.n_active),
+                )
+            end
+        end
+        return nothing
+    elseif obstacle.particle_bc === :reservoir
+        dv = (Float64(grid.dv[1]), Float64(grid.dv[2]), Float64(grid.dv[3]))
+        vmin = (Float64(grid.vmin[1]), Float64(grid.vmin[2]), Float64(grid.vmin[3]))
+        Jv = (0.5 * dv[1]) * (0.5 * dv[2]) * (0.5 * dv[3])
+        Nv = grid.Nv
+        ξv = SVector{Pv, Float64}(basis_v.ξ)
+        wv = SVector{Pv, Float64}(basis_v.w)
+        n_res = max(0.0, obstacle.reservoir_n)
+        T_res = max(1.0e-8, obstacle.reservoir_T)
+        inv_2T = 0.5 / T_res
+        r_max = obstacle.reservoir_r_max > _characteristic_length(obstacle) ? obstacle.reservoir_r_max : _characteristic_length(obstacle)
+        collar_w = max(0.0, r_max - _characteristic_length(obstacle))
+        s1 = 0.0; s2 = 0.0; s3 = 0.0
+        for ivx in 1:Nv[1], β in 1:Pv
+            v = vmin[1] + dv[1] * ((ivx - 1) + (ξv[β] + 1.0) * 0.5)
+            s1 += wv[β] * (0.5 * dv[1]) * exp(-(v * v) * inv_2T)
+        end
+        for ivy in 1:Nv[2], γ in 1:Pv
+            v = vmin[2] + dv[2] * ((ivy - 1) + (ξv[γ] + 1.0) * 0.5)
+            s2 += wv[γ] * (0.5 * dv[2]) * exp(-(v * v) * inv_2T)
+        end
+        for ivz in 1:Nv[3], δ in 1:Pv
+            v = vmin[3] + dv[3] * ((ivz - 1) + (ξv[δ] + 1.0) * 0.5)
+            s3 += wv[δ] * (0.5 * dv[3]) * exp(-(v * v) * inv_2T)
+        end
+        norm_q = 1.0 / max(1.0e-30, s1 * s2 * s3)
+        _with_gpu_stream(grid; sync_on_exit = false) do
+            for patch in ps.patch_list
+                patch.n_active == 0 && continue
+                n_sp_cells = length(patch.rx) * length(patch.ry) * length(patch.rz)
+                _gpu_obstacle_reservoir_kernel!(patch.backend, _PHYS_WG)(
+                    patch.f, patch.block_coords, patch.cell_offsets, patch.cell_blocks,
+                    shape, ξx, ξv, wv, plo, dx, vmin, dv, Jv,
+                    n_res, norm_q, inv_2T, collar_w,
+                    patch.rx, patch.ry, patch.rz, Val(ND);
+                    ndrange = _PHYS_WG * nn * n_sp_cells,
                 )
             end
         end

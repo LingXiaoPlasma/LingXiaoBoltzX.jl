@@ -24,6 +24,7 @@ try
         include("test_physics_decks.jl")
         include("test_1d3v_hybrid.jl")
         include("test_2d3v_3d3v_hybrid.jl")
+        include("test_magnetosphere_bcs.jl")
         include("test_amr.jl")
         include("test_io.jl")
         if AMReX.is_gpu_build() || haskey(ENV, "LINGXIAO_GPU_PARITY_OUT")

@@ -9,7 +9,7 @@ User-facing simulation container for `LingXiaoBoltzX`, bundling the AMReX-backed
 `DGGrid`, `GLLBasis`, `DGHybridFields`, per-level `PhaseSpaceLevel`s, time-stepping
 parameters, and `TimerOutput`.
 """
-mutable struct Simulation{ND, FT <: AbstractFloat, P, Pv, Mx, Mv, M64, U <: AbstractUnitSystem, BCs, Obs, Coll, Src, Iono, MS, B <: KernelAbstractions.Backend, PS <: PhaseSpaceLevel{ND, FT}} <: AbstractPlasmaSimulation
+mutable struct Simulation{ND, FT <: AbstractFloat, P, Pv, Mx, Mv, M64, U <: AbstractUnitSystem, BG, BCs, Obs, Coll, Src, Iono, MS, B <: KernelAbstractions.Backend, PS <: PhaseSpaceLevel{ND, FT}} <: AbstractPlasmaSimulation
     const grid::DGGrid{ND}
     const basis_x::GLLBasis{P, FT, Mx}
     const basis_v::GLLBasis{Pv, FT, Mv}
@@ -42,6 +42,7 @@ mutable struct Simulation{ND, FT <: AbstractFloat, P, Pv, Mx, Mv, M64, U <: Abst
     const n_floor::Float64
     const n_bg::Float64
     const poisson_method::Symbol
+    const background_field::BG
     const bc_type::Symbol
     const bcs::BCs
     const obstacle::Obs
@@ -219,7 +220,7 @@ function Simulation(;
 
     return Simulation{
         dim, FT, Pg, Pvg, typeof(bx_ft.D), typeof(bv_ft.D), typeof(bx_f64.D),
-        typeof(units), typeof(bcs), typeof(obstacle), typeof(collisions), typeof(ion_source),
+        typeof(units), typeof(background_field), typeof(bcs), typeof(obstacle), typeof(collisions), typeof(ion_source),
         typeof(ionosphere_eff), typeof(ms_state), typeof(be), eltype(phase),
     }(
         grid, bx_ft, bv_ft, bx_f64, units, fields, phase,
@@ -230,7 +231,7 @@ function Simulation(;
         (Float64(E0[1]), Float64(E0[2]), Float64(E0[3])), Float64(cgl_isotropization_rate),
         cgl_isotropization_mode,
         Float64(eta), Float64(eta_h), upwind_fields, Float64(n_floor), Float64(n_bg),
-        poisson_method, bc_type, bcs, obstacle, obs_masks, collisions, ion_source,
+        poisson_method, background_field, bc_type, bcs, obstacle, obs_masks, collisions, ion_source,
         ionosphere_eff, ms_state, sparse, adapt_sparse, Float64(f_spawn), Float64(f_prune),
         chunk_v, max_blocks_per_cell, gf, amr_subcycle, Dict{Int, AMRMortarPlan}(), be, TimerOutput(),
     )
@@ -239,9 +240,9 @@ end
 """
     step!(sim::Simulation; dt=nothing)
 
-Advance `sim` by one time step (`dt` computed from `compute_vlasov_dt(sim)` or
-`compute_subcycle_dt(sim)` when `sim.amr_subcycle` is enabled) using the configured
-`sim.stepper`, updating `sim.t` and `sim.step`.
+Advance `sim` by one time step (`dt` computed from `compute_vlasov_dt(sim)`,
+`compute_boris_dt(sim)` for `:boris_strang`, or `compute_subcycle_dt(sim)` when
+`sim.amr_subcycle` is enabled) using the configured `sim.stepper`, updating `sim.t` and `sim.step`.
 """
 function LingXiaoBase.step!(
         sim::Simulation;
@@ -251,7 +252,7 @@ function LingXiaoBase.step!(
         pin_phase_fn = nothing,
     )
     use_subcycle = sim.amr_subcycle && n_levels(sim.grid) > 1 && sim.stepper === :ssprk3
-    dt_val = dt === nothing ? (use_subcycle ? compute_subcycle_dt(sim) : compute_vlasov_dt(sim)) : Float64(dt)
+    dt_val = dt === nothing ? (use_subcycle ? compute_subcycle_dt(sim) : (sim.stepper === :boris_strang ? compute_boris_dt(sim) : compute_vlasov_dt(sim))) : Float64(dt)
     sim.dt = dt_val
 
     if use_subcycle
@@ -278,7 +279,10 @@ function LingXiaoBase.step!(
     elseif sim.stepper === :lts
         lts_hybrid_step!(sim, dt_val; r_core = sim.r_core)
     elseif sim.stepper === :boris_strang
-        boris_strang_hybrid_step!(sim, dt_val)
+        boris_strang_hybrid_step!(
+            sim, dt_val;
+            pre_ohm_fn = pre_ohm_fn, post_ohm_fn = post_ohm_fn, pin_phase_fn = pin_phase_fn,
+        )
     end
 
     if sim.sparse && sim.adapt_sparse
@@ -348,6 +352,9 @@ function LingXiaoBase.reallocate_fields!(sim::Simulation{ND, FT}) where {ND, FT}
                 end
             end
         end
+    end
+    if sim.background_field !== nothing
+        fill_background_field!(sim.fields, sim.background_field, sim.basis_f64, grid)
     end
     if sim.obstacle !== nothing
         sim.obstacle_masks = build_obstacle_masks(sim.obstacle, sim.basis_f64, grid)
