@@ -539,13 +539,41 @@ function init_maxwellian!(
     grid = sim.grid
     P = grid.P
     nn = P^ND
-    norm_c = 1.0 / ((2π * vth^2)^1.5)
-    inv_2vth2 = 1.0 / (2.0 * vth^2)
+    inv_2vth2 = 1.0 / (2.0 * Float64(vth)^2)
+    ξv = sim.basis_v.ξ
+    wv = sim.basis_v.w
+    nv = grid.Nv
+    vmin = grid.vmin
+    dv = grid.dv
+
+    last_x = Ref(NaN)
+    last_y = Ref(NaN)
+    last_z = Ref(NaN)
+    last_amp = Ref(0.0)
+    last_ux = Ref(0.0)
+    last_uy = Ref(0.0)
+    last_uz = Ref(0.0)
 
     f_fn(x, y, z, vx, vy, vz) = begin
-        nv = n_fn(x, y, z)
-        ux, uy, uz = u_fn(x, y, z)
-        nv * norm_c * exp(-((vx - ux)^2 + (vy - uy)^2 + (vz - uz)^2) * inv_2vth2)
+        xf = Float64(x)
+        yf = Float64(y)
+        zf = Float64(z)
+        if xf !== last_x[] || yf !== last_y[] || zf !== last_z[]
+            nv_dens = Float64(n_fn(x, y, z))
+            ux, uy, uz = u_fn(x, y, z)
+            uxf, uyf, uzf = Float64(ux), Float64(uy), Float64(uz)
+            qx = _discrete_maxwellian_q1d(uxf, inv_2vth2, vmin[1], dv[1], nv[1], ξv, wv)
+            qy = _discrete_maxwellian_q1d(uyf, inv_2vth2, vmin[2], dv[2], nv[2], ξv, wv)
+            qz = _discrete_maxwellian_q1d(uzf, inv_2vth2, vmin[3], dv[3], nv[3], ξv, wv)
+            last_x[] = xf
+            last_y[] = yf
+            last_z[] = zf
+            last_ux[] = uxf
+            last_uy[] = uyf
+            last_uz[] = uzf
+            last_amp[] = nv_dens / max(1.0e-30, qx * qy * qz)
+        end
+        last_amp[] * exp(-((vx - last_ux[])^2 + (vy - last_uy[])^2 + (vz - last_uz[])^2) * inv_2vth2)
     end
 
     _with_gpu_stream(grid; sync_on_exit = true) do

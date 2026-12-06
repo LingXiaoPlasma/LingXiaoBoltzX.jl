@@ -260,6 +260,19 @@ function apply_domain_boundaries_E!(
     return nothing
 end
 
+@inline function _discrete_maxwellian_q1d(
+        u::Float64, inv_2v2::Float64, vmin::Float64, dv::Float64, nv::Int, ξv, wv,
+    )::Float64
+    Pv = length(ξv)
+    q = 0.0
+    @inbounds for iv in 1:nv, a in 1:Pv
+        v = vmin + dv * ((iv - 1) + (Float64(ξv[a]) + 1.0) * 0.5)
+        d = v - u
+        q += Float64(wv[a]) * exp(-(d * d) * inv_2v2)
+    end
+    return 0.5 * dv * q
+end
+
 """
     apply_domain_boundaries_vlasov!(ps, geom, basis_v, grid, bcs::DomainBoundaries)
 
@@ -281,6 +294,7 @@ function apply_domain_boundaries_vlasov!(
     Nv = grid.Nv
     nf = P^(ND - 1)
     ξv = basis_v.ξ
+    wv = basis_v.w
     dom = AMReX.domain(geom)
     drx, dry, drz = AMReX.bounds(dom)
     dlo = (first(drx), first(dry), first(drz))
@@ -304,8 +318,11 @@ function apply_domain_boundaries_vlasov!(
 
                 buf = patch.f_bc[face_idx]
                 if bc.kind === :inflow
-                    norm_c = bc.n_sw / ((2π * bc.vth_sw^2)^1.5)
                     inv_2v2 = 1.0 / (2.0 * bc.vth_sw^2)
+                    qx = _discrete_maxwellian_q1d(bc.u_sw[1], inv_2v2, grid.vmin[1], grid.dv[1], Nv[1], ξv, wv)
+                    qy = _discrete_maxwellian_q1d(bc.u_sw[2], inv_2v2, grid.vmin[2], grid.dv[2], Nv[2], ξv, wv)
+                    qz = _discrete_maxwellian_q1d(bc.u_sw[3], inv_2v2, grid.vmin[3], grid.dv[3], Nv[3], ξv, wv)
+                    norm_c = bc.n_sw / max(1.0e-30, qx * qy * qz)
                     ir = ax == 1 ? (dom_edge:dom_edge) : rx
                     jr = ax == 2 ? (dom_edge:dom_edge) : ry
                     kr = ax == 3 ? (dom_edge:dom_edge) : rz

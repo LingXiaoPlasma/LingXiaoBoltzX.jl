@@ -32,55 +32,88 @@ end
     return res
 end
 
-"""
-    boris_rotation_step!(ps, fields, basis_v, grid, dt)
+"Compute capped E×B drift velocity `vE` and residual electric field `E_rem = E + vE × B`."
+@inline function _exb_drift(E::SVector{3, Float64}, B::SVector{3, Float64}, vE_cap::Float64)
+    b2 = dot(B, B)
+    if b2 > 1.0e-12
+        vE_raw = cross(E, B) / b2
+        vE_n = norm(vE_raw)
+        vE = vE_n > vE_cap ? (vE_cap / vE_n) * vE_raw : vE_raw
+    else
+        vE = SVector{3, Float64}(0.0, 0.0, 0.0)
+    end
+    E_rem = E + cross(vE, B)
+    return vE, E_rem
+end
 
-Exact semi-Lagrangian Boris/Rodrigues velocity-space gyro-rotation `f(x, v) <- f(x, R(-dt) v)`
-via 3D tensor-product GLL Lagrange interpolation per spatial node. Eliminates the
-`Ω_ci Δt` velocity-space gyro-CFL constraint.
-"""
-function boris_rotation_step!(
-        ps::PhaseSpaceLevel{ND, FT},
-        fields::DGHybridFields{ND},
-        basis_v::GLLBasis{Pv, FT},
-        grid::DGGrid{ND},
-        dt::Real;
-        qm_override::Union{Nothing, Real} = nothing,
-    ) where {ND, FT, Pv}
-    _is_gpu_ps(ps) && return _gpu_boris_rotation_step!(ps, fields, basis_v, grid, dt; qm_override = qm_override)
-    L = ps.lev + 1
-    dt_f = Float64(dt)
-    qm_dt = (qm_override === nothing ? grid.qm : Float64(qm_override)) * dt_f
-    qm_dt == 0.0 && return nothing
-    ξv = basis_v.ξ
-    nvx, nvy, nvz = grid.Nv
-    nn = grid.P^ND
-    has_B0 = fields.has_B0
-
-    AMReX.each_fab(fields.Bx[L]) do mfi, vbx, bx_a
-        gid = Int(AMReX.index(mfi))
-        patch = ps.patches[gid]
-        patch.n_active == 0 && return
-        by_a = AMReX.array4(fields.By[L], mfi)
-        bz_a = AMReX.array4(fields.Bz[L], mfi)
-        b0x = has_B0 ? AMReX.array4(fields.B0x[L], mfi) : bx_a
-        b0y = has_B0 ? AMReX.array4(fields.B0y[L], mfi) : by_a
-        b0z = has_B0 ? AMReX.array4(fields.B0z[L], mfi) : bz_a
-
-        coords = patch.block_coords
-        f = patch.f
-        f_tmp = copy(f)
-
-        # Lookup (ci, cj, ck, ivx, ivy, ivz) => b
-        bmap = Dict{NTuple{6, Int32}, Int}()
-        sizehint!(bmap, patch.n_active)
-        @inbounds for b in 1:patch.n_active
-            bmap[(coords[1, b], coords[2, b], coords[3, b], coords[4, b], coords[5, b], coords[6, b])] = b
+function _conserve_mass_patch_cpu!(
+        f, f_tmp, coords, wv::SVector{Pv, FT},
+        i0::Int, j0::Int, k0::Int,
+        nx::Int, ny::Int, nz::Int, nn::Int, n_act::Int,
+    ) where {Pv, FT}
+    n_src = zeros(Float64, nn, nx, ny, nz)
+    n_dst = zeros(Float64, nn, nx, ny, nz)
+    @inbounds for b in 1:n_act
+        il = Int(coords[1, b]) - i0 + 1
+        jl = Int(coords[2, b]) - j0 + 1
+        kl = Int(coords[3, b]) - k0 + 1
+        for sp in 1:nn
+            ss = 0.0; sd = 0.0
+            for δ in 1:Pv
+                wz = Float64(wv[δ])
+                for γ in 1:Pv
+                    wyz = Float64(wv[γ]) * wz
+                    for β in 1:Pv
+                        w = Float64(wv[β]) * wyz
+                        ss += w * Float64(f_tmp[β, γ, δ, sp, b])
+                        sd += w * Float64(f[β, γ, δ, sp, b])
+                    end
+                end
+            end
+            n_src[sp, il, jl, kl] += ss
+            n_dst[sp, il, jl, kl] += sd
         end
+    end
+    scale = ones(FT, nn, nx, ny, nz)
+    @inbounds for kl in 1:nz, jl in 1:ny, il in 1:nx, sp in 1:nn
+        ns = n_src[sp, il, jl, kl]
+        nd = n_dst[sp, il, jl, kl]
+        if nd > 1.0e-12 && ns > 1.0e-12
+            scale[sp, il, jl, kl] = FT(clamp(ns / nd, 0.2, 5.0))
+        end
+    end
+    Threads.@threads :static for b in 1:n_act
+        @inbounds begin
+            il = Int(coords[1, b]) - i0 + 1
+            jl = Int(coords[2, b]) - j0 + 1
+            kl = Int(coords[3, b]) - k0 + 1
+            for sp in 1:nn
+                fac = scale[sp, il, jl, kl]
+                fac == one(FT) && continue
+                for δ in 1:Pv, γ in 1:Pv, β in 1:Pv
+                    f[β, γ, δ, sp, b] *= fac
+                end
+            end
+        end
+    end
+    return nothing
+end
 
-        @inbounds for b in 1:patch.n_active
+function _boris_rotate_patch_cpu!(
+        f, f_tmp, coords, bidx,
+        bx_a, by_a, bz_a, b0x, b0y, b0z, has_B0::Bool,
+        ex_a, ey_a, ez_a, use_exb::Bool, vE_cap::Float64,
+        ξv::SVector{Pv, FT}, vmin::SVector{3, Float64}, dv::SVector{3, Float64}, dv_inv::SVector{3, Float64},
+        qm_dt::Float64, i0::Int, j0::Int, k0::Int,
+        nvx::Int, nvy::Int, nvz::Int, nn::Int, n_act::Int,
+    ) where {Pv, FT}
+    Threads.@threads :static for b in 1:n_act
+        @inbounds begin
             ci, cj, ck = Int(coords[1, b]), Int(coords[2, b]), Int(coords[3, b])
             ivx, ivy, ivz = Int(coords[4, b]), Int(coords[5, b]), Int(coords[6, b])
+            il = ci - i0 + 1
+            jl = cj - j0 + 1
+            kl = ck - k0 + 1
             for sp in 1:nn
                 B = SVector{3, Float64}(
                     bx_a[ci, cj, ck, sp] + (has_B0 ? b0x[ci, cj, ck, sp] : 0.0),
@@ -88,17 +121,23 @@ function boris_rotation_step!(
                     bz_a[ci, cj, ck, sp] + (has_B0 ? b0z[ci, cj, ck, sp] : 0.0),
                 )
                 norm(B) < 1.0e-15 && continue
+                vE = if use_exb
+                    E = SVector{3, Float64}(ex_a[ci, cj, ck, sp], ey_a[ci, cj, ck, sp], ez_a[ci, cj, ck, sp])
+                    _exb_drift(E, B, vE_cap)[1]
+                else
+                    SVector{3, Float64}(0.0, 0.0, 0.0)
+                end
                 for δ in 1:Pv, γ in 1:Pv, β in 1:Pv
                     v = SVector{3, Float64}(
-                        grid.vmin[1] + grid.dv[1] * ((ivx - 1) + (Float64(ξv[β]) + 1.0) * 0.5),
-                        grid.vmin[2] + grid.dv[2] * ((ivy - 1) + (Float64(ξv[γ]) + 1.0) * 0.5),
-                        grid.vmin[3] + grid.dv[3] * ((ivz - 1) + (Float64(ξv[δ]) + 1.0) * 0.5),
+                        vmin[1] + dv[1] * ((ivx - 1) + (Float64(ξv[β]) + 1.0) * 0.5),
+                        vmin[2] + dv[2] * ((ivy - 1) + (Float64(ξv[γ]) + 1.0) * 0.5),
+                        vmin[3] + dv[3] * ((ivz - 1) + (Float64(ξv[δ]) + 1.0) * 0.5),
                     )
-                    # Back-trace characteristic by -dt
-                    v_src = rodrigues_rotate(v, B, -qm_dt)
-                    fx = (v_src[1] - grid.vmin[1]) * grid.dv_inv[1]
-                    fy = (v_src[2] - grid.vmin[2]) * grid.dv_inv[2]
-                    fz = (v_src[3] - grid.vmin[3]) * grid.dv_inv[3]
+                    # Back-trace characteristic by -dt in E×B frame
+                    v_src = vE + rodrigues_rotate(v - vE, B, -qm_dt)
+                    fx = (v_src[1] - vmin[1]) * dv_inv[1]
+                    fy = (v_src[2] - vmin[2]) * dv_inv[2]
+                    fz = (v_src[3] - vmin[3]) * dv_inv[3]
                     ix_s = floor(Int, fx) + 1
                     iy_s = floor(Int, fy) + 1
                     iz_s = floor(Int, fz) + 1
@@ -106,7 +145,7 @@ function boris_rotation_step!(
                         f[β, γ, δ, sp, b] = zero(FT)
                         continue
                     end
-                    bs = get(bmap, (Int32(ci), Int32(cj), Int32(ck), Int32(ix_s), Int32(iy_s), Int32(iz_s)), 0)
+                    bs = Int(bidx[ix_s, iy_s, iz_s, il, jl, kl])
                     if bs == 0
                         f[β, γ, δ, sp, b] = zero(FT)
                         continue
@@ -114,7 +153,6 @@ function boris_rotation_step!(
                     ξ1 = 2.0 * (fx - (ix_s - 1)) - 1.0
                     ξ2 = 2.0 * (fy - (iy_s - 1)) - 1.0
                     ξ3 = 2.0 * (fz - (iz_s - 1)) - 1.0
-                    # 3D tensor-product Lagrange interpolation
                     w1 = ntuple(
                         j -> begin
                             xj = Float64(ξv[j]); lj = 1.0
@@ -163,10 +201,87 @@ function boris_rotation_step!(
 end
 
 """
+    boris_rotation_step!(ps, fields, basis_v, grid, dt)
+
+Exact semi-Lagrangian Boris/Rodrigues velocity-space gyro-rotation `f(x, v) <- f(x, R(-dt) v)`
+via 3D tensor-product GLL Lagrange interpolation per spatial node. Eliminates the
+`Ω_ci Δt` velocity-space gyro-CFL constraint.
+"""
+function boris_rotation_step!(
+        ps::PhaseSpaceLevel{ND, FT},
+        fields::DGHybridFields{ND},
+        basis_v::GLLBasis{Pv, FT},
+        grid::DGGrid{ND},
+        dt::Real;
+        qm_override::Union{Nothing, Real} = nothing,
+        use_exb::Bool = false,
+        vE_cap::Real = Inf,
+        conserve_mass::Bool = false,
+    ) where {ND, FT, Pv}
+    _is_gpu_ps(ps) && return _gpu_boris_rotation_step!(ps, fields, basis_v, grid, dt; qm_override = qm_override)
+    L = ps.lev + 1
+    dt_f = Float64(dt)
+    qm_dt = (qm_override === nothing ? grid.qm : Float64(qm_override)) * dt_f
+    qm_dt == 0.0 && return nothing
+    ξv = basis_v.ξ
+    wv = basis_v.w
+    nvx, nvy, nvz = grid.Nv
+    nn = grid.P^ND
+    has_B0 = fields.has_B0
+    vmin = grid.vmin
+    dv = grid.dv
+    dv_inv = grid.dv_inv
+    vE_cap_f = Float64(vE_cap)
+
+    AMReX.each_fab(fields.Bx[L]) do mfi, vbx, bx_a
+        gid = Int(AMReX.index(mfi))
+        patch = ps.patches[gid]
+        n_act = patch.n_active
+        n_act == 0 && return
+        by_a = AMReX.array4(fields.By[L], mfi)
+        bz_a = AMReX.array4(fields.Bz[L], mfi)
+        b0x = has_B0 ? AMReX.array4(fields.B0x[L], mfi) : bx_a
+        b0y = has_B0 ? AMReX.array4(fields.B0y[L], mfi) : by_a
+        b0z = has_B0 ? AMReX.array4(fields.B0z[L], mfi) : bz_a
+        ex_a = AMReX.array4(fields.Ex[L], mfi)
+        ey_a = AMReX.array4(fields.Ey[L], mfi)
+        ez_a = AMReX.array4(fields.Ez[L], mfi)
+
+        coords = patch.block_coords
+        f = patch.f
+        f_tmp = (!isempty(patch.rhs) && size(patch.rhs) == size(f)) ? copyto!(patch.rhs, f) : copy(f)
+
+        rx, ry, rz = patch.rx, patch.ry, patch.rz
+        i0, j0, k0 = first(rx), first(ry), first(rz)
+        bidx = zeros(Int32, nvx, nvy, nvz, length(rx), length(ry), length(rz))
+        @inbounds for b in 1:n_act
+            il = Int(coords[1, b]) - i0 + 1
+            jl = Int(coords[2, b]) - j0 + 1
+            kl = Int(coords[3, b]) - k0 + 1
+            bidx[Int(coords[4, b]), Int(coords[5, b]), Int(coords[6, b]), il, jl, kl] = Int32(b)
+        end
+
+        _boris_rotate_patch_cpu!(
+            f, f_tmp, coords, bidx,
+            bx_a, by_a, bz_a, b0x, b0y, b0z, has_B0,
+            ex_a, ey_a, ez_a, use_exb, vE_cap_f,
+            ξv, vmin, dv, dv_inv,
+            qm_dt, i0, j0, k0,
+            nvx, nvy, nvz, nn, n_act,
+        )
+        conserve_mass && _conserve_mass_patch_cpu!(
+            f, f_tmp, coords, wv,
+            i0, j0, k0, length(rx), length(ry), length(rz), nn, n_act,
+        )
+    end
+    return nothing
+end
+
+"""
     compute_boris_dt(sim; c_cfl=sim.cfl) -> Float64
 
 Compute the global MPI-consistent CFL time step for `:boris_strang`, omitting the
-`v × B` Lorentz rotation constraint (handled unconditionally by Rodrigues rotation)
+`v × B` Lorentz rotation constraint (handled analytically by E×B-frame Rodrigues rotation)
 and excluding solid obstacle interiors (`cell_type == 2`).
 """
 function compute_boris_dt(sim; c_cfl::Real = sim.cfl)::Float64
@@ -178,6 +293,7 @@ function compute_boris_dt(sim; c_cfl::Real = sim.cfl)::Float64
         abs(grid.vmin[2]), abs(grid.vmax[2]),
         abs(grid.vmin[3]), abs(grid.vmax[3]),
     )
+    vE_cap = 0.75 * v_abs_max
 
     lev_max = finest_level(grid)
     inv_dx = AMReX.inv_cell_sizes(grid, lev_max)
@@ -189,30 +305,36 @@ function compute_boris_dt(sim; c_cfl::Real = sim.cfl)::Float64
     else
         masks = sim.obstacle_masks
         has_mask = masks !== nothing
+        has_B0 = sim.fields.has_B0
         for lev in 0:lev_max
             L = lev + 1
-            if !has_mask
-                for mf in (sim.fields.Ex[L], sim.fields.Ey[L], sim.fields.Ez[L])
-                    for c in 0:(nn - 1)
-                        loc_emax = max(loc_emax, Float64(AMReX.norm0(mf, Int32(c), Int32(0))))
+            mask_mf = has_mask ? masks[L] : nothing
+            AMReX.each_fab(sim.fields.Ex[L]) do mfi, vbx, ex
+                ey = AMReX.array4(sim.fields.Ey[L], mfi)
+                ez = AMReX.array4(sim.fields.Ez[L], mfi)
+                bx = AMReX.array4(sim.fields.Bx[L], mfi)
+                by = AMReX.array4(sim.fields.By[L], mfi)
+                bz = AMReX.array4(sim.fields.Bz[L], mfi)
+                b0x = has_B0 ? AMReX.array4(sim.fields.B0x[L], mfi) : bx
+                b0y = has_B0 ? AMReX.array4(sim.fields.B0y[L], mfi) : by
+                b0z = has_B0 ? AMReX.array4(sim.fields.B0z[L], mfi) : bz
+                ct_a = mask_mf !== nothing ? AMReX.iarray4(mask_mf, mfi) : nothing
+                rx, ry, rz = AMReX.bounds(vbx)
+                emax_f = loc_emax
+                @inbounds for k in rz, j in ry, i in rx
+                    ct_a !== nothing && ct_a[i, j, k, 1] == Int32(2) && continue
+                    for c in 1:nn
+                        E = SVector{3, Float64}(ex[i, j, k, c], ey[i, j, k, c], ez[i, j, k, c])
+                        B = SVector{3, Float64}(
+                            bx[i, j, k, c] + (has_B0 ? b0x[i, j, k, c] : 0.0),
+                            by[i, j, k, c] + (has_B0 ? b0y[i, j, k, c] : 0.0),
+                            bz[i, j, k, c] + (has_B0 ? b0z[i, j, k, c] : 0.0),
+                        )
+                        _, E_rem = _exb_drift(E, B, vE_cap)
+                        emax_f = max(emax_f, abs(E_rem[1]), abs(E_rem[2]), abs(E_rem[3]))
                     end
                 end
-            else
-                mask_mf = masks[L]
-                AMReX.each_fab(sim.fields.Ex[L]) do mfi, vbx, ex
-                    ey = AMReX.array4(sim.fields.Ey[L], mfi)
-                    ez = AMReX.array4(sim.fields.Ez[L], mfi)
-                    ct_a = AMReX.iarray4(mask_mf, mfi)
-                    rx, ry, rz = AMReX.bounds(vbx)
-                    emax_f = loc_emax
-                    @inbounds for k in rz, j in ry, i in rx
-                        ct_a[i, j, k, 1] == Int32(2) && continue
-                        for c in 1:nn
-                            emax_f = max(emax_f, abs(ex[i, j, k, c]), abs(ey[i, j, k, c]), abs(ez[i, j, k, c]))
-                        end
-                    end
-                    loc_emax = emax_f
-                end
+                loc_emax = emax_f
             end
         end
     end
@@ -232,11 +354,39 @@ function compute_boris_dt(sim; c_cfl::Real = sim.cfl)::Float64
     return (Float64(c_cfl) / (2 * p + 1)) / denom
 end
 
+function _apply_E_rem_level!(fields::DGHybridFields{ND}, L::Int, nn::Int, vE_cap::Float64) where {ND}
+    has_B0 = fields.has_B0
+    AMReX.each_fab(fields.Ex[L]) do mfi, vbx, ex
+        ey = AMReX.array4(fields.Ey[L], mfi)
+        ez = AMReX.array4(fields.Ez[L], mfi)
+        bx = AMReX.array4(fields.Bx[L], mfi)
+        by = AMReX.array4(fields.By[L], mfi)
+        bz = AMReX.array4(fields.Bz[L], mfi)
+        b0x = has_B0 ? AMReX.array4(fields.B0x[L], mfi) : bx
+        b0y = has_B0 ? AMReX.array4(fields.B0y[L], mfi) : by
+        b0z = has_B0 ? AMReX.array4(fields.B0z[L], mfi) : bz
+        rx, ry, rz = AMReX.bounds(vbx)
+        @inbounds for k in rz, j in ry, i in rx, c in 1:nn
+            E = SVector{3, Float64}(ex[i, j, k, c], ey[i, j, k, c], ez[i, j, k, c])
+            B = SVector{3, Float64}(
+                bx[i, j, k, c] + (has_B0 ? b0x[i, j, k, c] : 0.0),
+                by[i, j, k, c] + (has_B0 ? b0y[i, j, k, c] : 0.0),
+                bz[i, j, k, c] + (has_B0 ? b0z[i, j, k, c] : 0.0),
+            )
+            _, E_rem = _exb_drift(E, B, vE_cap)
+            ex[i, j, k, c] = E_rem[1]
+            ey[i, j, k, c] = E_rem[2]
+            ez[i, j, k, c] = E_rem[3]
+        end
+    end
+    return nothing
+end
+
 """
     boris_strang_hybrid_step!(sim, dt; pre_ohm_fn=nothing, post_ohm_fn=nothing, pin_phase_fn=nothing)
 
-Strang-split Boris-rotation hybrid step:
-`B(dt/2)` -> `BorisRotate(dt/2)` -> `Explicit Vlasov (x + E-only, dt)` -> `BorisRotate(dt/2)` -> `B(dt/2)`.
+Strang-split E×B-frame Boris-rotation hybrid step:
+`B(dt/2)` -> `BorisRotate(dt/2)` -> `Explicit Vlasov (x + E_rem, dt)` -> `BorisRotate(dt/2)` -> `B(dt/2)`.
 """
 function boris_strang_hybrid_step!(
         sim, dt::Real;
@@ -256,6 +406,13 @@ function _boris_strang_hybrid_step_impl!(sim, dt_f::Float64, pre_ohm_fn, post_oh
     n_half = max(1, cld(n_sub, 2))
     ms = sim.multispecies
     n_sp = ms === nothing ? 1 : length(ms.species)
+    v_abs_max = max(
+        abs(grid.vmin[1]), abs(grid.vmax[1]),
+        abs(grid.vmin[2]), abs(grid.vmax[2]),
+        abs(grid.vmin[3]), abs(grid.vmax[3]),
+    )
+    vE_cap = 0.75 * v_abs_max
+    use_exb = !grid.is_gpu
 
     _advance_fields_half!(sim, 0.5 * dt_f, n_half; pre_ohm_fn = pre_ohm_fn, post_ohm_fn = post_ohm_fn)
     _sync_amr_levels!(sim)
@@ -264,19 +421,29 @@ function _boris_strang_hybrid_step_impl!(sim, dt_f::Float64, pre_ohm_fn, post_oh
         pl = ms === nothing ? sim.phase : ms.phases[s]
         qm_s = ms === nothing ? nothing : ms.species[s].qm
         for lev in 0:(nlev - 1)
-            boris_rotation_step!(pl[lev + 1], sim.fields, sim.basis_v, grid, 0.5 * dt_f; qm_override = qm_s)
+            boris_rotation_step!(
+                pl[lev + 1], sim.fields, sim.basis_v, grid, 0.5 * dt_f;
+                qm_override = qm_s, use_exb = use_exb, vE_cap = vE_cap, conserve_mass = use_exb,
+            )
         end
     end
 
-    # Zero B temporarily during the spatial + E-only Vlasov RK2 step
+    # Replace E with E_rem = E + vE × B_tot and zero B temporarily during Vlasov RK2
+    nn = sim.fields.n_nodes
     saved_B = [(copy_mf(sim.fields.Bx[l], grid, l - 1), copy_mf(sim.fields.By[l], grid, l - 1), copy_mf(sim.fields.Bz[l], grid, l - 1)) for l in 1:nlev]
+    saved_E = use_exb ? [(copy_mf(sim.fields.Ex[l], grid, l - 1), copy_mf(sim.fields.Ey[l], grid, l - 1), copy_mf(sim.fields.Ez[l], grid, l - 1)) for l in 1:nlev] : nothing
+    if use_exb
+        for l in 1:nlev
+            _apply_E_rem_level!(sim.fields, l, nn, vE_cap)
+        end
+    end
     saved_has_B0 = sim.fields.has_B0
     sim.fields.has_B0 = false
     for l in 1:nlev
         AMReX.set_val!(sim.fields.Bx[l], 0.0); AMReX.set_val!(sim.fields.By[l], 0.0); AMReX.set_val!(sim.fields.Bz[l], 0.0)
     end
 
-    # 2-stage SSP-RK2 on spatial advection + E acceleration
+    # 2-stage SSP-RK2 on spatial advection + E_rem acceleration
     for s in 1:n_sp, lev in 0:(nlev - 1)
         ps = ms === nothing ? sim.phase[lev + 1] : ms.phases[s][lev + 1]
         _copy_patch_f_to_f0!(ps)
@@ -310,22 +477,29 @@ function _boris_strang_hybrid_step_impl!(sim, dt_f::Float64, pre_ohm_fn, post_oh
         end
     end
 
-    # Restore B and apply second Boris half-rotation
-    nn = sim.fields.n_nodes
+    # Restore B and E, and apply second E×B-frame Boris half-rotation
     for l in 1:nlev
         AMReX.copy!(sim.fields.Bx[l], saved_B[l][1], 0, 0, nn, 0)
         AMReX.copy!(sim.fields.By[l], saved_B[l][2], 0, 0, nn, 0)
         AMReX.copy!(sim.fields.Bz[l], saved_B[l][3], 0, 0, nn, 0)
+        if saved_E !== nothing
+            AMReX.copy!(sim.fields.Ex[l], saved_E[l][1], 0, 0, nn, 0)
+            AMReX.copy!(sim.fields.Ey[l], saved_E[l][2], 0, 0, nn, 0)
+            AMReX.copy!(sim.fields.Ez[l], saved_E[l][3], 0, 0, nn, 0)
+        end
     end
     grid.is_gpu && AMReX.sync_julia_stream!()
-    GC.@preserve saved_B nothing
+    GC.@preserve saved_B saved_E nothing
     sim.fields.has_B0 = saved_has_B0
 
     for s in 1:n_sp
         pl = ms === nothing ? sim.phase : ms.phases[s]
         qm_s = ms === nothing ? nothing : ms.species[s].qm
         for lev in 0:(nlev - 1)
-            boris_rotation_step!(pl[lev + 1], sim.fields, sim.basis_v, grid, 0.5 * dt_f; qm_override = qm_s)
+            boris_rotation_step!(
+                pl[lev + 1], sim.fields, sim.basis_v, grid, 0.5 * dt_f;
+                qm_override = qm_s, use_exb = use_exb, vE_cap = vE_cap, conserve_mass = use_exb,
+            )
             sim.use_limiter && apply_limiter!(pl[lev + 1], sim.basis_x, sim.basis_v, grid; mode = sim.limiter_mode)
         end
     end
