@@ -125,3 +125,62 @@ using LingXiaoBoltzX
         end
     end
 end
+
+@testset "2D Tikhonov Hall Regularization in Ohm's Law" begin
+    # Verify 2D Ohm's law uses w_hall = n / (n^2 + n_floor)
+    nf = 0.05
+    sim_t = Simulation(
+        ;
+        dim = 2,
+        N_cells = (4, 4),
+        x_bounds = ((-4.0, 4.0), (-4.0, 4.0)),
+        Nv = (2, 2, 2),
+        v_bounds = ((-1.0, 1.0), (-1.0, 1.0), (-1.0, 1.0)),
+        max_grid_size = 4,
+        periodic = (true, true),
+        P = 2,
+        Pv = 2,
+    )
+    grid, basis, fields = sim_t.grid, sim_t.basis_f64, sim_t.fields
+    AMReX.set_val!(fields.Bx[1], 2.0)
+    AMReX.set_val!(fields.By[1], 1.0)
+    AMReX.set_val!(fields.Bz[1], 0.0)
+    AMReX.set_val!(fields.ux[1], 0.0)
+    AMReX.set_val!(fields.uy[1], 0.0)
+    AMReX.set_val!(fields.uz[1], 0.0)
+
+    geom = AMReX.geometry(grid, 0)
+    plo = AMReX.prob_lo_tuple(geom)
+    dx = AMReX.cell_sizes(geom)
+    AMReX.each_fab(fields.n[1]) do mfi, vbx, n_a
+        by_a = AMReX.array4(fields.By[1], mfi)
+        rx, ry, rz = AMReX.bounds(vbx)
+        for k in rz, j in ry, i in rx, sp in 1:4
+            x, _, _ = LingXiaoBoltzX._spatial_coords_of_node(i, j, k, sp, 2, basis.ξ, plo, dx, Val(2))
+            by_a[i, j, k, sp] = x
+            n_a[i, j, k, sp] = if i == 1 && j == 1
+                0.0
+            elseif i == 1 && j == 2
+                sqrt(nf)
+            else
+                1.0
+            end
+        end
+    end
+    compute_ohm_electric_field!(fields, basis, grid, 0; Te = 0.0, eta = 0.0, n_floor = nf)
+    checked = [false, false, false]
+    AMReX.each_fab(fields.Ey[1]) do mfi, vbx, ey_a
+        n_a = AMReX.array4(fields.n[1], mfi)
+        rx, ry, rz = AMReX.bounds(vbx)
+        for k in rz, j in ry, i in rx, sp in 1:4
+            (i == 1 || i == 2) || continue
+            nv = n_a[i, j, k, sp]
+            w_expected = nv > 0.0 ? nv / (nv * nv + nf) : 0.0
+            @test isapprox(ey_a[i, j, k, sp], 2.0 * w_expected; rtol = 1.0e-10, atol = 1.0e-12)
+            nv == 0.0 && (checked[1] = true)
+            isapprox(nv, sqrt(nf)) && (checked[2] = true)
+            nv == 1.0 && (checked[3] = true)
+        end
+    end
+    @test all(checked)
+end

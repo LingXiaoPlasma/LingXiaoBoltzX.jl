@@ -258,9 +258,11 @@ end
         nf_f::Float64, eta_f::Float64, di_scale::Float64, alpha_e::Float64,
         unx::Float64, uny::Float64, unz::Float64,
         has_B0::Bool, has_grad_pe::Bool,
+        use_tikhonov::Bool = false,
     )
     @inbounds for c in 1:nn, k in rz, j in ry, i in rx
-        inv_n = inv(max(n_arr[i, j, k, c], nf_f))
+        nv = n_arr[i, j, k, c]
+        inv_n = use_tikhonov ? (nv > 0.0 ? nv / (nv * nv + nf_f) : 0.0) : inv(max(nv, nf_f))
         ux = ux_arr[i, j, k, c]; uy = uy_arr[i, j, k, c]; uz = uz_arr[i, j, k, c]
         bx = has_B0 ? (bx_arr[i, j, k, c] + b0x_arr[i, j, k, c]) : bx_arr[i, j, k, c]
         by = has_B0 ? (by_arr[i, j, k, c] + b0y_arr[i, j, k, c]) : by_arr[i, j, k, c]
@@ -379,7 +381,7 @@ function compute_ohm_electric_field!(
             b0x_arr, b0y_arr, b0z_arr, n_arr, ux_arr, uy_arr, uz_arr,
             jx_arr, jy_arr, jz_arr, dpx, dpy, dpz,
             rx, ry, rz, nn, nf_f, eta_f, grid.di_scale, alpha_e, unx, uny, unz,
-            has_B0, has_grad_pe,
+            has_B0, has_grad_pe, ND >= 2,
         )
     end
 
@@ -676,7 +678,14 @@ function compute_faraday_nsub(sim, dt::Real; c_sub::Real = 0.6, min_nsub::Int = 
     umax = Float64(AMReX.parallel_reduce_max_real(umax_loc))
     nmin = Float64(AMReX.parallel_reduce_min_real(nmin_loc))
 
-    inv_n = inv(max(nmin, sim.n_floor))
+    nf = Float64(sim.n_floor)
+    inv_n = if ND == 1
+        inv(max(nmin, nf))
+    else
+        # Upper bound of n / (n^2 + nf) on [max(nmin, 0), Inf) occurs at max(nmin, sqrt(nf)).
+        x_star = max(max(nmin, 0.0), sqrt(nf))
+        x_star / (x_star * x_star + nf)
+    end
     denom_iner = (sim.electron_model === :inertial && sim.electron_mass > 0.0) ? (1.0 + sim.electron_mass * inv_n * k2) : 1.0
     eta_eff = sim.eta + sim.electron_mass * sim.nu_en * inv_n
     omega_B = (grid.di_scale * bmax * inv_n) * (k2 / denom_iner) + eta_eff * k2 + sim.eta_h * k2 * k2 + (umax + grid.ch) * k1

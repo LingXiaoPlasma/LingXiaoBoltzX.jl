@@ -248,6 +248,14 @@ function _compute_boltzx_diagnostics(sim::Simulation{2}, p)
     )
 end
 
+function _enable_ftz_all_threads!()
+    set_zero_subnormals(true)
+    Threads.@threads :static for _ in 1:Threads.nthreads()
+        set_zero_subnormals(true)
+    end
+    return nothing
+end
+
 function run_magnetosphere_vlasov()
     imf_sign = parse(Float64, get(ENV, "IMF_SIGN", "-1.0"))
     beta_i = parse(Float64, get(ENV, "BETA_I", "0.25"))
@@ -269,7 +277,7 @@ function run_magnetosphere_vlasov()
     r_shield_2 = 17.5 * scale
     tanh_width = 1.5 * scale
 
-    dx = parse(Float64, get(ENV, "DX", "1.6"))
+    dx = parse(Float64, get(ENV, "DX", string(2.0 * scale)))
     x_lo = parse(Float64, get(ENV, "X_LO", string(-36.0 * scale)))
     x_hi = parse(Float64, get(ENV, "X_HI", string(44.0 * scale)))
     y_half = parse(Float64, get(ENV, "Y_HALF", string(32.0 * scale)))
@@ -281,15 +289,25 @@ function run_magnetosphere_vlasov()
 
     P = parse(Int, get(ENV, "P", "2"))
     Pv = parse(Int, get(ENV, "PV", "2"))
-    nv_n = parse(Int, get(ENV, "NV", "10"))
-    Nv = (nv_n, nv_n, nv_n)
-    v_bounds = ((-4.0, 8.0), (-6.0, 6.0), (-6.0, 6.0))
+    default_nv = (14, 14, 14)
+    Nv = if haskey(ENV, "NV")
+        n = parse(Int, ENV["NV"])
+        (n, n, n)
+    else
+        (
+            parse(Int, get(ENV, "NVX", string(default_nv[1]))),
+            parse(Int, get(ENV, "NVY", string(default_nv[2]))),
+            parse(Int, get(ENV, "NVZ", string(default_nv[3]))),
+        )
+    end
+    v_bounds = ((-5.25, 7.00), (-5.25, 5.25), (-5.25, 5.25))
     ft_str = uppercase(strip(get(ENV, "FT", "Float32")))
     FT = ft_str == "FLOAT64" ? Float64 : Float32
+    FT === Float32 && _enable_ftz_all_threads!()
     stepper = Symbol(strip(get(ENV, "STEPPER", "boris_strang")))
     field_solver = Symbol(strip(get(ENV, "FIELD_SOLVER", "explicit_rk3")))
     electron_model = Symbol(strip(get(ENV, "ELECTRON_MODEL", "adiabatic")))
-    cfl = parse(Float64, get(ENV, "CFL", "0.35"))
+    cfl = parse(Float64, get(ENV, "CFL", "0.45"))
     n_sub = parse(Int, get(ENV, "N_SUB", "0"))
     eta = parse(Float64, get(ENV, "ETA", "0.005"))
     n_floor = parse(Float64, get(ENV, "N_FLOOR", "0.05"))

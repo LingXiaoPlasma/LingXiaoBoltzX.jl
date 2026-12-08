@@ -136,4 +136,118 @@ using LingXiaoBoltzX
             @test rate > 1.7
         end
     end
+
+    @testset "2D3V Pv=3 ExB-Frame Boris Rotation" begin
+        sim = Simulation(;
+            dim = 2, N_cells = (2, 2), x_bounds = ((-2.0, 2.0), (-2.0, 2.0)),
+            Nv = (8, 8, 8), v_bounds = ((-7.0, 8.0), (-7.0, 7.0), (-7.0, 7.0)),
+            P = 2, Pv = 3, stepper = :boris_strang,
+        )
+        AMReX.set_val!(sim.fields.By[1], -1.0)
+        AMReX.set_val!(sim.fields.Ez[1], 3.5)
+        init_maxwellian!(sim; u_fn = (x, y, z) -> (3.5, 0.0, 0.0), vth = sqrt(0.125))
+        d0 = compute_diagnostics(sim)
+        boris_rotation_step!(
+            sim.phase[1], sim.fields, sim.basis_v, sim.grid, 0.25;
+            use_exb = true, vE_cap = 6.0, conserve_mass = true,
+        )
+        d1 = compute_diagnostics(sim)
+        @test isapprox(d1.mass, d0.mass; rtol = 1.0e-3)
+        @test isapprox(d1.kinetic_energy, d0.kinetic_energy; rtol = 2.0e-2)
+    end
+
+    @testset "QMSL Cubic B-Spline Boris Rotation (Pv = 2)" begin
+        sim = Simulation(;
+            dim = 2, N_cells = (2, 2), x_bounds = ((-1.0, 1.0), (-1.0, 1.0)),
+            Nv = (14, 12, 12), v_bounds = ((-4.50, 6.70), (-4.50, 4.50), (-4.50, 4.50)),
+            P = 2, Pv = 2, FT = Float32, stepper = :boris_strang,
+        )
+        @test_throws ArgumentError boris_rotation_step!(
+            sim.phase[1], sim.fields, sim.basis_v, sim.grid, 0.01;
+            interp = :invalid_interp,
+        )
+
+        function vel_moments_bx(sim_obj)
+            patch = first(values(sim_obj.phase[1].patches))
+            g = sim_obj.grid
+            ξ = sim_obj.basis_v.ξ; w = sim_obj.basis_v.w
+            jac = Float64(g.dv[1] * g.dv[2] * g.dv[3]) * 0.125
+            n = 0.0; px = 0.0; py = 0.0; pz = 0.0; e2 = 0.0
+            c = patch.block_coords
+            for b in 1:patch.n_active
+                c[1, b] == 0 && c[2, b] == 0 || continue
+                ivx, ivy, ivz = Int(c[4, b]), Int(c[5, b]), Int(c[6, b])
+                for δ in 1:2, γ in 1:2, β in 1:2
+                    wt = Float64(w[β] * w[γ] * w[δ]) * jac
+                    fv = Float64(patch.f[β, γ, δ, 1, b])
+                    vx = g.vmin[1] + g.dv[1] * ((ivx - 1) + 0.5 * (Float64(ξ[β]) + 1))
+                    vy = g.vmin[2] + g.dv[2] * ((ivy - 1) + 0.5 * (Float64(ξ[γ]) + 1))
+                    vz = g.vmin[3] + g.dv[3] * ((ivz - 1) + 0.5 * (Float64(ξ[δ]) + 1))
+                    n += wt * fv; px += wt * fv * vx; py += wt * fv * vy; pz += wt * fv * vz
+                    e2 += wt * fv * (vx^2 + vy^2 + vz^2)
+                end
+            end
+            ux, uy, uz = px / n, py / n, pz / n
+            return (n = n, ux = ux, uy = uy, uz = uz, T = (e2 / n - (ux^2 + uy^2 + uz^2)) / 3.0)
+        end
+
+        # 1. B = 0 exact identity
+        init_maxwellian!(sim; u_fn = (x, y, z) -> (3.5, 0.0, 0.0), vth = sqrt(0.125))
+        AMReX.set_val!(sim.fields.Bx[1], 0.0); AMReX.set_val!(sim.fields.By[1], 0.0); AMReX.set_val!(sim.fields.Bz[1], 0.0)
+        f_ref = copy(first(values(sim.phase[1].patches)).f)
+        boris_rotation_step!(
+            sim.phase[1], sim.fields, sim.basis_v, sim.grid, 0.018;
+            conserve_mass = true, interp = :qmsl_bspline,
+        )
+        @test first(values(sim.phase[1].patches)).f == f_ref
+
+        # 2. Uniform solar-wind Maxwellian over transit (240 steps, dt = 0.018)
+        function _set_mf_all!(mf, val::Float64)
+            AMReX.each_fab(mf) do _, _, arr
+                arr .= val
+            end
+        end
+        function run_rot_sw_bx!(interp_mode)
+            init_maxwellian!(sim; u_fn = (x, y, z) -> (3.5, 0.0, 0.0), B_fn = (x, y, z) -> (0.0, -1.0, 0.0), vth = sqrt(0.125))
+            _set_mf_all!(sim.fields.Ez[1], 3.5)
+            m0 = vel_moments_bx(sim)
+            for _ in 1:240
+                boris_rotation_step!(
+                    sim.phase[1], sim.fields, sim.basis_v, sim.grid, 0.018;
+                    use_exb = true, vE_cap = 5.0, conserve_mass = true, interp = interp_mode,
+                )
+            end
+            return m0, vel_moments_bx(sim), minimum(first(values(sim.phase[1].patches)).f)
+        end
+        m0_sw, m_qmsl, fmin_q = run_rot_sw_bx!(:qmsl_bspline)
+        _, m_gll, _ = run_rot_sw_bx!(:gll)
+        @test fmin_q >= 0.0f0
+        @test abs(m_qmsl.n - m0_sw.n) / m0_sw.n < 1.0e-5
+        @test abs(m_qmsl.ux - 3.5) < 0.02
+        @test m_qmsl.T < 1.3 * 0.125
+        @test m_qmsl.T < 0.35 * m_gll.T
+
+        # 3. Off-center gyrating beam over 1 quarter gyroperiod (|B| = 2.5, 35 steps)
+        dt_q = pi / (2 * 2.5 * 35)
+        function run_beam_bx!(interp_mode)
+            init_maxwellian!(sim; u_fn = (x, y, z) -> (1.0, 0.0, 1.5), B_fn = (x, y, z) -> (0.0, -2.5, 0.0), vth = sqrt(0.5))
+            _set_mf_all!(sim.fields.Ex[1], 0.0)
+            _set_mf_all!(sim.fields.Ey[1], 0.0)
+            _set_mf_all!(sim.fields.Ez[1], 2.5)
+            for _ in 1:35
+                boris_rotation_step!(
+                    sim.phase[1], sim.fields, sim.basis_v, sim.grid, dt_q;
+                    use_exb = true, vE_cap = 5.0, conserve_mass = true, interp = interp_mode,
+                )
+            end
+            return vel_moments_bx(sim)
+        end
+        mb_qmsl = run_beam_bx!(:qmsl_bspline)
+        mb_gll = run_beam_bx!(:gll)
+        du_q = (mb_qmsl.ux - 1.0, mb_qmsl.uz)
+        du_g = (mb_gll.ux - 1.0, mb_gll.uz)
+        @test du_q[1] * du_g[1] + du_q[2] * du_g[2] > 0.0
+        @test abs(mb_qmsl.ux - 1.0) > 1.0
+        @test mb_qmsl.T < 0.6 * mb_gll.T
+    end
 end

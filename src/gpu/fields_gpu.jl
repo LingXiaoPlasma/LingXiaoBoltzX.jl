@@ -501,7 +501,7 @@ end
         @Const(dpx_d), @Const(dpy_d), @Const(dpz_d),
         nn::Int, nf_f::Float64, eta_f::Float64, di_scale::Float64, alpha_e::Float64,
         unx::Float64, uny::Float64, unz::Float64,
-        has_B0::Bool, has_grad_pe::Bool,
+        has_B0::Bool, has_grad_pe::Bool, use_tikhonov::Bool,
     )
     i0, j0, k0_fab = @index(Global, NTuple)
     @inbounds begin
@@ -525,7 +525,8 @@ end
                     jx_arr = jx_d.entries[fab].arr; jy_arr = jy_d.entries[fab].arr; jz_arr = jz_d.entries[fab].arr
                     dpx = dpx_d.entries[fab].arr; dpy = dpy_d.entries[fab].arr; dpz = dpz_d.entries[fab].arr
                     for c in 1:nn
-                        inv_n = inv(max(n_arr[i, j, k, c], nf_f))
+                        nv = n_arr[i, j, k, c]
+                        inv_n = use_tikhonov ? (nv > 0.0 ? nv / (nv * nv + nf_f) : 0.0) : inv(max(nv, nf_f))
                         ux = ux_arr[i, j, k, c]; uy = uy_arr[i, j, k, c]; uz = uz_arr[i, j, k, c]
                         bx = has_B0 ? (bx_arr[i, j, k, c] + b0x_arr[i, j, k, c]) : bx_arr[i, j, k, c]
                         by = has_B0 ? (by_arr[i, j, k, c] + b0y_arr[i, j, k, c]) : by_arr[i, j, k, c]
@@ -620,7 +621,7 @@ function _gpu_compute_ohm_electric_field!(
                 _mf_desc(fields.n[L]), _mf_desc(fields.ux[L]), _mf_desc(fields.uy[L]), _mf_desc(fields.uz[L]),
                 _mf_desc(fields.Jx[L]), _mf_desc(fields.Jy[L]), _mf_desc(fields.Jz[L]),
                 _mf_desc(fields.d1[L]), _mf_desc(fields.d2[L]), _mf_desc(fields.d3[L]),
-                nn, nf_f, eta_f, grid.di_scale, alpha_e, unx, uny, unz, has_B0, has_grad_pe;
+                nn, nf_f, eta_f, grid.di_scale, alpha_e, unx, uny, unz, has_B0, has_grad_pe, ND >= 2;
                 ndrange = ndr,
             )
         end

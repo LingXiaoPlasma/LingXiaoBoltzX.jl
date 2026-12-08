@@ -79,7 +79,7 @@ function _conserve_mass_patch_cpu!(
         ns = n_src[sp, il, jl, kl]
         nd = n_dst[sp, il, jl, kl]
         if nd > 1.0e-12 && ns > 1.0e-12
-            scale[sp, il, jl, kl] = FT(clamp(ns / nd, 0.2, 5.0))
+            scale[sp, il, jl, kl] = FT(clamp(ns / nd, 0.85, 1.15))
         end
     end
     Threads.@threads :static for b in 1:n_act
@@ -200,12 +200,267 @@ function _boris_rotate_patch_cpu!(
     return nothing
 end
 
-"""
-    boris_rotation_step!(ps, fields, basis_v, grid, dt)
+@inline function _bspline3_weights(t::FT) where {FT}
+    om = one(FT) - t
+    t2 = t * t
+    t3 = t2 * t
+    inv6 = FT(1 / 6)
+    return (
+        om * om * om * inv6,
+        (FT(3) * t3 - FT(6) * t2 + FT(4)) * inv6,
+        (-FT(3) * t3 + FT(3) * t2 + FT(3) * t + one(FT)) * inv6,
+        t3 * inv6,
+    )
+end
 
-Exact semi-Lagrangian Boris/Rodrigues velocity-space gyro-rotation `f(x, v) <- f(x, R(-dt) v)`
-via 3D tensor-product GLL Lagrange interpolation per spatial node. Eliminates the
-`Ω_ci Δt` velocity-space gyro-CFL constraint.
+@inline function _bspline_prefilter_1d!(v::Vector{FT}, wc::Vector{FT}, n::Int) where {FT}
+    @inbounds begin
+        wc[1] = zero(FT)
+        four = FT(4)
+        six = FT(6)
+        one_ft = one(FT)
+        for i in 2:(n - 1)
+            denom = four - wc[i - 1]
+            wc[i] = one_ft / denom
+            v[i] = (six * v[i] - v[i - 1]) / denom
+        end
+        for i in (n - 1):-1:2
+            v[i] -= wc[i] * v[i + 1]
+        end
+    end
+    return nothing
+end
+
+function _bspline_prefilter_3d!(c::Array{FT, 3}, line::Vector{FT}, wc::Vector{FT}) where {FT}
+    nx, ny, nz = size(c)
+    @inbounds for k in 1:nz, j in 1:ny
+        for i in 1:nx
+            line[i] = c[i, j, k]
+        end
+        _bspline_prefilter_1d!(line, wc, nx)
+        for i in 1:nx
+            c[i, j, k] = line[i]
+        end
+    end
+    @inbounds for k in 1:nz, i in 1:nx
+        for j in 1:ny
+            line[j] = c[i, j, k]
+        end
+        _bspline_prefilter_1d!(line, wc, ny)
+        for j in 1:ny
+            c[i, j, k] = line[j]
+        end
+    end
+    @inbounds for j in 1:ny, i in 1:nx
+        for k in 1:nz
+            line[k] = c[i, j, k]
+        end
+        _bspline_prefilter_1d!(line, wc, nz)
+        for k in 1:nz
+            c[i, j, k] = line[k]
+        end
+    end
+    return nothing
+end
+
+function _boris_rotate_patch_qmsl_pv2_cpu!(
+        f::Array{FT, 5}, f_tmp::Array{FT, 5}, bidx::Array{Int32, 6},
+        bx_a, by_a, bz_a, b0x, b0y, b0z, has_B0::Bool,
+        ex_a, ey_a, ez_a, use_exb::Bool, vE_cap::Float64,
+        vmin::SVector{3, Float64}, dv::SVector{3, Float64}, dv_inv::SVector{3, Float64},
+        qm_dt::Float64, i0::Int, j0::Int, k0::Int,
+        nx::Int, ny::Int, nz::Int, nvx::Int, nvy::Int, nvz::Int, nn::Int,
+        conserve_mass::Bool,
+    ) where {FT}
+    n_cells = nx * ny * nz
+    nxy = nx * ny
+    vmin1, vmin2, vmin3 = vmin[1], vmin[2], vmin[3]
+    dv1, dv2, dv3 = dv[1], dv[2], dv[3]
+    dvi1, dvi2, dvi3 = dv_inv[1], dv_inv[2], dv_inv[3]
+    nvx_f, nvy_f, nvz_f = Float64(nvx), Float64(nvy), Float64(nvz)
+    nmax = max(nvx, nvy, nvz) + 1
+    nt = Threads.maxthreadid()
+
+    orig_t = [zeros(FT, nvx + 1, nvy + 1, nvz + 1, nn) for _ in 1:nt]
+    cnt_t = [zeros(UInt8, nvx + 1, nvy + 1, nvz + 1) for _ in 1:nt]
+    nod_t = [zeros(FT, nvx + 1, nvy + 1, nvz + 1) for _ in 1:nt]
+    out_t = [zeros(FT, nvx + 1, nvy + 1, nvz + 1, nn) for _ in 1:nt]
+    line_t = [zeros(FT, nmax) for _ in 1:nt]
+    wc_t = [zeros(FT, nmax) for _ in 1:nt]
+    nsrc_t = [zeros(Float64, nn) for _ in 1:nt]
+    ndst_t = [zeros(Float64, nn) for _ in 1:nt]
+    skip_t = [falses(nn) for _ in 1:nt]
+
+    @_cpu_batch for cell_idx in 1:n_cells
+        tid = Threads.threadid()
+        orig = orig_t[tid]
+        cnt = cnt_t[tid]
+        nod = nod_t[tid]
+        out = out_t[tid]
+        line = line_t[tid]
+        wc = wc_t[tid]
+        nsrc = nsrc_t[tid]
+        ndst = ndst_t[tid]
+        sk = skip_t[tid]
+
+        kl = ((cell_idx - 1) ÷ nxy) + 1
+        rem_xy = (cell_idx - 1) % nxy
+        jl = (rem_xy ÷ nx) + 1
+        il = (rem_xy % nx) + 1
+        ci = i0 + il - 1
+        cj = j0 + jl - 1
+        ck = k0 + kl - 1
+
+        @inbounds begin
+            fill!(orig, zero(FT))
+            fill!(cnt, UInt8(0))
+            fill!(nsrc, 0.0)
+            fill!(ndst, 0.0)
+
+            for ivz in 1:nvz, ivy in 1:nvy, ivx in 1:nvx
+                b = Int(bidx[ivx, ivy, ivz, il, jl, kl])
+                b == 0 && continue
+                for d in 1:2, c in 1:2, a in 1:2
+                    cnt[ivx + a - 1, ivy + c - 1, ivz + d - 1] += UInt8(1)
+                end
+                for sp in 1:nn
+                    s_loc = 0.0
+                    for d in 1:2, c in 1:2, a in 1:2
+                        fv = f_tmp[a, c, d, sp, b]
+                        s_loc += Float64(fv)
+                        orig[ivx + a - 1, ivy + c - 1, ivz + d - 1, sp] += fv
+                    end
+                    nsrc[sp] += s_loc
+                end
+            end
+
+            for sp in 1:nn
+                B = SVector{3, Float64}(
+                    Float64(bx_a[ci, cj, ck, sp]) + (has_B0 ? Float64(b0x[ci, cj, ck, sp]) : 0.0),
+                    Float64(by_a[ci, cj, ck, sp]) + (has_B0 ? Float64(b0y[ci, cj, ck, sp]) : 0.0),
+                    Float64(bz_a[ci, cj, ck, sp]) + (has_B0 ? Float64(b0z[ci, cj, ck, sp]) : 0.0),
+                )
+                if norm(B) < 1.0e-15
+                    sk[sp] = true
+                    continue
+                end
+                sk[sp] = false
+                vEx = 0.0
+                vEy = 0.0
+                vEz = 0.0
+                if use_exb
+                    E = SVector{3, Float64}(Float64(ex_a[ci, cj, ck, sp]), Float64(ey_a[ci, cj, ck, sp]), Float64(ez_a[ci, cj, ck, sp]))
+                    vE = _exb_drift(E, B, vE_cap)[1]
+                    vEx, vEy, vEz = vE[1], vE[2], vE[3]
+                end
+
+                # Exact Boris back-trace weights matching `rodrigues_rotate(v - vE, B, -qm_dt)`
+                t_vec = (-0.5 * qm_dt) .* B
+                s_vec = (2.0 / (1.0 + dot(t_vec, t_vec))) .* t_vec
+                tx_b, ty_b, tz_b = t_vec[1], t_vec[2], t_vec[3]
+                sx_b, sy_b, sz_b = s_vec[1], s_vec[2], s_vec[3]
+
+                for K in 1:(nvz + 1), J in 1:(nvy + 1), I in 1:(nvx + 1)
+                    mc = cnt[I, J, K]
+                    v = mc > UInt8(0) ? orig[I, J, K, sp] / FT(mc) : zero(FT)
+                    orig[I, J, K, sp] = v
+                    nod[I, J, K] = v
+                end
+                _bspline_prefilter_3d!(nod, line, wc)
+
+                for K in 1:(nvz + 1)
+                    vz_r = vmin3 + dv3 * (K - 1) - vEz
+                    for J in 1:(nvy + 1)
+                        vy_r = vmin2 + dv2 * (J - 1) - vEy
+                        for I in 1:(nvx + 1)
+                            vx_r = vmin1 + dv1 * (I - 1) - vEx
+                            vx_p = vx_r + (vy_r * tz_b - vz_r * ty_b)
+                            vy_p = vy_r + (vz_r * tx_b - vx_r * tz_b)
+                            vz_p = vz_r + (vx_r * ty_b - vy_r * tx_b)
+                            vx_s = vEx + vx_r + (vy_p * sz_b - vz_p * sy_b)
+                            vy_s = vEy + vy_r + (vz_p * sx_b - vx_p * sz_b)
+                            vz_s = vEz + vz_r + (vx_p * sy_b - vy_p * sx_b)
+
+                            fx = (vx_s - vmin1) * dvi1
+                            fy = (vy_s - vmin2) * dvi2
+                            fz = (vz_s - vmin3) * dvi3
+                            if !(0.0 <= fx <= nvx_f && 0.0 <= fy <= nvy_f && 0.0 <= fz <= nvz_f)
+                                out[I, J, K, sp] = zero(FT)
+                                continue
+                            end
+                            ix_s = clamp(floor(Int, fx) + 1, 1, nvx)
+                            iy_s = clamp(floor(Int, fy) + 1, 1, nvy)
+                            iz_s = clamp(floor(Int, fz) + 1, 1, nvz)
+                            wx = _bspline3_weights(FT(fx - (ix_s - 1)))
+                            wy = _bspline3_weights(FT(fy - (iy_s - 1)))
+                            wz = _bspline3_weights(FT(fz - (iz_s - 1)))
+                            val = zero(FT)
+                            for m3 in 1:4
+                                kk = clamp(iz_s + m3 - 2, 1, nvz + 1)
+                                s2 = zero(FT)
+                                for m2 in 1:4
+                                    jj = clamp(iy_s + m2 - 2, 1, nvy + 1)
+                                    s1 = zero(FT)
+                                    for m1 in 1:4
+                                        ii = clamp(ix_s + m1 - 2, 1, nvx + 1)
+                                        s1 += wx[m1] * nod[ii, jj, kk]
+                                    end
+                                    s2 += wy[m2] * s1
+                                end
+                                val += wz[m3] * s2
+                            end
+                            v00 = orig[ix_s, iy_s, iz_s, sp]
+                            lo = v00
+                            hi = v00
+                            for dk in 0:1, dj in 0:1, di in 0:1
+                                v0 = orig[ix_s + di, iy_s + dj, iz_s + dk, sp]
+                                lo = min(lo, v0)
+                                hi = max(hi, v0)
+                            end
+                            out[I, J, K, sp] = clamp(val, lo, hi)
+                        end
+                    end
+                end
+            end
+
+            if conserve_mass
+                for ivz in 1:nvz, ivy in 1:nvy, ivx in 1:nvx
+                    b = Int(bidx[ivx, ivy, ivz, il, jl, kl])
+                    b == 0 && continue
+                    for sp in 1:nn
+                        sk[sp] && continue
+                        s_d = 0.0
+                        for d in 1:2, c in 1:2, a in 1:2
+                            s_d += Float64(out[ivx + a - 1, ivy + c - 1, ivz + d - 1, sp])
+                        end
+                        ndst[sp] += s_d
+                    end
+                end
+            end
+
+            for ivz in 1:nvz, ivy in 1:nvy, ivx in 1:nvx
+                b = Int(bidx[ivx, ivy, ivz, il, jl, kl])
+                b == 0 && continue
+                for sp in 1:nn
+                    sk[sp] && continue
+                    fac = (conserve_mass && ndst[sp] > 1.0e-12 && nsrc[sp] > 1.0e-12) ?
+                        FT(clamp(nsrc[sp] / ndst[sp], 0.85, 1.15)) : one(FT)
+                    for d in 1:2, c in 1:2, a in 1:2
+                        f[a, c, d, sp, b] = out[ivx + a - 1, ivy + c - 1, ivz + d - 1, sp] * fac
+                    end
+                end
+            end
+        end
+    end
+    return nothing
+end
+
+"""
+    boris_rotation_step!(ps, fields, basis_v, grid, dt; qm_override=nothing, use_exb=false, vE_cap=Inf, conserve_mass=false, interp=:auto)
+
+Exact semi-Lagrangian Boris/Rodrigues velocity-space gyro-rotation `f(x, v) <- f(x, R(-dt) v)`.
+Uses quasi-monotone 3D cubic B-spline interpolation (`:qmsl_bspline`) when `Pv == 2` on CPU
+(when `interp === :auto` or `:qmsl_bspline`) and 3D tensor-product GLL Lagrange interpolation otherwise.
 """
 function boris_rotation_step!(
         ps::PhaseSpaceLevel{ND, FT},
@@ -217,7 +472,10 @@ function boris_rotation_step!(
         use_exb::Bool = false,
         vE_cap::Real = Inf,
         conserve_mass::Bool = false,
+        interp::Symbol = :auto,
     ) where {ND, FT, Pv}
+    interp in (:auto, :qmsl_bspline, :gll) ||
+        throw(ArgumentError("Unsupported interp = $(repr(interp)); expected :auto, :qmsl_bspline, or :gll"))
     _is_gpu_ps(ps) && return _gpu_boris_rotation_step!(ps, fields, basis_v, grid, dt; qm_override = qm_override)
     L = ps.lev + 1
     dt_f = Float64(dt)
@@ -232,6 +490,7 @@ function boris_rotation_step!(
     dv = grid.dv
     dv_inv = grid.dv_inv
     vE_cap_f = Float64(vE_cap)
+    use_qmsl = Pv == 2 && interp !== :gll && nvx >= 2 && nvy >= 2 && nvz >= 2
 
     AMReX.each_fab(fields.Bx[L]) do mfi, vbx, bx_a
         gid = Int(AMReX.index(mfi))
@@ -261,18 +520,30 @@ function boris_rotation_step!(
             bidx[Int(coords[4, b]), Int(coords[5, b]), Int(coords[6, b]), il, jl, kl] = Int32(b)
         end
 
-        _boris_rotate_patch_cpu!(
-            f, f_tmp, coords, bidx,
-            bx_a, by_a, bz_a, b0x, b0y, b0z, has_B0,
-            ex_a, ey_a, ez_a, use_exb, vE_cap_f,
-            ξv, vmin, dv, dv_inv,
-            qm_dt, i0, j0, k0,
-            nvx, nvy, nvz, nn, n_act,
-        )
-        conserve_mass && _conserve_mass_patch_cpu!(
-            f, f_tmp, coords, wv,
-            i0, j0, k0, length(rx), length(ry), length(rz), nn, n_act,
-        )
+        if use_qmsl
+            _boris_rotate_patch_qmsl_pv2_cpu!(
+                f, f_tmp, bidx,
+                bx_a, by_a, bz_a, b0x, b0y, b0z, has_B0,
+                ex_a, ey_a, ez_a, use_exb, vE_cap_f,
+                vmin, dv, dv_inv,
+                qm_dt, i0, j0, k0,
+                length(rx), length(ry), length(rz), nvx, nvy, nvz, nn,
+                conserve_mass,
+            )
+        else
+            _boris_rotate_patch_cpu!(
+                f, f_tmp, coords, bidx,
+                bx_a, by_a, bz_a, b0x, b0y, b0z, has_B0,
+                ex_a, ey_a, ez_a, use_exb, vE_cap_f,
+                ξv, vmin, dv, dv_inv,
+                qm_dt, i0, j0, k0,
+                nvx, nvy, nvz, nn, n_act,
+            )
+            conserve_mass && _conserve_mass_patch_cpu!(
+                f, f_tmp, coords, wv,
+                i0, j0, k0, length(rx), length(ry), length(rz), nn, n_act,
+            )
+        end
     end
     return nothing
 end
@@ -399,34 +670,13 @@ function boris_strang_hybrid_step!(
     end
 end
 
-function _boris_strang_hybrid_step_impl!(sim, dt_f::Float64, pre_ohm_fn, post_ohm_fn, pin_phase_fn)
+function _boris_es_advect_rk2!(
+        sim, dt_sub::Float64, vE_cap::Float64, use_exb::Bool, pin_phase_fn, t_start::Float64,
+    )
     grid = sim.grid
     nlev = n_levels(grid)
-    n_sub = sim.n_subcycles > 0 ? sim.n_subcycles : compute_faraday_nsub(sim, dt_f)
-    n_half = max(1, cld(n_sub, 2))
     ms = sim.multispecies
     n_sp = ms === nothing ? 1 : length(ms.species)
-    v_abs_max = max(
-        abs(grid.vmin[1]), abs(grid.vmax[1]),
-        abs(grid.vmin[2]), abs(grid.vmax[2]),
-        abs(grid.vmin[3]), abs(grid.vmax[3]),
-    )
-    vE_cap = 0.75 * v_abs_max
-    use_exb = !grid.is_gpu
-
-    _advance_fields_half!(sim, 0.5 * dt_f, n_half; pre_ohm_fn = pre_ohm_fn, post_ohm_fn = post_ohm_fn)
-    _sync_amr_levels!(sim)
-
-    for s in 1:n_sp
-        pl = ms === nothing ? sim.phase : ms.phases[s]
-        qm_s = ms === nothing ? nothing : ms.species[s].qm
-        for lev in 0:(nlev - 1)
-            boris_rotation_step!(
-                pl[lev + 1], sim.fields, sim.basis_v, grid, 0.5 * dt_f;
-                qm_override = qm_s, use_exb = use_exb, vE_cap = vE_cap, conserve_mass = use_exb,
-            )
-        end
-    end
 
     # Replace E with E_rem = E + vE × B_tot and zero B temporarily during Vlasov RK2
     nn = sim.fields.n_nodes
@@ -448,9 +698,9 @@ function _boris_strang_hybrid_step_impl!(sim, dt_f::Float64, pre_ohm_fn, post_oh
         ps = ms === nothing ? sim.phase[lev + 1] : ms.phases[s][lev + 1]
         _copy_patch_f_to_f0!(ps)
     end
-    for (stage_idx, (cb, cs, cdt)) in enumerate(((0.0, 1.0, dt_f), (0.5, 0.5, 0.5 * dt_f)))
+    for (stage_idx, (cb, cs, cdt)) in enumerate(((0.0, 1.0, dt_sub), (0.5, 0.5, 0.5 * dt_sub)))
         if pin_phase_fn !== nothing
-            pin_phase_fn(stage_idx == 1 ? sim.t : sim.t + dt_f)
+            pin_phase_fn(stage_idx == 1 ? t_start : t_start + dt_sub)
         end
         _exchange_all_vlasov_ghosts!(sim)
         for s in 1:n_sp
@@ -477,7 +727,7 @@ function _boris_strang_hybrid_step_impl!(sim, dt_f::Float64, pre_ohm_fn, post_oh
         end
     end
 
-    # Restore B and E, and apply second E×B-frame Boris half-rotation
+    # Restore B and E
     for l in 1:nlev
         AMReX.copy!(sim.fields.Bx[l], saved_B[l][1], 0, 0, nn, 0)
         AMReX.copy!(sim.fields.By[l], saved_B[l][2], 0, 0, nn, 0)
@@ -491,18 +741,52 @@ function _boris_strang_hybrid_step_impl!(sim, dt_f::Float64, pre_ohm_fn, post_oh
     grid.is_gpu && AMReX.sync_julia_stream!()
     GC.@preserve saved_B saved_E nothing
     sim.fields.has_B0 = saved_has_B0
+    return nothing
+end
+
+function _boris_strang_hybrid_step_impl!(sim, dt_f::Float64, pre_ohm_fn, post_ohm_fn, pin_phase_fn)
+    grid = sim.grid
+    nlev = n_levels(grid)
+    n_sub = sim.n_subcycles > 0 ? sim.n_subcycles : compute_faraday_nsub(sim, dt_f)
+    n_half = max(1, cld(n_sub, 2))
+    ms = sim.multispecies
+    n_sp = ms === nothing ? 1 : length(ms.species)
+    v_abs_max = max(
+        abs(grid.vmin[1]), abs(grid.vmax[1]),
+        abs(grid.vmin[2]), abs(grid.vmax[2]),
+        abs(grid.vmin[3]), abs(grid.vmax[3]),
+    )
+    vE_cap = 0.75 * v_abs_max
+    use_exb = !grid.is_gpu
+
+    _advance_fields_half!(sim, 0.5 * dt_f, n_half; pre_ohm_fn = pre_ohm_fn, post_ohm_fn = post_ohm_fn)
+    _sync_amr_levels!(sim)
+
+    # First Strang half-step: spatial advection + E_rem acceleration (dt/2)
+    _boris_es_advect_rk2!(sim, 0.5 * dt_f, vE_cap, use_exb, pin_phase_fn, sim.t)
+
+    # Center moments and Ohm E at t + dt/2, then apply single full-step E×B-frame Boris rotation (dt)
+    _recompute_all_moments!(sim)
+    _refresh_ohm!(sim; pre_ohm_fn = pre_ohm_fn, post_ohm_fn = post_ohm_fn)
+    nlev > 1 && _sync_amr_em_fields!(sim)
 
     for s in 1:n_sp
         pl = ms === nothing ? sim.phase : ms.phases[s]
         qm_s = ms === nothing ? nothing : ms.species[s].qm
         for lev in 0:(nlev - 1)
             boris_rotation_step!(
-                pl[lev + 1], sim.fields, sim.basis_v, grid, 0.5 * dt_f;
+                pl[lev + 1], sim.fields, sim.basis_v, grid, dt_f;
                 qm_override = qm_s, use_exb = use_exb, vE_cap = vE_cap, conserve_mass = use_exb,
             )
             sim.use_limiter && apply_limiter!(pl[lev + 1], sim.basis_x, sim.basis_v, grid; mode = sim.limiter_mode)
         end
     end
+
+    # Refresh moments and Ohm E after Boris rotation for second Adv+ES half-step (dt/2)
+    _recompute_all_moments!(sim)
+    _refresh_ohm!(sim; pre_ohm_fn = pre_ohm_fn, post_ohm_fn = post_ohm_fn)
+    nlev > 1 && _sync_amr_em_fields!(sim)
+    _boris_es_advect_rk2!(sim, 0.5 * dt_f, vE_cap, use_exb, pin_phase_fn, sim.t + 0.5 * dt_f)
 
     _apply_boundary_hooks_after_vlasov!(sim, dt_f)
     _recompute_all_moments!(sim)
