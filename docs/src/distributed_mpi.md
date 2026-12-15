@@ -34,7 +34,7 @@ Every MPI rank allocates `PhasePatch` buffers **only** for the AMReX FABs owned 
 
 ## 3. Running with MPI
 
-Launch any `LingXiaoBoltzX.jl` script with `mpiexec` (using the MPI library linked by `AMReX_jll`):
+Launch any `LingXiaoBoltzX.jl` script with `mpiexec` (using the MPI library linked by `jlamrex_jll` / `MPIPreferences`):
 
 ```bash
 mpiexec -n 2 julia --project=LingXiaoBoltzX.jl test/test_mpi_parity.jl

@@ -1,6 +1,6 @@
 # LingXiaoBoltzX.jl
 
-AMReX-backed **1D3V / 2D3V / 3D3V** nodal Gauss–Lobatto–Legendre (GLL) Discontinuous Galerkin (DG) hybrid-Vlasov solver built on [`AMReX.jl`](../AMReX.jl).
+AMReX-backed **1D3V / 2D3V / 3D3V** nodal Gauss–Lobatto–Legendre (GLL) Discontinuous Galerkin (DG) hybrid-Vlasov solver built on [`AMReX.jl`](https://github.com/henry2004y/AMReX.jl).
 
 ## Key Features
 
@@ -18,15 +18,16 @@ julia --project=LingXiaoBoltzX.jl -e 'using Pkg; Pkg.test()'
 # 2-rank MPI parity suite
 julia --project=LingXiaoBoltzX.jl -e '
 using AMReX
-run(`$(AMReX.AMReX_jll.MPICH_jll.mpiexec()) -n 2 $(Base.julia_cmd()) --project=LingXiaoBoltzX.jl LingXiaoBoltzX.jl/test/test_mpi_parity.jl`)
+mpi = getfield(AMReX.jlamrex_jll, Symbol(AMReX.jlamrex_jll.MPIPreferences.binary))
+run(`$(mpi.mpiexec()) -n 2 env -u LD_LIBRARY_PATH $(Base.julia_cmd()) --project=LingXiaoBoltzX.jl LingXiaoBoltzX.jl/test/test_mpi_parity.jl`)
 '
 ```
 
 ## NVIDIA CUDA GPU Support
 
-`LingXiaoBoltzX.jl` keeps its package dependencies CPU-only (`CUDA.jl` is not a direct dependency). To run on an NVIDIA GPU:
+`LingXiaoBoltzX.jl` keeps its package dependencies CPU-only (`CUDA.jl` is not a direct dependency). `AMReX.jl` automatically uses the prebuilt CUDA 13.2 `jlamrex_jll` binary on supported Linux NVIDIA GPUs, or a custom local `libjlamrex` shared library via `AMReX.set_jlamrex_lib!`:
 
-1. Create a user environment with `LingXiaoBoltzX`, `AMReX`, `CUDA`, `KernelAbstractions`, and dependencies, and point `AMReX.jl` to a CUDA-enabled AMReX build via `AMReX.set_amrex_prefix!` (stored only in that user environment's `LocalPreferences.toml`).
+1. Create a user environment with `LingXiaoBoltzX`, `AMReX`, `CUDA`, `KernelAbstractions`, and dependencies (and optionally point `AMReX.jl` to a custom local `libjlamrex` via `AMReX.set_jlamrex_lib!`, stored only in that user environment's `LocalPreferences.toml`).
 2. Initialize AMReX with an explicit GPU arena size so device VRAM is shared cleanly between AMReX and `CUDA.jl`:
 
 ```julia

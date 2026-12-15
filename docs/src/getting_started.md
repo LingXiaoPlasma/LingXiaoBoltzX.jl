@@ -6,11 +6,10 @@ This guide covers installing `LingXiaoBoltzX.jl` alongside `AMReX.jl`, managing 
 
 ## Installation
 
-`LingXiaoBoltzX.jl` depends on `AMReX.jl` (which wraps the `AMReX_jll` C++ library via `CxxWrap.jl`). In a local workspace containing both `AMReX.jl` and `LingXiaoBoltzX.jl`:
+`LingXiaoBoltzX.jl` depends on `AMReX.jl` (registered in `General`, wrapping the `jlamrex_jll` C++ library via `CxxWrap.jl`). In a local checkout:
 
 ```julia
 using Pkg
-Pkg.develop(path = "/path/to/AMReX.jl")
 Pkg.develop(path = "/path/to/LingXiaoBoltzX.jl")
 ```
 

@@ -33,9 +33,9 @@ Measured fresh-session Time-To-First-Execution (TTFX) on Julia 1.13.3 (1D3V `P=4
 
 ## 3. Threading, OpenMP (`OMP_NUM_THREADS`) & MPI Setup
 
-Because `AMReX_jll` is built with OpenMP (`libgomp`) while Julia kernels parallelize with `Polyester.@batch` (`@_cpu_batch`), both runtimes compete for CPU cores unless OpenMP is pinned to a single thread:
+Because `jlamrex_jll` (`AMReX_jll`) is built with OpenMP (`libgomp`) while Julia kernels parallelize with `Polyester.@batch` (`@_cpu_batch`), both runtimes compete for CPU cores unless OpenMP is pinned to a single thread:
 
-- **OpenMP oversubscription pitfall (`OMP_NUM_THREADS`)**: When `OMP_NUM_THREADS` is unset, `libgomp` initializes at `AMReX_jll` `dlopen` time (`using AMReX`) using all logical CPUs on the host. In mixed Julia + AMReX runs, leaving OpenMP unpinned caused a **50–70× slowdown** in `Field Subcycle` (`328–515 ms/call` vs `49–235 µs/call` on 1 thread). Because `libgomp` reads the environment before user code executes, calling `ENV["OMP_NUM_THREADS"] = "1"` *after* `AMReX` loads has no effect on its own.
+- **OpenMP oversubscription pitfall (`OMP_NUM_THREADS`)**: When `OMP_NUM_THREADS` is unset, `libgomp` initializes at `jlamrex_jll` / `AMReX_jll` `dlopen` time (`using AMReX`) using all logical CPUs on the host. In mixed Julia + AMReX runs, leaving OpenMP unpinned caused a **50–70× slowdown** in `Field Subcycle` (`328–515 ms/call` vs `49–235 µs/call` on 1 thread). Because `libgomp` reads the environment before user code executes, calling `ENV["OMP_NUM_THREADS"] = "1"` *after* `AMReX` loads has no effect on its own.
 - **Built-in safeguard + recommended shell launch**: `LingXiaoBoltzX.__init__()` sets `ENV["OMP_NUM_THREADS"] = "1"` and calls `omp_set_num_threads(1)` via `Libdl` on loaded `libgomp`/`libomp` when `OMP_NUM_THREADS` is unset. Nevertheless, export both `OMP_NUM_THREADS=1` and `OPENBLAS_NUM_THREADS=1` in the shell (especially if `AMReX` is loaded before `LingXiaoBoltzX` or under MPI launchers).
 - **Explicit Julia thread budget (single-rank and MPI)**: Pass `-t <N>` explicitly rather than relying on `--threads=auto` on high-vCPU or multi-rank runs, obeying `N_ranks × N_julia_threads <= physical_cores`:
   ```bash
