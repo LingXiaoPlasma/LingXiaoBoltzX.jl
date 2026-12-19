@@ -2,10 +2,6 @@
 # Per-Patch Contiguous Phase-Space Storage & AMReX Face-Trace Halo Exchange
 # ==============================================================================
 
-@inline _is_gpu_backend(::KernelAbstractions.CPU)::Bool = false
-@inline _is_gpu_backend(::KernelAbstractions.Backend)::Bool = true
-@inline _is_gpu_backend(::Any)::Bool = false
-
 """
     PhasePatch{ND, FT, B, A5, A6, M32, VI}
 
@@ -23,7 +19,7 @@ by `exchange_vlasov_ghosts!` via AMReX `fill_boundary!`.
 mutable struct PhasePatch{
         ND,
         FT <: AbstractFloat,
-        B <: KernelAbstractions.Backend,
+        B,
         A5 <: AbstractArray{FT, 5},
         A6 <: AbstractArray{FT, 6},
         M32 <: AbstractMatrix{Int32},
@@ -80,14 +76,23 @@ function PhasePatch{ND, FT}(
         cell_offsets::Vector{Int},
         cell_blocks::Vector{Int},
     ) where {ND, FT <: AbstractFloat}
-    return PhasePatch{ND, FT, KernelAbstractions.CPU, Array{FT, 5}, Array{FT, 6}, Matrix{Int32}, Vector{Int}}(
+    return PhasePatch{ND, FT, HostBackend, Array{FT, 5}, Array{FT, 6}, Matrix{Int32}, Vector{Int}}(
         gid, rx, ry, rz, P, Pv, Nv, sparse, n_active, max_blocks, growth_factor,
         f, f0, rhs, block_coords, neighbors, f_bc, boundary_blocks, cell_offsets, cell_blocks,
-        KernelAbstractions.CPU(),
+        HostBackend(),
     )
 end
 
 @inline _is_gpu_patch(p::PhasePatch)::Bool = _is_gpu_backend(p.backend)
+@inline _is_gpu_patch_type(::Type{<:PhasePatch{ND, FT, HostBackend}}) where {ND, FT} = false
+@inline _is_gpu_patch_type(::Type) = nothing
+
+@inline function _is_gpu_ps(ps)
+    t = _is_gpu_patch_type(typeof(ps).parameters[3])
+    t === false && return false
+    t === true && return !isempty(ps.patch_list)
+    return !isempty(ps.patch_list) && _is_gpu_patch(ps.patch_list[1])
+end
 
 @inline function _v_linear(ivx::Integer, ivy::Integer, ivz::Integer, Nv::NTuple{3, Int})::Int
     return Int(ivx) + Nv[1] * ((Int(ivy) - 1) + Nv[2] * (Int(ivz) - 1))
@@ -174,7 +179,7 @@ function rebuild_csr!(patch::PhasePatch)
     coords_h = patch.n_active > 0 ? Array(@view(patch.block_coords[:, 1:patch.n_active])) : zeros(Int32, 6, 0)
     _rebuild_csr_host!(offsets_h, blocks_h, coords_h, patch.rx, patch.ry, patch.rz, patch.n_active)
     copyto!(patch.cell_offsets, offsets_h)
-    patch.cell_blocks = Adapt.adapt(patch.backend, blocks_h)
+    patch.cell_blocks = _ka_adapt(patch.backend, blocks_h)
     return nothing
 end
 
@@ -203,10 +208,10 @@ function ensure_patch_capacity!(
     b = patch.backend
     is_gpu = _is_gpu_patch(patch)
 
-    f_new = is_gpu ? KernelAbstractions.zeros(b, FT, Pv, Pv, Pv, n_sp_nodes, new_cap) : zeros(FT, Pv, Pv, Pv, n_sp_nodes, new_cap)
-    f0_new = is_gpu ? KernelAbstractions.zeros(b, FT, Pv, Pv, Pv, n_sp_nodes, new_cap) : zeros(FT, Pv, Pv, Pv, n_sp_nodes, new_cap)
-    c_new = is_gpu ? KernelAbstractions.zeros(b, Int32, 6, new_cap) : zeros(Int32, 6, new_cap)
-    nbrs_new = is_gpu ? KernelAbstractions.zeros(b, Int32, 2 * (ND + 3), new_cap) : zeros(Int32, 2 * (ND + 3), new_cap)
+    f_new = is_gpu ? _ka_zeros(b, FT, Pv, Pv, Pv, n_sp_nodes, new_cap) : zeros(FT, Pv, Pv, Pv, n_sp_nodes, new_cap)
+    f0_new = is_gpu ? _ka_zeros(b, FT, Pv, Pv, Pv, n_sp_nodes, new_cap) : zeros(FT, Pv, Pv, Pv, n_sp_nodes, new_cap)
+    c_new = is_gpu ? _ka_zeros(b, Int32, 6, new_cap) : zeros(Int32, 6, new_cap)
+    nbrs_new = is_gpu ? _ka_zeros(b, Int32, 2 * (ND + 3), new_cap) : zeros(Int32, 2 * (ND + 3), new_cap)
 
     if n_act > 0
         copyto!(@view(f_new[:, :, :, :, 1:n_act]), @view(patch.f[:, :, :, :, 1:n_act]))
@@ -215,7 +220,7 @@ function ensure_patch_capacity!(
         copyto!(@view(nbrs_new[:, 1:n_act]), @view(patch.neighbors[:, 1:n_act]))
     end
     if !isempty(patch.rhs)
-        rhs_new = is_gpu ? KernelAbstractions.zeros(b, FT, Pv, Pv, Pv, n_sp_nodes, new_cap) : zeros(FT, Pv, Pv, Pv, n_sp_nodes, new_cap)
+        rhs_new = is_gpu ? _ka_zeros(b, FT, Pv, Pv, Pv, n_sp_nodes, new_cap) : zeros(FT, Pv, Pv, Pv, n_sp_nodes, new_cap)
         n_act > 0 && copyto!(@view(rhs_new[:, :, :, :, 1:n_act]), @view(patch.rhs[:, :, :, :, 1:n_act]))
         patch.rhs = rhs_new
     end
@@ -336,25 +341,25 @@ function _build_patch_neighbors!(
         patch.rx, patch.ry, patch.rz, patch.Nv, n_act, periodic_v,
     )
     if n_act > 0
-        copyto!(@view(patch.neighbors[:, 1:n_act]), Adapt.adapt(b, nbrs_h))
+        copyto!(@view(patch.neighbors[:, 1:n_act]), _ka_adapt(b, nbrs_h))
     end
     for d in 1:(2 * ND)
-        patch.boundary_blocks[d] = Adapt.adapt(b, bblocks_h[d])
+        patch.boundary_blocks[d] = _ka_adapt(b, bblocks_h[d])
     end
     offsets_h = Vector{Int}(undef, n_cells + 1)
     blocks_h = Int[]
     _rebuild_csr_host!(offsets_h, blocks_h, coords_h, patch.rx, patch.ry, patch.rz, n_act)
     copyto!(patch.cell_offsets, offsets_h)
-    patch.cell_blocks = Adapt.adapt(b, blocks_h)
+    patch.cell_blocks = _ka_adapt(b, blocks_h)
     return nothing
 end
 
-function _allocate_f_bc(::Type{FT}, ::Val{ND}, P::Int, Pv::Int, rx, ry, rz, Nv::NTuple{3, Int}; backend::KernelAbstractions.Backend = KernelAbstractions.CPU()) where {ND, FT}
+function _allocate_f_bc(::Type{FT}, ::Val{ND}, P::Int, Pv::Int, rx, ry, rz, Nv::NTuple{3, Int}; backend = HostBackend()) where {ND, FT}
     nf = P^(ND - 1)
     nv_tot = Nv[1] * Nv[2] * Nv[3]
     nx, ny, nz = length(rx), length(ry), length(rz)
     is_gpu = _is_gpu_backend(backend)
-    mk(a, b, c, d, e, f) = is_gpu ? KernelAbstractions.zeros(backend, FT, a, b, c, d, e, f) : zeros(FT, a, b, c, d, e, f)
+    mk(a, b, c, d, e, f) = is_gpu ? _ka_zeros(backend, FT, a, b, c, d, e, f) : zeros(FT, a, b, c, d, e, f)
     f1 = mk(Pv, Pv, Pv, nf, ny * nz, nv_tot)
     f2 = mk(Pv, Pv, Pv, nf, ny * nz, nv_tot)
     bufs = typeof(f1)[f1, f2]
@@ -378,8 +383,8 @@ function create_phase_patch(
         max_blocks::Int = 0,
         low_storage::Bool = false,
         sparse_growth_factor::Real = 1.5,
-        backend::B = KernelAbstractions.CPU(),
-    ) where {ND, FT <: AbstractFloat, B <: KernelAbstractions.Backend}
+        backend::B = HostBackend(),
+    ) where {ND, FT <: AbstractFloat, B}
     gf = Float64(sparse_growth_factor)
     gf > 1.0 || throw(ArgumentError("sparse_growth_factor must be > 1.0, got $sparse_growth_factor"))
     rx, ry, rz = AMReX.bounds(vbx)
@@ -391,11 +396,11 @@ function create_phase_patch(
     is_gpu = _is_gpu_backend(backend)
 
     n_sp_nodes = P^ND
-    f = is_gpu ? KernelAbstractions.zeros(backend, FT, Pv, Pv, Pv, n_sp_nodes, cap) : zeros(FT, Pv, Pv, Pv, n_sp_nodes, cap)
-    f0 = is_gpu ? KernelAbstractions.zeros(backend, FT, Pv, Pv, Pv, n_sp_nodes, cap) : zeros(FT, Pv, Pv, Pv, n_sp_nodes, cap)
+    f = is_gpu ? _ka_zeros(backend, FT, Pv, Pv, Pv, n_sp_nodes, cap) : zeros(FT, Pv, Pv, Pv, n_sp_nodes, cap)
+    f0 = is_gpu ? _ka_zeros(backend, FT, Pv, Pv, Pv, n_sp_nodes, cap) : zeros(FT, Pv, Pv, Pv, n_sp_nodes, cap)
     rhs = low_storage ?
-        (is_gpu ? KernelAbstractions.zeros(backend, FT, 0, 0, 0, 0, 0) : zeros(FT, 0, 0, 0, 0, 0)) :
-        (is_gpu ? KernelAbstractions.zeros(backend, FT, Pv, Pv, Pv, n_sp_nodes, cap) : zeros(FT, Pv, Pv, Pv, n_sp_nodes, cap))
+        (is_gpu ? _ka_zeros(backend, FT, 0, 0, 0, 0, 0) : zeros(FT, 0, 0, 0, 0, 0)) :
+        (is_gpu ? _ka_zeros(backend, FT, Pv, Pv, Pv, n_sp_nodes, cap) : zeros(FT, Pv, Pv, Pv, n_sp_nodes, cap))
     coords_h = zeros(Int32, 6, cap)
     f_bc = _allocate_f_bc(FT, Val(ND), P, Pv, rx, ry, rz, grid.Nv; backend = backend)
 
@@ -413,12 +418,12 @@ function create_phase_patch(
         end
     end
 
-    coords = is_gpu ? Adapt.adapt(backend, coords_h) : coords_h
-    nbrs = is_gpu ? KernelAbstractions.zeros(backend, Int32, 2 * (ND + 3), cap) : zeros(Int32, 2 * (ND + 3), cap)
-    b0 = is_gpu ? Adapt.adapt(backend, Int[]) : Int[]
-    bblocks = typeof(b0)[is_gpu ? Adapt.adapt(backend, Int[]) : Int[] for _ in 1:(2 * ND)]
+    coords = is_gpu ? _ka_adapt(backend, coords_h) : coords_h
+    nbrs = is_gpu ? _ka_zeros(backend, Int32, 2 * (ND + 3), cap) : zeros(Int32, 2 * (ND + 3), cap)
+    b0 = is_gpu ? _ka_adapt(backend, Int[]) : Int[]
+    bblocks = typeof(b0)[is_gpu ? _ka_adapt(backend, Int[]) : Int[] for _ in 1:(2 * ND)]
     offsets_h = ones(Int, nx * ny * nz + 1)
-    cell_offsets = is_gpu ? Adapt.adapt(backend, offsets_h) : offsets_h
+    cell_offsets = is_gpu ? _ka_adapt(backend, offsets_h) : offsets_h
     cell_blocks = b0
 
     patch = PhasePatch{ND, FT, B, typeof(f), typeof(f_bc[1]), typeof(coords), typeof(cell_offsets)}(
@@ -605,7 +610,7 @@ function PhaseSpaceLevel(
         sparse_growth_factor::Real = 1.5,
         low_storage::Bool = false,
         chunk_v::Int = 8,
-        backend::KernelAbstractions.Backend = KernelAbstractions.CPU(),
+        backend = HostBackend(),
     ) where {ND, FT <: AbstractFloat}
     ba = AMReX.box_array(grid, lev)
     dm = AMReX.dist_map(grid, lev)

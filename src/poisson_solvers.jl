@@ -257,7 +257,7 @@ function solve_poisson!(
     end
 
     op = _MatrixFreeOp(n_dof, matvec!)
-    sol, _ = Krylov.gmres(op, rhs_v; rtol = rtol, atol = 1.0e-14, itmax = 400)
+    sol, _ = _krylov_gmres(op, rhs_v; rtol = rtol, atol = 1.0e-14, itmax = 400)
     sol .-= sum(sol) / max(1, n_dof)
     _vec_to_mf!(fields.Phi[L], sol, nn)
 
@@ -414,7 +414,7 @@ function solve_quasineutral!(
     end
 
     op = _MatrixFreeOp(n_dof, matvec!)
-    sol, _ = Krylov.gmres(op, rhs_v; rtol = rtol, atol = 1.0e-14, itmax = 400)
+    sol, _ = _krylov_gmres(op, rhs_v; rtol = rtol, atol = 1.0e-14, itmax = 400)
     sol .-= sum(sol) / max(1, n_dof)
     _vec_to_mf!(fields.Phi[L], sol, nn)
 

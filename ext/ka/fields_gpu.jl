@@ -1082,7 +1082,7 @@ function _gpu_solve_fields_implicit_midpoint!(
                 return y
             end
             op = _MatrixFreeOp(n_tot, jac_mv!)
-            dB, _ = Krylov.gmres(op, res; rtol = rtol, atol = 1.0e-14, itmax = 100)
+            dB, _ = _krylov_gmres(op, res; rtol = rtol, atol = 1.0e-14, itmax = 100)
             B_mid .+= dB
         end
         if stage_flux_fn !== nothing
@@ -1997,7 +1997,7 @@ function _gpu_apply_inertial_screening!(
             return y
         end
         op = _MatrixFreeOp(n_dof, matvec!)
-        sol, _ = Krylov.gmres(op, rhs_v; rtol = rtol, atol = 1.0e-14, itmax = 200)
+        sol, _ = _krylov_gmres(op, rhs_v; rtol = rtol, atol = 1.0e-14, itmax = 200)
         _gpu_vec_to_mf!(E_mf, sol, nn, backend)
         AMReX.sync_julia_stream!()
     end
@@ -2619,7 +2619,7 @@ function _gpu_solve_poisson_dg_krylov!(
             return y
         end
         op = _MatrixFreeOp(n_dof, matvec!)
-        sol, _ = Krylov.gmres(op, rhs_v; rtol = rtol, atol = 1.0e-14, itmax = 400)
+        sol, _ = _krylov_gmres(op, rhs_v; rtol = rtol, atol = 1.0e-14, itmax = 400)
         sol .-= sum(sol) / max(1, n_dof)
         _gpu_vec_to_mf!(fields.Phi[L], sol, nn, b)
 
@@ -2825,7 +2825,7 @@ function _gpu_solve_quasineutral!(
         end
 
         op = _MatrixFreeOp(n_dof, matvec!)
-        sol, _ = Krylov.gmres(op, rhs_v; rtol = rtol, atol = 1.0e-14, itmax = 400)
+        sol, _ = _krylov_gmres(op, rhs_v; rtol = rtol, atol = 1.0e-14, itmax = 400)
         sol .-= sum(sol) / max(1, n_dof)
         _gpu_vec_to_mf!(fields.Phi[L], sol, nn, b)
 

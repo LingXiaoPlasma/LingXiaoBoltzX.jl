@@ -130,10 +130,6 @@ end
             _ = obstacle_distance(obs, 1.5, 0.5, 0.0)
             _ = obstacle_normal(obs, 1.5, 0.5, 0.0)
         end
-        exo = exosphere_profile()
-        _ = exo(2.0)
-        _ = exo(2.0, 0.5)
-        _ = exo(2.0, 0.5, 0.0)
 
         # Signature-only precompilation for AMReX-backed high-level drivers
         # (compiles Julia methods & closures without calling AMReX.amrex_init)
@@ -143,9 +139,9 @@ end
             Mx = SMatrix{P, P, Float64, P * P}
             Mv = SMatrix{Pv, Pv, Float64, Pv * Pv}
             GridT = DGGrid{ND, false}
-            PP = PhasePatch{ND, Float64, KernelAbstractions.CPU, Array{Float64, 5}, Array{Float64, 6}, Matrix{Int32}, Vector{Int}}
+            PP = PhasePatch{ND, Float64, HostBackend, Array{Float64, 5}, Array{Float64, 6}, Matrix{Int32}, Vector{Int}}
             PS = PhaseSpaceLevel{ND, Float64, PP, Nothing}
-            SimT = Simulation{ND, Float64, P, Pv, Mx, Mv, Mx, NormalizedUnits, Nothing, Nothing, Nothing, Nothing, Nothing, Nothing, Nothing, KernelAbstractions.CPU, PS, false, DefaultMode}
+            SimT = Simulation{ND, Float64, P, Pv, Mx, Mv, Mx, NormalizedUnits, Nothing, Nothing, Nothing, Nothing, Nothing, Nothing, Nothing, HostBackend, PS, false, DefaultMode}
             precompile(DGGrid{ND}, (NTuple{ND, Int}, NTuple{ND, Tuple{Float64, Float64}}, NTuple{3, Int}, NTuple{3, Tuple{Float64, Float64}}))
             precompile(DGHybridFields, (GridT,))
             precompile(PhaseSpaceLevel, (Type{Float64}, GridT, Int))
@@ -206,12 +202,12 @@ end
         end
         M4 = SMatrix{4, 4, Float64, 16}
         M3 = SMatrix{3, 3, Float64, 9}
-        PP1 = PhasePatch{1, Float64, KernelAbstractions.CPU, Array{Float64, 5}, Array{Float64, 6}, Matrix{Int32}, Vector{Int}}
-        PP2 = PhasePatch{2, Float64, KernelAbstractions.CPU, Array{Float64, 5}, Array{Float64, 6}, Matrix{Int32}, Vector{Int}}
-        PP3 = PhasePatch{3, Float64, KernelAbstractions.CPU, Array{Float64, 5}, Array{Float64, 6}, Matrix{Int32}, Vector{Int}}
-        precompile(init_alfven_wave_1d!, (Simulation{1, Float64, 4, 4, M4, M4, M4, NormalizedUnits, Nothing, Nothing, Nothing, Nothing, Nothing, Nothing, Nothing, KernelAbstractions.CPU, PhaseSpaceLevel{1, Float64, PP1, Nothing}, false, DefaultMode},))
-        precompile(init_alfven_wave_2d!, (Simulation{2, Float64, 4, 4, M4, M4, M4, NormalizedUnits, Nothing, Nothing, Nothing, Nothing, Nothing, Nothing, Nothing, KernelAbstractions.CPU, PhaseSpaceLevel{2, Float64, PP2, Nothing}, false, DefaultMode},))
-        precompile(init_alfven_wave_2d!, (Simulation{2, Float64, 3, 3, M3, M3, M3, NormalizedUnits, Nothing, Nothing, Nothing, Nothing, Nothing, Nothing, Nothing, KernelAbstractions.CPU, PhaseSpaceLevel{2, Float64, PP2, Nothing}, false, DefaultMode},))
-        precompile(init_alfven_wave_3d!, (Simulation{3, Float64, 4, 4, M4, M4, M4, NormalizedUnits, Nothing, Nothing, Nothing, Nothing, Nothing, Nothing, Nothing, KernelAbstractions.CPU, PhaseSpaceLevel{3, Float64, PP3, Nothing}, false, DefaultMode},))
+        PP1 = PhasePatch{1, Float64, HostBackend, Array{Float64, 5}, Array{Float64, 6}, Matrix{Int32}, Vector{Int}}
+        PP2 = PhasePatch{2, Float64, HostBackend, Array{Float64, 5}, Array{Float64, 6}, Matrix{Int32}, Vector{Int}}
+        PP3 = PhasePatch{3, Float64, HostBackend, Array{Float64, 5}, Array{Float64, 6}, Matrix{Int32}, Vector{Int}}
+        precompile(init_alfven_wave_1d!, (Simulation{1, Float64, 4, 4, M4, M4, M4, NormalizedUnits, Nothing, Nothing, Nothing, Nothing, Nothing, Nothing, Nothing, HostBackend, PhaseSpaceLevel{1, Float64, PP1, Nothing}, false, DefaultMode},))
+        precompile(init_alfven_wave_2d!, (Simulation{2, Float64, 4, 4, M4, M4, M4, NormalizedUnits, Nothing, Nothing, Nothing, Nothing, Nothing, Nothing, Nothing, HostBackend, PhaseSpaceLevel{2, Float64, PP2, Nothing}, false, DefaultMode},))
+        precompile(init_alfven_wave_2d!, (Simulation{2, Float64, 3, 3, M3, M3, M3, NormalizedUnits, Nothing, Nothing, Nothing, Nothing, Nothing, Nothing, Nothing, HostBackend, PhaseSpaceLevel{2, Float64, PP2, Nothing}, false, DefaultMode},))
+        precompile(init_alfven_wave_3d!, (Simulation{3, Float64, 4, 4, M4, M4, M4, NormalizedUnits, Nothing, Nothing, Nothing, Nothing, Nothing, Nothing, Nothing, HostBackend, PhaseSpaceLevel{3, Float64, PP3, Nothing}, false, DefaultMode},))
     end
 end

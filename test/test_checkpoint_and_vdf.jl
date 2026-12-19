@@ -1,5 +1,6 @@
 using Test
 using AMReX
+using Adapt
 using KernelAbstractions
 using LingXiaoBoltzX
 

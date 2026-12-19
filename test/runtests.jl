@@ -1,5 +1,15 @@
 using Test
 using AMReX
+using Exosphere
+using IonosphereElectrodynamics: IonosphereElectrodynamics,
+    AbstractConductanceModel, AuroralConductance, CustomConductance,
+    IonosphereConfig, IonosphereSolver, MoenBrekkeEUVConductance,
+    SolarEUVConductance, UniformConductance, cross_polar_cap_potential,
+    dipole_B0, eval_ionosphere_E, eval_ionosphere_u_exb,
+    ionosphere_field_view, reset_ionosphere!, solve_ionosphere!
+using JLD2
+using Krylov
+using WriteVTK
 using LingXiaoBoltzX
 using LingXiaoTest
 

@@ -938,7 +938,7 @@ function apply_inertial_screening!(
     end
 
     op = _MatrixFreeOp(n_dof, matvec!)
-    sol, _ = Krylov.gmres(op, rhs_v; rtol = rtol, atol = 1.0e-14, itmax = 200)
+    sol, _ = _krylov_gmres(op, rhs_v; rtol = rtol, atol = 1.0e-14, itmax = 200)
     _vec_to_mf!(E_mf, sol, nn)
     return nothing
 end

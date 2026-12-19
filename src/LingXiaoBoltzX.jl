@@ -19,11 +19,6 @@ module LingXiaoBoltzX
 
 using AMReX: AMReX, build_amrcore, cache_level_geometries, ensure_amrex_init,
     finest_level, n_levels, solve_cell_poisson_mlmg!
-using Adapt: Adapt
-using Exosphere: ExosphereProfile, exosphere_profile
-using JLD2: JLD2
-using KernelAbstractions
-using Krylov: Krylov
 using LinearAlgebra: LAPACK, LinearAlgebra, cross, dot, norm
 using LingXiaoBase: @_cpu_batch, AbstractAMReXGrid, AbstractCallback, AbstractObstacle, AbstractPlasmaSimulation,
     AbstractPlasmaSpecies, AbstractUnitSystem, CylinderShape, EllipsoidShape, GLLBasis, GLLMortar,
@@ -39,14 +34,13 @@ using MuladdMacro: @muladd
 using PrecompileTools: @setup_workload, @compile_workload
 using StaticArrays
 using TimerOutputs: TimerOutput, @timeit
-using WriteVTK: WriteVTK
 
+include("gpu_hooks.jl")
 include("normalization.jl")
 include("grid.jl")
 include("fields.jl")
 include("field_splitting.jl")
 include("phase_space.jl")
-include("gpu/utils.jl")
 include("boundaries.jl")
 include("obstacles.jl")
 include("electron_closure.jl")
@@ -55,14 +49,11 @@ include("poisson_solvers.jl")
 include("vlasov_kernels.jl")
 include("collisions.jl")
 include("multispecies.jl")
-include("gpu/vlasov_gpu.jl")
-include("gpu/fields_gpu.jl")
 include("ionosphere_coupling.jl")
 include("amr.jl")
 include("time_integration.jl")
 include("cfl_alleviation.jl")
 include("io.jl")
-include("gpu/physics_amr_gpu.jl")
 include("simulation.jl")
 
 export GLLBasis, GLLMortar, gll_basis, gll_mortar
@@ -84,15 +75,11 @@ export AbstractCollisionOperator, BGKCollisionOperator, bgk_collision_step!,
     DoughertyCollisionOperator, compute_dougherty_collisions!, dougherty_collision_step!,
     compute_entropy, verify_h_theorem, measure_temperature_relaxation,
     CoulombCollisionOperator, compute_coulomb_collisions!, coulomb_collision_step!,
-    ExosphereProfile, exosphere_profile, IonNeutralSource, ion_source_step!
+    IonNeutralSource, ion_source_step!
 export IonSpecies, Proton, Alpha, Oxygen, MultiSpeciesState, compute_multispecies_moments!,
     compute_pressure_moments!
-export AbstractConductanceModel, UniformConductance, SolarEUVConductance,
-    MoenBrekkeEUVConductance, AuroralConductance, CustomConductance,
-    IonosphereConfig, IonosphereSolver, IonosphereCoupler,
-    update_ionosphere!, apply_ionosphere_fields_3d!, apply_ionosphere_particles_3d!,
-    solve_ionosphere!, reset_ionosphere!, ionosphere_field_view,
-    eval_ionosphere_E, eval_ionosphere_u_exb, dipole_B0, cross_polar_cap_potential
+export IonosphereCoupler, update_ionosphere!, apply_ionosphere_fields_3d!,
+    apply_ionosphere_particles_3d!
 export ElectronClosureWorkspace, electron_mobility_tensor, initialize_electron_pressure!,
     advance_electron_pressure_pe!, advance_electron_pressure_cgl!, isotropize_cgl_pressure!,
     cgl_pressure_divergence!, apply_inertial_screening!

@@ -21,7 +21,7 @@ User-facing simulation container for `LingXiaoBoltzX`, bundling the AMReX-backed
 `DGGrid`, `GLLBasis`, `DGHybridFields`, per-level `PhaseSpaceLevel`s, time-stepping
 parameters, and `TimerOutput`.
 """
-mutable struct Simulation{ND, FT <: AbstractFloat, P, Pv, Mx, Mv, M64, U <: AbstractUnitSystem, BG, BCs, Obs, Coll, Src, Iono, MS, B <: KernelAbstractions.Backend, PS <: PhaseSpaceLevel{ND, FT}, GPU, Mode <: _SimMode} <: AbstractPlasmaSimulation
+mutable struct Simulation{ND, FT <: AbstractFloat, P, Pv, Mx, Mv, M64, U <: AbstractUnitSystem, BG, BCs, Obs, Coll, Src, Iono, MS, B, PS <: PhaseSpaceLevel{ND, FT}, GPU, Mode <: _SimMode} <: AbstractPlasmaSimulation
     const grid::DGGrid{ND, GPU}
     const basis_x::GLLBasis{P, FT, Mx}
     const basis_v::GLLBasis{Pv, FT, Mv}
@@ -146,7 +146,7 @@ function Simulation(;
         obstacle::Union{Nothing, AbstractObstacle} = nothing,
         collisions::Union{Nothing, AbstractCollisionOperator} = nothing,
         ion_source::Union{Nothing, IonNeutralSource} = nothing,
-        ionosphere::Union{Nothing, IonosphereConfig, IonosphereCoupler} = nothing,
+        ionosphere = nothing,
         species::Union{Nothing, Vector{IonSpecies}} = nothing,
         sparse::Bool = false,
         adapt_sparse::Bool = false,
@@ -159,7 +159,7 @@ function Simulation(;
         refine_boxes::Vector{NTuple{6, Float64}} = NTuple{6, Float64}[],
         units::AbstractUnitSystem = NormalizedUnits(),
         grid_override::Union{Nothing, DGGrid} = nothing,
-        backend::Union{Nothing, KernelAbstractions.Backend} = nothing,
+        backend = nothing,
     )
     dim in (1, 2, 3) || throw(ArgumentError("Unsupported spatial dimension dim = $dim; expected 1, 2, or 3"))
     P >= 2 || throw(ArgumentError("Spatial polynomial order P must be >= 2 (got $P)"))
@@ -216,12 +216,12 @@ function Simulation(;
     Pg = grid.P
     Pvg = grid.Pv
     mode = _SimMode{stepper, field_solver, electron_model, limiter_mode, amr_subcycle, grid.max_level > 0, sparse}()
-    ionosphere_eff = ionosphere isa IonosphereConfig ? IonosphereCoupler(ionosphere) : ionosphere
+    ionosphere_eff = _wrap_ionosphere_cfg(ionosphere)
     if ionosphere_eff !== nothing
         dim == 3 || throw(ArgumentError("Ionosphere coupling requires dim = 3"))
         obstacle === nothing || throw(ArgumentError("Cannot specify both `obstacle` and `ionosphere` simultaneously"))
     end
-    be = backend === nothing ? (grid.is_gpu ? cuda_backend() : KernelAbstractions.CPU()) : backend
+    be = backend === nothing ? (grid.is_gpu ? cuda_backend() : HostBackend()) : backend
 
     return _build_simulation(
         grid, Val(Pg), Val(Pvg), FT, mode,
@@ -277,7 +277,7 @@ function _build_simulation(
         gf::Float64,
         units::U,
         be::B,
-    ) where {ND, GPU, Pg, Pvg, FT <: AbstractFloat, Mode <: _SimMode, U <: AbstractUnitSystem, BG, BCs, Obs, Coll, Src, Iono, B <: KernelAbstractions.Backend}
+    ) where {ND, GPU, Pg, Pvg, FT <: AbstractFloat, Mode <: _SimMode, U <: AbstractUnitSystem, BG, BCs, Obs, Coll, Src, Iono, B}
     bx_ft = gll_basis(Val(Pg), FT)
     bv_ft = gll_basis(Val(Pvg), FT)
     bx_f64 = gll_basis(Val(Pg), Float64)

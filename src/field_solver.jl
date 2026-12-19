@@ -1110,7 +1110,7 @@ function solve_fields_implicit_midpoint!(
             return y
         end
         op = _MatrixFreeOp(n_tot, jac_mv!)
-        dB, _ = Krylov.gmres(op, res; rtol = rtol, atol = 1.0e-14, itmax = 100)
+        dB, _ = _krylov_gmres(op, res; rtol = rtol, atol = 1.0e-14, itmax = 100)
         B_mid .+= dB
     end
 

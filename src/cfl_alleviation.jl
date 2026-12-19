@@ -1446,15 +1446,14 @@ function LinearAlgebra.mul!(y::AbstractVector{FT}, op::_ImexCellBgsOp{FT}, x::Ab
 end
 
 function _run_imex_cell_gmres!(
-        gws::Krylov.GmresWorkspace{FT, FT, Vector{FT}},
+        gws,
         op::_ImexCellBgsOp{FT},
         grhs::Vector{FT},
         atol_ft::FT,
         rtol_ft::FT,
         itmax::Int,
     ) where {FT}
-    Krylov.gmres!(gws, op, grhs; atol = atol_ft, rtol = rtol_ft, itmax = itmax)
-    return gws.x
+    return _krylov_gmres_ws_solve!(gws, op, grhs, atol_ft, rtol_ft, itmax)
 end
 
 function _solve_imex_velocity_level!(
@@ -1535,7 +1534,7 @@ function _solve_imex_velocity_level!(
             if solver === :gmres
                 gws = get(ws.gmres_ws, n_dof, nothing)
                 if gws === nothing
-                    gws = Krylov.GmresWorkspace(n_dof, n_dof, Vector{FT}; memory = ws.krylov_memory)
+                    gws = _krylov_gmres_workspace(n_dof, FT; memory = ws.krylov_memory)
                     ws.gmres_ws[n_dof] = gws
                 end
                 grhs = get(ws.gmres_rhs, n_dof, nothing)

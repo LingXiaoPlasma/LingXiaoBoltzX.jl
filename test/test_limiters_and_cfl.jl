@@ -101,14 +101,13 @@ using LingXiaoBoltzX
 
         # Soundness check for _is_gpu_ps (concrete CPU, empty CPU, and abstract-backend CPU patch)
         @test !LingXiaoBoltzX._is_gpu_ps(ps)
-        KA = LingXiaoBoltzX.KernelAbstractions
-        PP_abs_be = LingXiaoBoltzX.PhasePatch{1, Float64, KA.Backend, Array{Float64, 5}, Array{Float64, 6}, Matrix{Int32}, Vector{Int}}
+        PP_abs_be = LingXiaoBoltzX.PhasePatch{1, Float64, Any, Array{Float64, 5}, Array{Float64, 6}, Matrix{Int32}, Vector{Int}}
         f_dummy = zeros(2, 2, 2, 2, 1)
         p_abs = PP_abs_be(
             0, 0:0, 0:0, 0:0, 2, 2, (1, 1, 1), false, 1, 1, 1.5,
             f_dummy, copy(f_dummy), copy(f_dummy), zeros(Int32, 6, 1), zeros(Int32, 8, 1),
             [zeros(2, 2, 2, 1, 1, 1) for _ in 1:2], [Int[], Int[]], [1, 2], [1],
-            KA.CPU(),
+            LingXiaoBoltzX.HostBackend(),
         )
         ps_abs_cpu = LingXiaoBoltzX.PhaseSpaceLevel{1, Float64, PP_abs_be, Nothing}(0, Dict(0 => p_abs), [p_abs], 1, nothing)
         @test !LingXiaoBoltzX._is_gpu_ps(ps_abs_cpu)

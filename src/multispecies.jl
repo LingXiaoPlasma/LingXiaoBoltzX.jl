@@ -41,7 +41,7 @@ function MultiSpeciesState(
         sparse_growth_factor::Real = 1.5,
         low_storage::Bool = false,
         chunk_v::Int = 8,
-        backend::KernelAbstractions.Backend = KernelAbstractions.CPU(),
+        backend = HostBackend(),
     ) where {ND, FT <: AbstractFloat}
     ns = length(species)
     nlev = n_levels(grid)

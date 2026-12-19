@@ -1,48 +1,3 @@
-# ==============================================================================
-# Portable GPU utility helpers for LingXiaoBoltzX (AMReX + KernelAbstractions)
-# ==============================================================================
-
-const _GPU_STREAM_DEPTH = Ref{Int}(0)
-
-"""
-    _with_gpu_stream(f, grid::DGGrid; sync_on_exit::Bool = false)
-
-Execute `f()` directly on CPU builds, or inside `AMReX.with_julia_stream` when
-`grid.is_gpu` is true so `CUDA.jl` / `KernelAbstractions` kernels share the
-active AMReX GPU stream without implicit stream synchronization stalls.
-Re-entrant: nested calls keep the outer stream active until the outermost exit.
-"""
-@inline function _with_gpu_stream(f::F, grid::DGGrid; sync_on_exit::Bool = false) where {F}
-    grid.is_gpu || return f()
-    if _GPU_STREAM_DEPTH[] > 0
-        res = f()
-        sync_on_exit && AMReX.sync_julia_stream!()
-        return res
-    end
-    _GPU_STREAM_DEPTH[] += 1
-    try
-        return AMReX.with_julia_stream(f; sync_on_exit = sync_on_exit)
-    finally
-        _GPU_STREAM_DEPTH[] -= 1
-    end
-end
-
-@inline _is_gpu_mf(mf) = false
-@inline _is_gpu_mf(mf::AMReX.JlMultiFabAllocated) = AMReX.is_device_accessible(mf)
-@inline _is_gpu_mf(mf::AMReX.JliMultiFabAllocated) = AMReX.is_device_accessible(mf)
-
-@inline _is_gpu_patch_type(::Type{<:PhasePatch{ND, FT, KernelAbstractions.CPU}}) where {ND, FT} = false
-@inline _is_gpu_patch_type(::Type{<:PhasePatch{ND, FT, B}}) where {ND, FT, B <: KernelAbstractions.Backend} =
-    isconcretetype(B) ? true : nothing
-@inline _is_gpu_patch_type(::Type) = nothing
-
-@inline function _is_gpu_ps(ps::PhaseSpaceLevel{ND, FT, PP}) where {ND, FT, PP}
-    t = _is_gpu_patch_type(PP)
-    t === false && return false
-    t === true && return !isempty(ps.patch_list)
-    return !isempty(ps.patch_list) && _is_gpu_patch(ps.patch_list[1])
-end
-
 struct _MFKernelDesc{DArr <: AbstractVector}
     entries::DArr
     mnz::Int
@@ -109,28 +64,7 @@ end
 @inline _get_patch_view(mf::Union{AMReX.JlMultiFabAllocated, AMReX.JliMultiFabAllocated}, gid::Int) =
     _mf_patch_views(mf)[gid]
 
-"""
-    _choose_wg(nx::Int, ny::Int, nz::Int; max_threads::Int = 256)
 
-Choose a compact `(wx, wy, wz)` workgroup size whose product does not exceed
-`max_threads` for 3D MultiFab cell-wise kernels.
-"""
-@inline function _choose_wg(nx::Int, ny::Int, nz::Int; max_threads::Int = 256)
-    wx = min(max(nx, 1), max_threads)
-    rem = max_threads ÷ wx
-    wy = min(max(ny, 1), max(rem, 1))
-    rem2 = max_threads ÷ (wx * wy)
-    wz = min(max(nz, 1), max(rem2, 1))
-    return (wx, wy, wz)
-end
-
-@inline function _choose_wg(dims::NTuple{3, Int}; max_threads::Int = 256)
-    return _choose_wg(dims[1], dims[2], dims[3]; max_threads = max_threads)
-end
-
-@inline function _choose_wg_1d(n::Int; max_threads::Int = 256)
-    return min(max(n, 1), max_threads)
-end
 
 """
     _device_sync_if_needed(backend, grid::DGGrid)
