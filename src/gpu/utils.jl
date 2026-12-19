@@ -31,7 +31,17 @@ end
 @inline _is_gpu_mf(mf::AMReX.JlMultiFabAllocated) = AMReX.is_device_accessible(mf)
 @inline _is_gpu_mf(mf::AMReX.JliMultiFabAllocated) = AMReX.is_device_accessible(mf)
 
-@inline _is_gpu_ps(ps::PhaseSpaceLevel) = !isempty(ps.patch_list) && _is_gpu_patch(ps.patch_list[1])
+@inline _is_gpu_patch_type(::Type{<:PhasePatch{ND, FT, KernelAbstractions.CPU}}) where {ND, FT} = false
+@inline _is_gpu_patch_type(::Type{<:PhasePatch{ND, FT, B}}) where {ND, FT, B <: KernelAbstractions.Backend} =
+    isconcretetype(B) ? true : nothing
+@inline _is_gpu_patch_type(::Type) = nothing
+
+@inline function _is_gpu_ps(ps::PhaseSpaceLevel{ND, FT, PP}) where {ND, FT, PP}
+    t = _is_gpu_patch_type(PP)
+    t === false && return false
+    t === true && return !isempty(ps.patch_list)
+    return !isempty(ps.patch_list) && _is_gpu_patch(ps.patch_list[1])
+end
 
 struct _MFKernelDesc{DArr <: AbstractVector}
     entries::DArr
@@ -67,30 +77,15 @@ end
 # GPU kernels avoid recreating MFIter handles during steady-state stepping.
 const _MF_PATCH_VIEWS_CACHE = WeakKeyDict{Any, Any}()
 
-function _build_patch_view_dict(mf::AMReX.JlMultiFabAllocated)
+@inline _device_arr4(mf::AMReX.JlMultiFabAllocated, mfi) = AMReX.device_array4(mf, mfi)
+@inline _device_arr4(imf::AMReX.JliMultiFabAllocated, mfi) = AMReX.device_iarray4(imf, mfi)
+
+function _build_patch_view_dict(mf::Union{AMReX.JlMultiFabAllocated, AMReX.JliMultiFabAllocated})
     use_dev = AMReX.is_device_accessible(mf)
     pairs = Pair{Int, Any}[]
     AMReX.each_fab(mf) do mfi, _, cpu_arr
         gid = Int(AMReX.index(mfi))
-        v = use_dev ? AMReX.device_array4(mf, mfi) : cpu_arr
-        push!(pairs, gid => v)
-    end
-    isempty(pairs) && return Dict{Int, Any}()
-    V = typeof(pairs[1].second)
-    d = Dict{Int, V}()
-    sizehint!(d, length(pairs))
-    for (gid, v) in pairs
-        d[gid] = v::V
-    end
-    return d
-end
-
-function _build_patch_view_dict(imf::AMReX.JliMultiFabAllocated)
-    use_dev = AMReX.is_device_accessible(imf)
-    pairs = Pair{Int, Any}[]
-    AMReX.each_fab(imf) do mfi, _, cpu_arr
-        gid = Int(AMReX.index(mfi))
-        v = use_dev ? AMReX.device_iarray4(imf, mfi) : cpu_arr
+        v = use_dev ? _device_arr4(mf, mfi) : cpu_arr
         push!(pairs, gid => v)
     end
     isempty(pairs) && return Dict{Int, Any}()

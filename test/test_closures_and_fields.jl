@@ -225,5 +225,23 @@ using LingXiaoBoltzX
             n_sub = 4, electron_model = :inertial, electron_mass = 0.2,
         )
         @test isfinite(compute_diagnostics(sim_2d).magnetic_energy)
+
+        # 4. Invalid electron_model validation (Symbol and Val)
+        @test_throws ArgumentError compute_ohm_electric_field!(
+            sim_2d.fields, sim_2d.basis_f64, sim_2d.grid, 0;
+            electron_model = Val(:bogus),
+        )
+        @test_throws ArgumentError compute_ohm_electric_field!(
+            sim_2d.fields, sim_2d.basis_f64, sim_2d.grid, 0;
+            electron_model = :bogus,
+        )
+        @test_throws ArgumentError solve_fields_subcycled!(
+            sim_2d.fields, sim_2d.basis_f64, sim_2d.grid, 0.02, 0;
+            n_sub = 2, electron_model = Val(:bogus),
+        )
+        @test_throws ArgumentError solve_fields_subcycled!(
+            sim_2d.fields, sim_2d.basis_f64, sim_2d.grid, 0.02, 0;
+            n_sub = 2, electron_model = :bogus,
+        )
     end
 end

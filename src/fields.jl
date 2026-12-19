@@ -116,13 +116,7 @@ function DGHybridFields(grid::DGGrid{ND}; has_B0::Bool = false, has_cgl::Bool = 
     )
 end
 
-"""
-    fill_field_ghosts!(mf, geom, P, ::Val{ND}; is_periodic=(true,true,true), bc_type=:outflow)
-
-Exchange inter-patch, periodic, and MPI guard elements of a DG `MultiFab` via
-`AMReX.fill_boundary!`, then fill non-periodic physical domain guard elements.
-"""
-function fill_field_ghosts!(
+function _cpu_fill_field_ghosts!(
         mf::AMReX.JlMultiFab,
         geom::AMReX.JlGeometry,
         P::Int,
@@ -130,9 +124,6 @@ function fill_field_ghosts!(
         is_periodic::NTuple{3, Bool} = (true, true, true),
         bc_type::Symbol = :outflow,
     ) where {ND}
-    if _is_gpu_mf(mf)
-        return _gpu_fill_field_ghosts!(mf, geom, P, Val(ND); is_periodic = is_periodic, bc_type = bc_type)
-    end
     AMReX.fill_boundary!(mf, geom)
 
     all_per = is_periodic[1] && (ND < 2 || is_periodic[2]) && (ND < 3 || is_periodic[3])
@@ -187,6 +178,41 @@ function fill_field_ghosts!(
         end
     end
     return nothing
+end
+
+@inline function _fill_field_ghosts!(
+        mf::AMReX.JlMultiFab,
+        geom::AMReX.JlGeometry,
+        P::Int,
+        ::Val{ND},
+        ::Val{GPU};
+        is_periodic::NTuple{3, Bool} = (true, true, true),
+        bc_type::Symbol = :outflow,
+    ) where {ND, GPU}
+    if GPU
+        return _gpu_fill_field_ghosts!(mf, geom, P, Val(ND); is_periodic = is_periodic, bc_type = bc_type)
+    end
+    return _cpu_fill_field_ghosts!(mf, geom, P, Val(ND); is_periodic = is_periodic, bc_type = bc_type)
+end
+
+"""
+    fill_field_ghosts!(mf, geom, P, ::Val{ND}; is_periodic=(true,true,true), bc_type=:outflow)
+
+Exchange inter-patch, periodic, and MPI guard elements of a DG `MultiFab` via
+`AMReX.fill_boundary!`, then fill non-periodic physical domain guard elements.
+"""
+function fill_field_ghosts!(
+        mf::AMReX.JlMultiFab,
+        geom::AMReX.JlGeometry,
+        P::Int,
+        ::Val{ND};
+        is_periodic::NTuple{3, Bool} = (true, true, true),
+        bc_type::Symbol = :outflow,
+    ) where {ND}
+    if _is_gpu_mf(mf)
+        return _gpu_fill_field_ghosts!(mf, geom, P, Val(ND); is_periodic = is_periodic, bc_type = bc_type)
+    end
+    return _cpu_fill_field_ghosts!(mf, geom, P, Val(ND); is_periodic = is_periodic, bc_type = bc_type)
 end
 
 @inline function _fill_face_ghost_x!(arr, ig, ii, j, k, P, ::Val{1}, is_lo::Bool, sgn::Float64)

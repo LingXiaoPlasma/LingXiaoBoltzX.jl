@@ -115,6 +115,20 @@ function _swap_patch_f_rhs!(ps::PhaseSpaceLevel)
     return nothing
 end
 
+function _rotate_patch_f_to_f0_rhs_to_f!(ps::PhaseSpaceLevel)
+    for patch in values(ps.patches)
+        patch.f0, patch.f, patch.rhs = patch.f, patch.rhs, patch.f0
+    end
+    return nothing
+end
+
+function _swap_patch_f_f0!(ps::PhaseSpaceLevel)
+    for patch in values(ps.patches)
+        patch.f, patch.f0 = patch.f0, patch.f
+    end
+    return nothing
+end
+
 @inline function _has_strang_collisions(sim)::Bool
     return (sim.collisions !== nothing && !(sim.collisions isa BGKCollisionOperator)) || sim.ion_source !== nothing
 end
@@ -187,11 +201,13 @@ function _apply_collisions_and_sources!(sim, dt_sub::Float64; include_bgk::Bool 
     return changed
 end
 
-function _apply_boundary_hooks_after_vlasov!(sim, dt_f::Float64)
+function _apply_boundary_hooks_after_vlasov!(sim, dt_f::Float64)::Bool
     grid = sim.grid
     nlev = n_levels(grid)
+    particles_modified = false
     # Obstacles & 3D Ionosphere coupling
     if sim.obstacle !== nothing && sim.obstacle_masks !== nothing
+        particles_modified = true
         for lev in 0:(nlev - 1)
             if sim.multispecies !== nothing
                 for s in 1:length(sim.multispecies.species)
@@ -204,6 +220,7 @@ function _apply_boundary_hooks_after_vlasov!(sim, dt_f::Float64)
         end
     end
     if sim.ionosphere !== nothing && ndim_spatial(grid) == 3
+        particles_modified = true
         if !sim.ionosphere.initialized || (sim.ionosphere.step_counter % sim.ionosphere.couple_every == 0)
             update_ionosphere!(sim.ionosphere, sim.fields, sim.basis_f64, grid, sim.t)
         end
@@ -224,7 +241,7 @@ function _apply_boundary_hooks_after_vlasov!(sim, dt_f::Float64)
             apply_domain_boundaries_fields!(sim.fields, grid, sim.bcs, lev)
         end
     end
-    return nothing
+    return particles_modified
 end
 
 function _apply_physics_hooks_after_vlasov!(sim, dt_f::Float64)
@@ -244,7 +261,7 @@ function _exchange_all_vlasov_ghosts!(sim)
             if sim.bcs !== nothing
                 apply_domain_boundaries_vlasov!(pl[lev + 1], geom, sim.basis_v, grid, sim.bcs)
             end
-            if lev > 0
+            if _has_amr(sim) && lev > 0
                 fill_coarse_fine_mortar_vlasov!(pl[lev + 1], pl[lev], sim.basis_x, grid)
             end
         end
@@ -253,6 +270,7 @@ function _exchange_all_vlasov_ghosts!(sim)
 end
 
 function _sync_amr_levels!(sim)
+    _has_amr(sim) || return nothing
     grid = sim.grid
     nlev = n_levels(grid)
     nlev <= 1 && return nothing
@@ -275,6 +293,7 @@ function _sync_amr_levels!(sim)
 end
 
 function _sync_amr_em_fields!(sim)
+    _has_amr(sim) || return nothing
     grid = sim.grid
     nlev = n_levels(grid)
     nlev <= 1 && return nothing
@@ -295,25 +314,25 @@ function _sync_amr_em_fields!(sim)
     return nothing
 end
 
-struct _ObstaclePostOhm{ND, O <: AbstractObstacle, B}
+struct _ObstaclePostOhm{ND, O <: AbstractObstacle, B, G <: DGGrid{ND}}
     fields::DGHybridFields{ND}
     obs::O
     masks::Vector{AMReX.JliMultiFabAllocated}
     basis::B
-    grid::DGGrid{ND}
+    grid::G
 end
 @inline (p::_ObstaclePostOhm)(l::Int) = apply_obstacle_fields!(p.fields, p.obs, p.masks[l + 1], p.basis, p.grid, l)
 
-struct _DomainBCPreOhm{ND}
+struct _DomainBCPreOhm{ND, G <: DGGrid{ND}}
     fields::DGHybridFields{ND}
-    grid::DGGrid{ND}
+    grid::G
     bcs::DomainBoundaries
 end
 @inline (p::_DomainBCPreOhm)(l::Int) = apply_domain_boundaries_fields!(p.fields, p.grid, p.bcs, l)
 
-struct _DomainBCPostOhm{ND}
+struct _DomainBCPostOhm{ND, G <: DGGrid{ND}}
     fields::DGHybridFields{ND}
-    grid::DGGrid{ND}
+    grid::G
     bcs::DomainBoundaries
 end
 @inline (p::_DomainBCPostOhm)(l::Int) = apply_domain_boundaries_E!(p.fields, p.grid, p.bcs, l)
@@ -333,26 +352,22 @@ end
 @inline _compose_ohm_hook(::Nothing, b) = b
 @inline _compose_ohm_hook(a, b) = _ComposedOhmHook(a, b)
 
-@noinline function _advance_fields_half_obstacle!(
-        sim, obs::AbstractObstacle, masks::Vector{AMReX.JliMultiFabAllocated},
-        dt_half::Float64, n_half::Int;
-        pre_ohm_fn = nothing,
-        post_ohm_fn = nothing,
+function _advance_fields_half_core!(
+        sim, dt_half::Float64, n_half::Int, pre_eff, post_ohm,
     )
     grid = sim.grid
     nlev = n_levels(grid)
-    post_ohm = _compose_ohm_hook(post_ohm_fn, _ObstaclePostOhm(sim.fields, obs, masks, sim.basis_f64, grid))
-    if nlev > 1 && sim.field_solver !== :implicit_midpoint && n_half > 1
+    em_val = Val(sim.electron_model)
+    if _has_amr(sim) && nlev > 1 && sim.field_solver !== :implicit_midpoint && n_half > 1
+        # Couple coarse & fine levels between each Faraday substep so mortar ghosts stay fresh
         dt_sub = dt_half / n_half
         for _ in 1:n_half
             for lev in 0:(nlev - 1)
-                solve_fields_subcycled!(
-                    sim.fields, sim.basis_f64, grid, dt_sub, lev;
-                    n_sub = 1, pre_ohm_fn = pre_ohm_fn, post_ohm_fn = post_ohm,
-                    Te = sim.Te, gamma_e = sim.gamma_e, electron_model = sim.electron_model,
-                    electron_mass = sim.electron_mass, nu_en = sim.nu_en, un = sim.un,
-                    eta = sim.eta, eta_h = sim.eta_h, upwind_fields = sim.upwind_fields,
-                    n_floor = sim.n_floor,
+                _solve_fields_subcycled_impl!(
+                    sim.fields, sim.basis_f64, grid, dt_sub, lev, 1,
+                    sim.Te, sim.gamma_e, em_val, sim.electron_mass, sim.nu_en, sim.un,
+                    sim.eta, sim.eta_h, sim.upwind_fields, sim.n_floor,
+                    pre_eff, post_ohm, nothing,
                 )
             end
             _sync_amr_em_fields!(sim)
@@ -360,7 +375,7 @@ end
     else
         for lev in 0:(nlev - 1)
             if sim.field_solver === :implicit_midpoint
-                pre_ohm_fn !== nothing && pre_ohm_fn(lev)
+                pre_eff !== nothing && pre_eff(lev)
                 solve_fields_implicit_midpoint!(
                     sim.fields, sim.basis_f64, grid, dt_half, lev;
                     Te = sim.Te, gamma_e = sim.gamma_e, electron_model = sim.electron_model,
@@ -368,15 +383,13 @@ end
                     eta = sim.eta, eta_h = sim.eta_h, upwind_fields = sim.upwind_fields,
                     n_floor = sim.n_floor,
                 )
-                post_ohm(lev)
+                post_ohm !== nothing && post_ohm(lev)
             else
-                solve_fields_subcycled!(
-                    sim.fields, sim.basis_f64, grid, dt_half, lev;
-                    n_sub = n_half, pre_ohm_fn = pre_ohm_fn, post_ohm_fn = post_ohm,
-                    Te = sim.Te, gamma_e = sim.gamma_e, electron_model = sim.electron_model,
-                    electron_mass = sim.electron_mass, nu_en = sim.nu_en, un = sim.un,
-                    eta = sim.eta, eta_h = sim.eta_h, upwind_fields = sim.upwind_fields,
-                    n_floor = sim.n_floor,
+                _solve_fields_subcycled_impl!(
+                    sim.fields, sim.basis_f64, grid, dt_half, lev, n_half,
+                    sim.Te, sim.gamma_e, em_val, sim.electron_mass, sim.nu_en, sim.un,
+                    sim.eta, sim.eta_h, sim.upwind_fields, sim.n_floor,
+                    pre_eff, post_ohm, nothing,
                 )
             end
         end
@@ -389,6 +402,16 @@ end
         end
     end
     return nothing
+end
+
+@noinline function _advance_fields_half_obstacle!(
+        sim, obs::AbstractObstacle, masks::Vector{AMReX.JliMultiFabAllocated},
+        dt_half::Float64, n_half::Int;
+        pre_ohm_fn = nothing,
+        post_ohm_fn = nothing,
+    )
+    post_ohm = _compose_ohm_hook(post_ohm_fn, _ObstaclePostOhm(sim.fields, obs, masks, sim.basis_f64, sim.grid))
+    return _advance_fields_half_core!(sim, dt_half, n_half, pre_ohm_fn, post_ohm)
 end
 
 function _advance_fields_half!(
@@ -409,8 +432,6 @@ function _advance_fields_half!(
             pre_ohm_fn = pre_eff, post_ohm_fn = post_eff,
         )
     end
-    grid = sim.grid
-    nlev = n_levels(grid)
     iono_fn = if sim.ionosphere !== nothing && ndim_spatial(grid) == 3
         if !sim.ionosphere.initialized
             update_ionosphere!(sim.ionosphere, sim.fields, sim.basis_f64, grid, sim.t)
@@ -419,63 +440,8 @@ function _advance_fields_half!(
     else
         nothing
     end
-    post_ohm = (iono_fn !== nothing && post_eff !== nothing) ?
-        (l -> (iono_fn(l); post_eff(l))) :
-        (iono_fn !== nothing ? iono_fn : post_eff)
-
-    if nlev > 1 && sim.field_solver !== :implicit_midpoint && n_half > 1
-        # Couple coarse & fine levels between each Faraday substep so mortar ghosts stay fresh
-        dt_sub = dt_half / n_half
-        for _ in 1:n_half
-            for lev in 0:(nlev - 1)
-                solve_fields_subcycled!(
-                    sim.fields, sim.basis_f64, grid, dt_sub, lev;
-                    n_sub = 1, pre_ohm_fn = pre_eff, post_ohm_fn = post_ohm,
-                    Te = sim.Te, gamma_e = sim.gamma_e, electron_model = sim.electron_model,
-                    electron_mass = sim.electron_mass, nu_en = sim.nu_en, un = sim.un,
-                    eta = sim.eta, eta_h = sim.eta_h, upwind_fields = sim.upwind_fields,
-                    n_floor = sim.n_floor,
-                )
-            end
-            _sync_amr_em_fields!(sim)
-        end
-        for lev in 0:(nlev - 1)
-            if sim.electron_model === :pe
-                advance_electron_pressure_pe!(sim.fields, sim.basis_f64, grid, dt_half, lev; gamma_e = sim.gamma_e, eta = sim.eta, n_floor = sim.n_floor)
-            elseif sim.electron_model === :cgl
-                advance_electron_pressure_cgl!(sim.fields, sim.basis_f64, grid, dt_half, lev; n_floor = sim.n_floor, isotropization_rate = sim.cgl_isotropization_rate, isotropization_mode = sim.cgl_isotropization_mode)
-            end
-        end
-    else
-        for lev in 0:(nlev - 1)
-            if sim.field_solver === :implicit_midpoint
-                pre_eff !== nothing && pre_eff(lev)
-                solve_fields_implicit_midpoint!(
-                    sim.fields, sim.basis_f64, grid, dt_half, lev;
-                    Te = sim.Te, gamma_e = sim.gamma_e, electron_model = sim.electron_model,
-                    electron_mass = sim.electron_mass, nu_en = sim.nu_en, un = sim.un,
-                    eta = sim.eta, eta_h = sim.eta_h, upwind_fields = sim.upwind_fields,
-                    n_floor = sim.n_floor,
-                )
-                post_ohm !== nothing && post_ohm(lev)
-            else
-                solve_fields_subcycled!(
-                    sim.fields, sim.basis_f64, grid, dt_half, lev;
-                    n_sub = n_half, pre_ohm_fn = pre_eff, post_ohm_fn = post_ohm,
-                    Te = sim.Te, gamma_e = sim.gamma_e, electron_model = sim.electron_model,
-                    electron_mass = sim.electron_mass, nu_en = sim.nu_en, un = sim.un,
-                    eta = sim.eta, eta_h = sim.eta_h, upwind_fields = sim.upwind_fields,
-                    n_floor = sim.n_floor,
-                )
-            end
-            if sim.electron_model === :pe
-                advance_electron_pressure_pe!(sim.fields, sim.basis_f64, grid, dt_half, lev; gamma_e = sim.gamma_e, eta = sim.eta, n_floor = sim.n_floor)
-            elseif sim.electron_model === :cgl
-                advance_electron_pressure_cgl!(sim.fields, sim.basis_f64, grid, dt_half, lev; n_floor = sim.n_floor, isotropization_rate = sim.cgl_isotropization_rate, isotropization_mode = sim.cgl_isotropization_mode)
-            end
-        end
-    end
-    return nothing
+    post_ohm = _compose_ohm_hook(iono_fn, post_eff)
+    return _advance_fields_half_core!(sim, dt_half, n_half, pre_eff, post_ohm)
 end
 
 function _refresh_ohm!(sim; pre_ohm_fn = nothing, post_ohm_fn = nothing)
@@ -488,13 +454,13 @@ function _refresh_ohm!(sim; pre_ohm_fn = nothing, post_ohm_fn = nothing)
     obs_post = (sim.obstacle !== nothing && sim.obstacle_masks !== nothing) ?
         _ObstaclePostOhm(sim.fields, sim.obstacle, sim.obstacle_masks, sim.basis_f64, grid) : nothing
     post_eff = _compose_ohm_hook(post_eff, obs_post)
+    em_val = Val(sim.electron_model)
     for lev in 0:(nlev - 1)
         pre_eff !== nothing && pre_eff(lev)
-        compute_ohm_electric_field!(
-            sim.fields, sim.basis_f64, grid, lev;
-            Te = sim.Te, gamma_e = sim.gamma_e, electron_model = sim.electron_model,
-            electron_mass = sim.electron_mass, nu_en = sim.nu_en, un = sim.un,
-            eta = sim.eta, n_floor = sim.n_floor,
+        _compute_ohm_electric_field!(
+            sim.fields, sim.basis_f64, grid, lev, em_val,
+            sim.Te, sim.gamma_e, sim.electron_mass, sim.nu_en, sim.un,
+            sim.eta, sim.n_floor,
         )
         post_eff !== nothing && post_eff(lev)
     end
@@ -518,6 +484,47 @@ function _solve_es_field!(sim, mode::Symbol)
     return nothing
 end
 
+@inline _obstacle_mask_for_level(sim, lev::Int) =
+    sim.obstacle === nothing ? nothing : (sim.obstacle_masks === nothing ? nothing : sim.obstacle_masks[lev + 1])
+
+function _vlasov_bgk_etd2rk_stage!(sim, op::BGKCollisionOperator, dt_f::Float64, stage::Int)
+    grid = sim.grid
+    nlev = n_levels(grid)
+    ms = sim.multispecies
+    n_sp = ms === nothing ? 1 : length(ms.species)
+    lim_val = Val(sim.limiter_mode)
+    for s in 1:n_sp
+        pl = ms === nothing ? sim.phase : ms.phases[s]
+        qm_s = ms === nothing ? nothing : ms.species[s].qm
+        for lev in 0:(nlev - 1)
+            ct_imf = _obstacle_mask_for_level(sim, lev)
+            vlasov_stage_update!(
+                pl[lev + 1], sim.fields, sim.basis_x, sim.basis_v, grid,
+                0.0, 1.0, dt_f; dest_field = :rhs, src_field = :f, base_field = :f,
+                qm_override = qm_s, cell_type_imf = ct_imf,
+            )
+        end
+        if _has_amr(sim)
+            for lev in (nlev - 1):-1:1
+                reflux_coarse_fine_vlasov!(
+                    pl[lev], pl[lev + 1], sim.basis_x, sim.basis_v, grid, dt_f;
+                    dest_field = :rhs, src_field = :f,
+                )
+            end
+        end
+        for lev in 0:(nlev - 1)
+            ps = pl[lev + 1]
+            if stage == 1
+                bgk_etd2rk_stage1!(ps, op, sim.basis_v, grid, dt_f)
+            else
+                bgk_etd2rk_stage2!(ps, op, sim.basis_v, grid, dt_f)
+            end
+            sim.use_limiter && _apply_limiter!(ps, sim.basis_x, sim.basis_v, grid, lim_val)
+        end
+    end
+    return nothing
+end
+
 @noinline function _vlasov_bgk_etd2rk_flow!(
         sim,
         dt_f::Float64,
@@ -536,73 +543,16 @@ end
         _copy_patch_f_to_f0!(ps)
     end
 
-    # Stage 1: f^{(1)} = e^{-z} f^n + phi1 d_1 + ..., f0 <- f_base^{(2)}
-    pin_phase_fn !== nothing && pin_phase_fn(sim.t)
-    @timeit sim.timer "Vlasov Ghost Exchange" _exchange_all_vlasov_ghosts!(sim)
-    @timeit sim.timer "Vlasov Stage Update" begin
-        for s in 1:n_sp
-            pl = ms === nothing ? sim.phase : ms.phases[s]
-            qm_s = ms === nothing ? nothing : ms.species[s].qm
-            for lev in 0:(nlev - 1)
-                ct_imf = sim.obstacle_masks === nothing ? nothing : sim.obstacle_masks[lev + 1]
-                vlasov_stage_update!(
-                    pl[lev + 1], sim.fields, sim.basis_x, sim.basis_v, grid,
-                    0.0, 1.0, dt_f; dest_field = :rhs, src_field = :f, base_field = :f,
-                    qm_override = qm_s, cell_type_imf = ct_imf,
-                )
-            end
-            for lev in (nlev - 1):-1:1
-                reflux_coarse_fine_vlasov!(
-                    pl[lev], pl[lev + 1], sim.basis_x, sim.basis_v, grid, dt_f;
-                    dest_field = :rhs, src_field = :f,
-                )
-            end
-            for lev in 0:(nlev - 1)
-                ps = pl[lev + 1]
-                bgk_etd2rk_stage1!(ps, op, sim.basis_v, grid, dt_f)
-                sim.use_limiter && apply_limiter!(ps, sim.basis_x, sim.basis_v, grid; mode = sim.limiter_mode)
-            end
+    for stage in 1:2
+        pin_phase_fn !== nothing && pin_phase_fn(stage == 1 ? sim.t : sim.t + dt_f)
+        @timeit sim.timer "Vlasov Ghost Exchange" _exchange_all_vlasov_ghosts!(sim)
+        @timeit sim.timer "Vlasov Stage Update" _vlasov_bgk_etd2rk_stage!(sim, op, dt_f, stage)
+        @timeit sim.timer "Moments" begin
+            _recompute_all_moments!(sim)
+            _refresh_ohm!(sim; pre_ohm_fn = pre_ohm_fn, post_ohm_fn = post_ohm_fn)
         end
+        _sync_amr_levels!(sim)
     end
-    @timeit sim.timer "Moments" begin
-        _recompute_all_moments!(sim)
-        _refresh_ohm!(sim; pre_ohm_fn = pre_ohm_fn, post_ohm_fn = post_ohm_fn)
-    end
-    _sync_amr_levels!(sim)
-
-    # Stage 2: f^{n+1} = f_base^{(2)} + phi2 d_2 + ...
-    pin_phase_fn !== nothing && pin_phase_fn(sim.t + dt_f)
-    @timeit sim.timer "Vlasov Ghost Exchange" _exchange_all_vlasov_ghosts!(sim)
-    @timeit sim.timer "Vlasov Stage Update" begin
-        for s in 1:n_sp
-            pl = ms === nothing ? sim.phase : ms.phases[s]
-            qm_s = ms === nothing ? nothing : ms.species[s].qm
-            for lev in 0:(nlev - 1)
-                ct_imf = sim.obstacle_masks === nothing ? nothing : sim.obstacle_masks[lev + 1]
-                vlasov_stage_update!(
-                    pl[lev + 1], sim.fields, sim.basis_x, sim.basis_v, grid,
-                    0.0, 1.0, dt_f; dest_field = :rhs, src_field = :f, base_field = :f,
-                    qm_override = qm_s, cell_type_imf = ct_imf,
-                )
-            end
-            for lev in (nlev - 1):-1:1
-                reflux_coarse_fine_vlasov!(
-                    pl[lev], pl[lev + 1], sim.basis_x, sim.basis_v, grid, dt_f;
-                    dest_field = :rhs, src_field = :f,
-                )
-            end
-            for lev in 0:(nlev - 1)
-                ps = pl[lev + 1]
-                bgk_etd2rk_stage2!(ps, op, sim.basis_v, grid, dt_f)
-                sim.use_limiter && apply_limiter!(ps, sim.basis_x, sim.basis_v, grid; mode = sim.limiter_mode)
-            end
-        end
-    end
-    @timeit sim.timer "Moments" begin
-        _recompute_all_moments!(sim)
-        _refresh_ohm!(sim; pre_ohm_fn = pre_ohm_fn, post_ohm_fn = post_ohm_fn)
-    end
-    _sync_amr_levels!(sim)
     return nothing
 end
 
@@ -623,65 +573,14 @@ end
         _copy_patch_f_to_f0!(ps)
     end
 
-    # Stage 1
-    pin_phase_fn !== nothing && pin_phase_fn(sim.t)
-    _exchange_all_vlasov_ghosts!(sim)
-    for s in 1:n_sp
-        pl = ms === nothing ? sim.phase : ms.phases[s]
-        qm_s = ms === nothing ? nothing : ms.species[s].qm
-        for lev in 0:(nlev - 1)
-            ct_imf = sim.obstacle_masks === nothing ? nothing : sim.obstacle_masks[lev + 1]
-            vlasov_stage_update!(
-                pl[lev + 1], sim.fields, sim.basis_x, sim.basis_v, grid,
-                0.0, 1.0, dt_f; dest_field = :rhs, src_field = :f, base_field = :f,
-                qm_override = qm_s, cell_type_imf = ct_imf,
-            )
-        end
-        for lev in (nlev - 1):-1:1
-            reflux_coarse_fine_vlasov!(
-                pl[lev], pl[lev + 1], sim.basis_x, sim.basis_v, grid, dt_f;
-                dest_field = :rhs, src_field = :f,
-            )
-        end
-        for lev in 0:(nlev - 1)
-            ps = pl[lev + 1]
-            bgk_etd2rk_stage1!(ps, op, sim.basis_v, grid, dt_f)
-            sim.use_limiter && apply_limiter!(ps, sim.basis_x, sim.basis_v, grid; mode = sim.limiter_mode)
-        end
+    for stage in 1:2
+        pin_phase_fn !== nothing && pin_phase_fn(stage == 1 ? sim.t : sim.t + dt_f)
+        _exchange_all_vlasov_ghosts!(sim)
+        _vlasov_bgk_etd2rk_stage!(sim, op, dt_f, stage)
+        _recompute_all_moments!(sim)
+        _solve_es_field!(sim, mode)
+        _sync_amr_levels!(sim)
     end
-    _recompute_all_moments!(sim)
-    _solve_es_field!(sim, mode)
-    _sync_amr_levels!(sim)
-
-    # Stage 2
-    pin_phase_fn !== nothing && pin_phase_fn(sim.t + dt_f)
-    _exchange_all_vlasov_ghosts!(sim)
-    for s in 1:n_sp
-        pl = ms === nothing ? sim.phase : ms.phases[s]
-        qm_s = ms === nothing ? nothing : ms.species[s].qm
-        for lev in 0:(nlev - 1)
-            ct_imf = sim.obstacle_masks === nothing ? nothing : sim.obstacle_masks[lev + 1]
-            vlasov_stage_update!(
-                pl[lev + 1], sim.fields, sim.basis_x, sim.basis_v, grid,
-                0.0, 1.0, dt_f; dest_field = :rhs, src_field = :f, base_field = :f,
-                qm_override = qm_s, cell_type_imf = ct_imf,
-            )
-        end
-        for lev in (nlev - 1):-1:1
-            reflux_coarse_fine_vlasov!(
-                pl[lev], pl[lev + 1], sim.basis_x, sim.basis_v, grid, dt_f;
-                dest_field = :rhs, src_field = :f,
-            )
-        end
-        for lev in 0:(nlev - 1)
-            ps = pl[lev + 1]
-            bgk_etd2rk_stage2!(ps, op, sim.basis_v, grid, dt_f)
-            sim.use_limiter && apply_limiter!(ps, sim.basis_x, sim.basis_v, grid; mode = sim.limiter_mode)
-        end
-    end
-    _recompute_all_moments!(sim)
-    _solve_es_field!(sim, mode)
-    _sync_amr_levels!(sim)
     return nothing
 end
 
@@ -692,12 +591,9 @@ function ssp_rk3_hybrid_step!(
         post_ohm_fn = nothing,
         pin_phase_fn = nothing,
     )
-    if sim.grid.is_gpu
-        return AMReX.with_julia_stream(; sync_on_exit = false) do
-            _ssp_rk3_hybrid_step_impl!(sim, dt, pre_ohm_fn, post_ohm_fn, pin_phase_fn)
-        end
+    return _with_gpu_stream(sim.grid; sync_on_exit = false) do
+        _ssp_rk3_hybrid_step_impl!(sim, dt, pre_ohm_fn, post_ohm_fn, pin_phase_fn)
     end
-    return _ssp_rk3_hybrid_step_impl!(sim, dt, pre_ohm_fn, post_ohm_fn, pin_phase_fn)
 end
 
 function _ssp_rk3_hybrid_step_impl!(
@@ -712,6 +608,7 @@ function _ssp_rk3_hybrid_step_impl!(
     n_sub = sim.n_subcycles > 0 ? sim.n_subcycles : compute_faraday_nsub(sim, dt_f)
     n_half = max(1, cld(n_sub, 2))
     do_strang = _has_strang_collisions(sim)
+    lim_val = Val(sim.limiter_mode)
 
     if do_strang
         if _apply_collisions_and_sources!(sim, 0.5 * dt_f; include_bgk = false)
@@ -729,10 +626,14 @@ function _ssp_rk3_hybrid_step_impl!(
     if _use_bgk_etd2rk(sim)
         _vlasov_bgk_etd2rk_flow!(sim, dt_f, pre_ohm_fn, post_ohm_fn, pin_phase_fn)
     else
-        # Save f0 = f^n on all levels (all species)
-        for s in 1:n_sp, lev in 0:(nlev - 1)
-            ps = ms === nothing ? sim.phase[lev + 1] : ms.phases[s][lev + 1]
-            _copy_patch_f_to_f0!(ps)
+        # When `pin_phase_fn === nothing`, Stage 1 leaves `f` unmodified (`cb == 0`), so
+        # we avoid copying the entire phase space into `f0` via a zero-copy 3-way rotation
+        # after Stage 1. When `pin_phase_fn !== nothing`, save pre-pin `f^n` into `f0`.
+        if pin_phase_fn !== nothing
+            for s in 1:n_sp, lev in 0:(nlev - 1)
+                ps = ms === nothing ? sim.phase[lev + 1] : ms.phases[s][lev + 1]
+                _copy_patch_f_to_f0!(ps)
+            end
         end
 
         # 2. Full 3-stage SSP-RK3 Vlasov step
@@ -748,7 +649,7 @@ function _ssp_rk3_hybrid_step_impl!(
                     qm_s = ms === nothing ? nothing : ms.species[s].qm
                     for lev in 0:(nlev - 1)
                         ps = pl[lev + 1]
-                        ct_imf = sim.obstacle_masks === nothing ? nothing : sim.obstacle_masks[lev + 1]
+                        ct_imf = _obstacle_mask_for_level(sim, lev)
                         vlasov_stage_update!(
                             ps, sim.fields, sim.basis_x, sim.basis_v, grid,
                             cb, cs, cdt; dest_field = :rhs, src_field = :f, base_field = :f0,
@@ -756,17 +657,23 @@ function _ssp_rk3_hybrid_step_impl!(
                         )
                     end
                     # Conservative DG mortar refluxing on uncovered coarse elements before swapping rhs -> f
-                    for lev in (nlev - 1):-1:1
-                        reflux_coarse_fine_vlasov!(
-                            pl[lev], pl[lev + 1], sim.basis_x, sim.basis_v, grid, cdt;
-                            dest_field = :rhs, src_field = :f,
-                        )
+                    if _has_amr(sim)
+                        for lev in (nlev - 1):-1:1
+                            reflux_coarse_fine_vlasov!(
+                                pl[lev], pl[lev + 1], sim.basis_x, sim.basis_v, grid, cdt;
+                                dest_field = :rhs, src_field = :f,
+                            )
+                        end
                     end
                     for lev in 0:(nlev - 1)
                         ps = pl[lev + 1]
-                        _swap_patch_f_rhs!(ps)
+                        if stage_idx == 1 && pin_phase_fn === nothing
+                            _rotate_patch_f_to_f0_rhs_to_f!(ps)
+                        else
+                            _swap_patch_f_rhs!(ps)
+                        end
                         if sim.use_limiter
-                            apply_limiter!(ps, sim.basis_x, sim.basis_v, grid; mode = sim.limiter_mode)
+                            _apply_limiter!(ps, sim.basis_x, sim.basis_v, grid, lim_val)
                         end
                     end
                 end
@@ -779,9 +686,10 @@ function _ssp_rk3_hybrid_step_impl!(
         end
     end
 
-    # Apply obstacles, ionosphere, and outer field BCs
-    _apply_boundary_hooks_after_vlasov!(sim, dt_f)
-    _recompute_all_moments!(sim)
+    # Apply obstacles, ionosphere, and outer field BCs; only re-integrate moments if particles changed
+    if _apply_boundary_hooks_after_vlasov!(sim, dt_f)
+        _recompute_all_moments!(sim)
+    end
 
     # 3. Second Faraday half-step (B^{n+1/2} -> B^{n+1})
     @timeit sim.timer "Field Subcycle" _advance_fields_half!(sim, 0.5 * dt_f, n_half; pre_ohm_fn = pre_ohm_fn, post_ohm_fn = post_ohm_fn)
@@ -801,6 +709,40 @@ function _ssp_rk3_hybrid_step_impl!(
     return nothing
 end
 
+function _lowstorage_rk2_vlasov_stage!(sim, cb::Float64, cs::Float64, cdt::Float64, base_field::Symbol)
+    grid = sim.grid
+    nlev = n_levels(grid)
+    ms = sim.multispecies
+    n_sp = ms === nothing ? 1 : length(ms.species)
+    lim_val = Val(sim.limiter_mode)
+    for s in 1:n_sp
+        pl = ms === nothing ? sim.phase : ms.phases[s]
+        qm_s = ms === nothing ? nothing : ms.species[s].qm
+        for lev in 0:(nlev - 1)
+            ct_imf = _obstacle_mask_for_level(sim, lev)
+            vlasov_stage_update!(
+                pl[lev + 1], sim.fields, sim.basis_x, sim.basis_v, grid,
+                cb, cs, cdt; dest_field = :f0, src_field = :f, base_field = base_field,
+                qm_override = qm_s, cell_type_imf = ct_imf,
+            )
+        end
+        if _has_amr(sim)
+            for lev in (nlev - 1):-1:1
+                reflux_coarse_fine_vlasov!(
+                    pl[lev], pl[lev + 1], sim.basis_x, sim.basis_v, grid, cdt;
+                    dest_field = :f0, src_field = :f,
+                )
+            end
+        end
+        for lev in 0:(nlev - 1)
+            ps = pl[lev + 1]
+            _swap_patch_f_f0!(ps)
+            sim.use_limiter && _apply_limiter!(ps, sim.basis_x, sim.basis_v, grid, lim_val)
+        end
+    end
+    return nothing
+end
+
 "Advance `sim` by `dt` using the 2-register low-storage SSP-RK2 (`:lowstorage_rk2`) hybrid stepper."
 function ssp_rk2_lowstorage_hybrid_step!(
         sim, dt::Real;
@@ -808,12 +750,9 @@ function ssp_rk2_lowstorage_hybrid_step!(
         post_ohm_fn = nothing,
         pin_phase_fn = nothing,
     )
-    if sim.grid.is_gpu
-        return AMReX.with_julia_stream(; sync_on_exit = false) do
-            _ssp_rk2_lowstorage_hybrid_step_impl!(sim, dt, pre_ohm_fn, post_ohm_fn, pin_phase_fn)
-        end
+    return _with_gpu_stream(sim.grid; sync_on_exit = false) do
+        _ssp_rk2_lowstorage_hybrid_step_impl!(sim, dt, pre_ohm_fn, post_ohm_fn, pin_phase_fn)
     end
-    return _ssp_rk2_lowstorage_hybrid_step_impl!(sim, dt, pre_ohm_fn, post_ohm_fn, pin_phase_fn)
 end
 
 function _ssp_rk2_lowstorage_hybrid_step_impl!(
@@ -827,8 +766,6 @@ function _ssp_rk2_lowstorage_hybrid_step_impl!(
     nlev = n_levels(grid)
     n_sub = sim.n_subcycles > 0 ? sim.n_subcycles : compute_faraday_nsub(sim, dt_f)
     n_half = max(1, cld(n_sub, 2))
-    ms = sim.multispecies
-    n_sp = ms === nothing ? 1 : length(ms.species)
     do_strang = _has_strang_collisions(sim)
 
     if do_strang
@@ -844,79 +781,19 @@ function _ssp_rk2_lowstorage_hybrid_step_impl!(
     if _use_bgk_etd2rk(sim)
         _vlasov_bgk_etd2rk_flow!(sim, dt_f, pre_ohm_fn, post_ohm_fn, pin_phase_fn)
     else
-        pin_phase_fn !== nothing && pin_phase_fn(sim.t)
-        @timeit sim.timer "Vlasov Ghost Exchange" _exchange_all_vlasov_ghosts!(sim)
-        @timeit sim.timer "Vlasov Stage Update" begin
-            for s in 1:n_sp
-                pl = ms === nothing ? sim.phase : ms.phases[s]
-                qm_s = ms === nothing ? nothing : ms.species[s].qm
-                for lev in 0:(nlev - 1)
-                    ct_imf = sim.obstacle_masks === nothing ? nothing : sim.obstacle_masks[lev + 1]
-                    vlasov_stage_update!(
-                        pl[lev + 1], sim.fields, sim.basis_x, sim.basis_v, grid,
-                        0.0, 1.0, dt_f; dest_field = :f0, src_field = :f, base_field = :f,
-                        qm_override = qm_s, cell_type_imf = ct_imf,
-                    )
-                end
-                for lev in (nlev - 1):-1:1
-                    reflux_coarse_fine_vlasov!(
-                        pl[lev], pl[lev + 1], sim.basis_x, sim.basis_v, grid, dt_f;
-                        dest_field = :f0, src_field = :f,
-                    )
-                end
-                for lev in 0:(nlev - 1)
-                    ps = pl[lev + 1]
-                    for patch in values(ps.patches)
-                        patch.f, patch.f0 = patch.f0, patch.f
-                    end
-                    if sim.use_limiter
-                        apply_limiter!(ps, sim.basis_x, sim.basis_v, grid; mode = sim.limiter_mode)
-                    end
-                end
-            end
+        for (stage, cb, cs, cdt, bf) in ((1, 0.0, 1.0, dt_f, :f), (2, 0.5, 0.5, 0.5 * dt_f, :f0))
+            pin_phase_fn !== nothing && pin_phase_fn(stage == 1 ? sim.t : sim.t + dt_f)
+            @timeit sim.timer "Vlasov Ghost Exchange" _exchange_all_vlasov_ghosts!(sim)
+            @timeit sim.timer "Vlasov Stage Update" _lowstorage_rk2_vlasov_stage!(sim, cb, cs, cdt, bf)
+            _recompute_all_moments!(sim)
+            _refresh_ohm!(sim; pre_ohm_fn = pre_ohm_fn, post_ohm_fn = post_ohm_fn)
+            _sync_amr_levels!(sim)
         end
-        _recompute_all_moments!(sim)
-        _refresh_ohm!(sim; pre_ohm_fn = pre_ohm_fn, post_ohm_fn = post_ohm_fn)
-        _sync_amr_levels!(sim)
-
-        pin_phase_fn !== nothing && pin_phase_fn(sim.t + dt_f)
-        @timeit sim.timer "Vlasov Ghost Exchange" _exchange_all_vlasov_ghosts!(sim)
-        @timeit sim.timer "Vlasov Stage Update" begin
-            for s in 1:n_sp
-                pl = ms === nothing ? sim.phase : ms.phases[s]
-                qm_s = ms === nothing ? nothing : ms.species[s].qm
-                for lev in 0:(nlev - 1)
-                    ct_imf = sim.obstacle_masks === nothing ? nothing : sim.obstacle_masks[lev + 1]
-                    vlasov_stage_update!(
-                        pl[lev + 1], sim.fields, sim.basis_x, sim.basis_v, grid,
-                        0.5, 0.5, 0.5 * dt_f; dest_field = :f0, src_field = :f, base_field = :f0,
-                        qm_override = qm_s, cell_type_imf = ct_imf,
-                    )
-                end
-                for lev in (nlev - 1):-1:1
-                    reflux_coarse_fine_vlasov!(
-                        pl[lev], pl[lev + 1], sim.basis_x, sim.basis_v, grid, 0.5 * dt_f;
-                        dest_field = :f0, src_field = :f,
-                    )
-                end
-                for lev in 0:(nlev - 1)
-                    ps = pl[lev + 1]
-                    for patch in values(ps.patches)
-                        patch.f, patch.f0 = patch.f0, patch.f
-                    end
-                    if sim.use_limiter
-                        apply_limiter!(ps, sim.basis_x, sim.basis_v, grid; mode = sim.limiter_mode)
-                    end
-                end
-            end
-        end
-        _recompute_all_moments!(sim)
-        _refresh_ohm!(sim; pre_ohm_fn = pre_ohm_fn, post_ohm_fn = post_ohm_fn)
-        _sync_amr_levels!(sim)
     end
 
-    _apply_boundary_hooks_after_vlasov!(sim, dt_f)
-    _recompute_all_moments!(sim)
+    if _apply_boundary_hooks_after_vlasov!(sim, dt_f)
+        _recompute_all_moments!(sim)
+    end
 
     @timeit sim.timer "Field Subcycle" _advance_fields_half!(sim, 0.5 * dt_f, n_half; pre_ohm_fn = pre_ohm_fn, post_ohm_fn = post_ohm_fn)
 
@@ -942,20 +819,13 @@ end
 quasineutral (`mode = :quasineutral`) time step.
 """
 function electrostatic_rk2_step!(sim, dt::Real; mode::Symbol = :poisson, pin_phase_fn = nothing)
-    if sim.grid.is_gpu
-        return AMReX.with_julia_stream(; sync_on_exit = false) do
-            _electrostatic_rk2_step_impl!(sim, dt, mode, pin_phase_fn)
-        end
+    return _with_gpu_stream(sim.grid; sync_on_exit = false) do
+        _electrostatic_rk2_step_impl!(sim, dt, mode, pin_phase_fn)
     end
-    return _electrostatic_rk2_step_impl!(sim, dt, mode, pin_phase_fn)
 end
 
 function _electrostatic_rk2_step_impl!(sim, dt::Real, mode::Symbol, pin_phase_fn)
     dt_f = Float64(dt)
-    grid = sim.grid
-    nlev = n_levels(grid)
-    ms = sim.multispecies
-    n_sp = ms === nothing ? 1 : length(ms.species)
     do_strang = _has_strang_collisions(sim)
 
     if do_strang
@@ -971,31 +841,7 @@ function _electrostatic_rk2_step_impl!(sim, dt::Real, mode::Symbol, pin_phase_fn
         # Stage 1
         pin_phase_fn !== nothing && pin_phase_fn(sim.t)
         _exchange_all_vlasov_ghosts!(sim)
-        for s in 1:n_sp
-            pl = ms === nothing ? sim.phase : ms.phases[s]
-            qm_s = ms === nothing ? nothing : ms.species[s].qm
-            for lev in 0:(nlev - 1)
-                ct_imf = sim.obstacle_masks === nothing ? nothing : sim.obstacle_masks[lev + 1]
-                vlasov_stage_update!(
-                    pl[lev + 1], sim.fields, sim.basis_x, sim.basis_v, grid,
-                    0.0, 1.0, dt_f; dest_field = :f0, src_field = :f, base_field = :f,
-                    qm_override = qm_s, cell_type_imf = ct_imf,
-                )
-            end
-            for lev in (nlev - 1):-1:1
-                reflux_coarse_fine_vlasov!(
-                    pl[lev], pl[lev + 1], sim.basis_x, sim.basis_v, grid, dt_f;
-                    dest_field = :f0, src_field = :f,
-                )
-            end
-            for lev in 0:(nlev - 1)
-                ps = pl[lev + 1]
-                for patch in values(ps.patches)
-                    patch.f, patch.f0 = patch.f0, patch.f
-                end
-                sim.use_limiter && apply_limiter!(ps, sim.basis_x, sim.basis_v, grid; mode = sim.limiter_mode)
-            end
-        end
+        _lowstorage_rk2_vlasov_stage!(sim, 0.0, 1.0, dt_f, :f)
         _recompute_all_moments!(sim)
         _solve_es_field!(sim, mode)
         _sync_amr_levels!(sim)
@@ -1003,39 +849,16 @@ function _electrostatic_rk2_step_impl!(sim, dt::Real, mode::Symbol, pin_phase_fn
         # Stage 2
         pin_phase_fn !== nothing && pin_phase_fn(sim.t + dt_f)
         _exchange_all_vlasov_ghosts!(sim)
-        for s in 1:n_sp
-            pl = ms === nothing ? sim.phase : ms.phases[s]
-            qm_s = ms === nothing ? nothing : ms.species[s].qm
-            for lev in 0:(nlev - 1)
-                ct_imf = sim.obstacle_masks === nothing ? nothing : sim.obstacle_masks[lev + 1]
-                vlasov_stage_update!(
-                    pl[lev + 1], sim.fields, sim.basis_x, sim.basis_v, grid,
-                    0.5, 0.5, 0.5 * dt_f; dest_field = :f0, src_field = :f, base_field = :f0,
-                    qm_override = qm_s, cell_type_imf = ct_imf,
-                )
-            end
-            for lev in (nlev - 1):-1:1
-                reflux_coarse_fine_vlasov!(
-                    pl[lev], pl[lev + 1], sim.basis_x, sim.basis_v, grid, 0.5 * dt_f;
-                    dest_field = :f0, src_field = :f,
-                )
-            end
-            for lev in 0:(nlev - 1)
-                ps = pl[lev + 1]
-                for patch in values(ps.patches)
-                    patch.f, patch.f0 = patch.f0, patch.f
-                end
-                sim.use_limiter && apply_limiter!(ps, sim.basis_x, sim.basis_v, grid; mode = sim.limiter_mode)
-            end
-        end
+        _lowstorage_rk2_vlasov_stage!(sim, 0.5, 0.5, 0.5 * dt_f, :f0)
         _recompute_all_moments!(sim)
     end
 
-    _apply_boundary_hooks_after_vlasov!(sim, dt_f)
+    if _apply_boundary_hooks_after_vlasov!(sim, dt_f)
+        _recompute_all_moments!(sim)
+    end
     if do_strang
         _apply_collisions_and_sources!(sim, 0.5 * dt_f; include_bgk = false)
     end
-    _recompute_all_moments!(sim)
     _solve_es_field!(sim, mode)
     _sync_amr_levels!(sim)
     return nothing

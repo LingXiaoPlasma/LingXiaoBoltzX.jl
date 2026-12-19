@@ -465,8 +465,8 @@ function fill_coarse_fine_mortar_fields!(
     nn = P^ND
     geom_f = AMReX.geometry(grid, lev_fine)
     geom_c = AMReX.geometry(grid, lev_fine - 1)
-    fill_field_ghosts!(mf_coarse, geom_c, P, Val(ND); is_periodic = grid.is_periodic)
-    fill_field_ghosts!(mf_fine, geom_f, P, Val(ND); is_periodic = grid.is_periodic)
+    _cpu_fill_field_ghosts!(mf_coarse, geom_c, P, Val(ND); is_periodic = grid.is_periodic)
+    _cpu_fill_field_ghosts!(mf_fine, geom_f, P, Val(ND); is_periodic = grid.is_periodic)
 
     ng_c = (1, ND >= 2 ? 1 : 0, ND >= 3 ? 1 : 0)
     mf_stage = AMReX.coarsened_multifab(grid.amr, lev_fine, nn, ng_c)
@@ -1214,6 +1214,19 @@ struct AMRMortarPlan
     reqs::AMReX.MPIRequestBuffer
 end
 
+struct _RawF2CReflux
+    fg::Int
+    cg::Int
+    fr::Int
+    cr::Int
+    ax::Int
+    side::Int
+    bc_idx::Int
+    tag::Cint
+    unique_c_sub::Vector{NTuple{3, Int}}
+    child_entries::Vector{NTuple{6, Int}}
+end
+
 function build_amr_mortar_plan(grid::DGGrid{ND}, fine_lev::Int)::AMRMortarPlan where {ND}
     coarse_lev = fine_lev - 1
     myproc = Int(AMReX.parallel_myproc())
@@ -1254,7 +1267,7 @@ function build_amr_mortar_plan(grid::DGGrid{ND}, fine_lev::Int)::AMRMortarPlan w
 
     # Unified coarse faces per (cg, ax, side) owned by myproc (supports multi-box child sets)
     unified_c_sets = Dict{NTuple{3, Int}, Set{NTuple{3, Int}}}()
-    raw_f2c = NamedTuple[]
+    raw_f2c = _RawF2CReflux[]
 
     for fg in 0:(nf_boxes - 1)
         fr = Int(AMReX.get_rank(dm_f, Int64(fg)))
@@ -1364,7 +1377,7 @@ function build_amr_mortar_plan(grid::DGGrid{ND}, fine_lev::Int)::AMRMortarPlan w
                             for (ic, jc, kc, fi, fj, fk, fc, _, _, ch_id) in entries
                     ]
                     f2c_tag = Cint(mod((fg * max(nc_boxes, 1) + cg) * 6 + bc_idx, 32760) + 1)
-                    push!(raw_f2c, (; fg, cg, fr, cr, ax, side, bc_idx, tag = f2c_tag, unique_c_sub = unique_c, child_entries))
+                    push!(raw_f2c, _RawF2CReflux(fg, cg, fr, cr, ax, side, bc_idx, f2c_tag, unique_c, child_entries))
                 end
             end
         end
@@ -2831,7 +2844,7 @@ end
         solve_fields_subcycled!(
             sim.fields, sim.basis_f64, grid, dt_eval, lev;
             n_sub = n_sub, pre_ohm_fn = pre_ohm, post_ohm_fn = post_ohm, stage_flux_fn = stage_flux_fn,
-            Te = sim.Te, gamma_e = sim.gamma_e, electron_model = sim.electron_model,
+            Te = sim.Te, gamma_e = sim.gamma_e, electron_model = Val(sim.electron_model),
             electron_mass = sim.electron_mass, nu_en = sim.nu_en, un = sim.un,
             eta = sim.eta, eta_h = sim.eta_h, upwind_fields = sim.upwind_fields,
             n_floor = sim.n_floor,
@@ -2958,7 +2971,7 @@ function _advance_single_level_hybrid!(
             end
 
             qm_s = ms === nothing ? nothing : ms.species[s].qm
-            ct_imf = sim.obstacle_masks === nothing ? nothing : sim.obstacle_masks[L]
+            ct_imf = _obstacle_mask_for_level(sim, lev)
             vlasov_stage_update!(
                 ps, sim.fields, sim.basis_x, sim.basis_v, grid,
                 cb, cs, cdt; dest_field = :rhs, src_field = :f, base_field = :f0,
@@ -2966,7 +2979,7 @@ function _advance_single_level_hybrid!(
             )
             _swap_patch_f_rhs!(ps)
             if sim.use_limiter
-                apply_limiter!(ps, sim.basis_x, sim.basis_v, grid; mode = sim.limiter_mode)
+                _apply_limiter!(ps, sim.basis_x, sim.basis_v, grid, Val(sim.limiter_mode))
             end
         end
 
@@ -2979,7 +2992,7 @@ function _advance_single_level_hybrid!(
         pre_ohm_fn !== nothing && pre_ohm_fn(lev)
         compute_ohm_electric_field!(
             sim.fields, sim.basis_f64, grid, lev;
-            Te = sim.Te, gamma_e = sim.gamma_e, electron_model = sim.electron_model,
+            Te = sim.Te, gamma_e = sim.gamma_e, electron_model = Val(sim.electron_model),
             electron_mass = sim.electron_mass, nu_en = sim.nu_en, un = sim.un,
             eta = sim.eta, n_floor = sim.n_floor,
         )
@@ -3105,7 +3118,7 @@ function _advance_amr_level_recursive!(
     pre_ohm_fn !== nothing && pre_ohm_fn(lev)
     compute_ohm_electric_field!(
         sim.fields, sim.basis_f64, grid, lev;
-        Te = sim.Te, gamma_e = sim.gamma_e, electron_model = sim.electron_model,
+        Te = sim.Te, gamma_e = sim.gamma_e, electron_model = Val(sim.electron_model),
         electron_mass = sim.electron_mass, nu_en = sim.nu_en, un = sim.un,
         eta = sim.eta, n_floor = sim.n_floor,
     )
@@ -3233,15 +3246,15 @@ function tag_by_density_gradient!(
     d1, d2, d3 = sim.fields.d1[L], sim.fields.d2[L], sim.fields.d3[L]
     nf = sim.n_floor
 
-    fill_field_ghosts!(n_mf, geom, grid.P, Val(ND); is_periodic = per)
-    spatial_derivative_mf!(d1, n_mf, sim.basis_f64, geom, Val(ND), Val(1); is_periodic = per, fill_ghosts = false)
+    _cpu_fill_field_ghosts!(n_mf, geom, grid.P, Val(ND); is_periodic = per)
+    _cpu_spatial_derivative_mf!(d1, n_mf, sim.basis_f64, geom, Val(ND), Val(1); is_periodic = per, fill_ghosts = false)
     if ND >= 2
-        spatial_derivative_mf!(d2, n_mf, sim.basis_f64, geom, Val(ND), Val(2); is_periodic = per, fill_ghosts = false)
+        _cpu_spatial_derivative_mf!(d2, n_mf, sim.basis_f64, geom, Val(ND), Val(2); is_periodic = per, fill_ghosts = false)
     else
         AMReX.set_val!(d2, 0.0)
     end
     if ND >= 3
-        spatial_derivative_mf!(d3, n_mf, sim.basis_f64, geom, Val(ND), Val(3); is_periodic = per, fill_ghosts = false)
+        _cpu_spatial_derivative_mf!(d3, n_mf, sim.basis_f64, geom, Val(ND), Val(3); is_periodic = per, fill_ghosts = false)
     else
         AMReX.set_val!(d3, 0.0)
     end
@@ -3279,32 +3292,6 @@ function tag_by_density_gradient!(
     return nothing
 end
 
-# 1D highest-degree orthonormal Legendre mode evaluated at P GLL nodes
-function _highest_legendre_mode(ξ::SVector{P, Float64}) where {P}
-    p_deg = P - 1
-    vals = Vector{Float64}(undef, P)
-    for i in 1:P
-        x = ξ[i]
-        if p_deg == 0
-            vals[i] = 1.0
-        elseif p_deg == 1
-            vals[i] = x
-        else
-            pm2 = 1.0
-            pm1 = x
-            pk = x
-            for k in 2:p_deg
-                pk = ((2k - 1) * x * pm1 - (k - 1) * pm2) / k
-                pm2 = pm1
-                pm1 = pk
-            end
-            vals[i] = pk
-        end
-    end
-    # Normalize in discrete GLL L² inner product
-    return vals
-end
-
 """
     tag_by_modal_sensor!(sim, lev, tags; field=:n, threshold=1e-2)
 
@@ -3324,9 +3311,8 @@ function tag_by_modal_sensor!(
     mf = getfield(sim.fields, field)[L]
     basis = sim.basis_f64
     w = basis.w
-    phi_hi = _highest_legendre_mode(basis.ξ)
-    norm_hi = sum(w[a] * phi_hi[a]^2 for a in 1:P)
-    inv_norm_hi = 1.0 / max(norm_hi, 1.0e-30)
+    phi_hi = basis.modal_hi
+    inv_norm_hi = 1.0 / max(sum(w[a] * phi_hi[a]^2 for a in 1:P), 1.0e-30)
     thresh = Float64(threshold)
 
     AMReX.each_fab(tags) do mfi, vbx, tarr

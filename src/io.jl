@@ -19,12 +19,6 @@ struct SimulationDiagnostics
     f_max::Float64
 end
 
-"""
-    compute_diagnostics(sim; lev=0) -> SimulationDiagnostics
-
-Compute global MPI-reduced total mass, momentum, kinetic energy, magnetic energy,
-electric energy, and extrema of `f` on AMR level `lev`.
-"""
 function _diag_phase_patch(
         patch::PhasePatch{ND, FT},
         w_sp::SVector{NN, Float64},
@@ -79,6 +73,12 @@ function _diag_phase_patch(
     return loc_mass, loc_px, loc_py, loc_pz, loc_ke, loc_fmin, loc_fmax
 end
 
+"""
+    compute_diagnostics(sim; lev=0) -> SimulationDiagnostics
+
+Compute global MPI-reduced total mass, momentum, kinetic energy, magnetic energy,
+electric energy, and extrema of `f` on AMR level `lev`.
+"""
 function compute_diagnostics(sim; lev::Int = 0)::SimulationDiagnostics
     return _compute_diagnostics_typed(sim, sim.grid, sim.basis_f64, sim.basis_v, lev)
 end
@@ -98,28 +98,10 @@ function _compute_diagnostics_typed(
     vol_x = prod(d -> dx[d] * 0.5, 1:ND)
     vol_v = Float64(grid.dv[1] * grid.dv[2] * grid.dv[3]) * 0.125
 
-    wx = basis_f64.w
     wv = SVector{Pv, Float64}(basis_v.w)
     ξv = SVector{Pv, Float64}(basis_v.ξ)
     NN = P^ND
-
-    w_sp = if ND == 1
-        SVector{NN, Float64}(wx)
-    elseif ND == 2
-        SVector{NN, Float64}(ntuple(s -> wx[(s - 1) % P + 1] * wx[(s - 1) ÷ P + 1], Val(NN)))
-    else
-        SVector{NN, Float64}(
-            ntuple(
-                s -> begin
-                    ax = (s - 1) % P + 1
-                    rem = (s - 1) ÷ P
-                    ay = rem % P + 1
-                    az = rem ÷ P + 1
-                    wx[ax] * wx[ay] * wx[az]
-                end, Val(NN)
-            )
-        )
-    end
+    w_sp = spatial_node_weights(basis_f64, Val(ND))
 
     loc_mass = 0.0
     loc_px = 0.0; loc_py = 0.0; loc_pz = 0.0
@@ -193,22 +175,7 @@ function write_dg_plotfile(filename::AbstractString, sim; hdf5::Bool = false)
     nn = P^ND
     nlev = n_levels(grid)
 
-    wx = sim.basis_f64.w
-    inv_vol_ref = 1.0 / (2.0^ND)
-    w_avg = Vector{Float64}(undef, nn)
-    if ND == 1
-        for ax in 1:P
-            w_avg[ax] = wx[ax] * inv_vol_ref
-        end
-    elseif ND == 2
-        for ay in 1:P, ax in 1:P
-            w_avg[node_index_2d(ax, ay, P)] = wx[ax] * wx[ay] * inv_vol_ref
-        end
-    else
-        for az in 1:P, ay in 1:P, ax in 1:P
-            w_avg[node_index_3d(ax, ay, az, P)] = wx[ax] * wx[ay] * wx[az] * inv_vol_ref
-        end
-    end
+    w_avg = spatial_node_weights(sim.basis_f64, Val(ND)) .* (1.0 / (2.0^ND))
 
     varnames = ["Bx", "By", "Bz", "Ex", "Ey", "Ez", "n", "ux", "uy", "uz"]
     mfs = Vector{AMReX.JlMultiFabAllocated}(undef, nlev)
@@ -309,27 +276,16 @@ function save_checkpoint(dir::AbstractString, sim)
     end
 
     ms = sim.multispecies
-    if ms === nothing
-        for lev in 0:(nlev - 1)
-            ldir = joinpath(d, "Level_$(lev)")
-            mkpath(ldir)
-            for (gid, p) in sim.phase[lev + 1].patches
-                LingXiaoIO.save_checkpoint(
-                    joinpath(ldir, "phase_box_$(gid).jld2"),
-                    _pack_phase_patch_dict(p),
-                )
-            end
-        end
-    else
-        for s in 1:length(ms.species), lev in 0:(nlev - 1)
-            ldir = joinpath(d, "Level_$(lev)")
-            mkpath(ldir)
-            for (gid, p) in ms.phases[s][lev + 1].patches
-                LingXiaoIO.save_checkpoint(
-                    joinpath(ldir, "phase_sp$(s)_box_$(gid).jld2"),
-                    _pack_phase_patch_dict(p),
-                )
-            end
+    phase_lists = ms === nothing ? (sim.phase,) : ms.phases
+    for (s, pl) in enumerate(phase_lists), lev in 0:(nlev - 1)
+        ldir = joinpath(d, "Level_$(lev)")
+        mkpath(ldir)
+        prefix = ms === nothing ? "phase_box_" : "phase_sp$(s)_box_"
+        for (gid, p) in pl[lev + 1].patches
+            LingXiaoIO.save_checkpoint(
+                joinpath(ldir, "$(prefix)$(gid).jld2"),
+                _pack_phase_patch_dict(p),
+            )
         end
     end
 
@@ -384,25 +340,15 @@ function load_checkpoint!(dir::AbstractString, sim; restore_hierarchy::Bool = tr
         sim.dt = Float64(meta["dt"])
 
         ms = sim.multispecies
-        if ms === nothing
-            for lev in 0:(nlev - 1)
-                ps = sim.phase[lev + 1]
-                for (gid, patch) in ps.patches
-                    box_path = joinpath(d, "Level_$(lev)", "phase_box_$(gid).jld2")
-                    isfile(box_path) || throw(ArgumentError("Missing phase box checkpoint: $box_path"))
-                    pdata = LingXiaoIO.load_checkpoint(box_path)
-                    _unpack_phase_patch!(patch, pdata, sim.grid.periodic_v)
-                end
-            end
-        else
-            for s in 1:length(ms.species), lev in 0:(nlev - 1)
-                ps = ms.phases[s][lev + 1]
-                for (gid, patch) in ps.patches
-                    box_path = joinpath(d, "Level_$(lev)", "phase_sp$(s)_box_$(gid).jld2")
-                    isfile(box_path) || throw(ArgumentError("Missing phase box checkpoint: $box_path"))
-                    pdata = LingXiaoIO.load_checkpoint(box_path)
-                    _unpack_phase_patch!(patch, pdata, sim.grid.periodic_v)
-                end
+        phase_lists = ms === nothing ? (sim.phase,) : ms.phases
+        for (s, pl) in enumerate(phase_lists), lev in 0:(nlev - 1)
+            ps = pl[lev + 1]
+            prefix = ms === nothing ? "phase_box_" : "phase_sp$(s)_box_"
+            for (gid, patch) in ps.patches
+                box_path = joinpath(d, "Level_$(lev)", "$(prefix)$(gid).jld2")
+                isfile(box_path) || throw(ArgumentError("Missing phase box checkpoint: $box_path"))
+                pdata = LingXiaoIO.load_checkpoint(box_path)
+                _unpack_phase_patch!(patch, pdata, sim.grid.periodic_v)
             end
         end
         return sim

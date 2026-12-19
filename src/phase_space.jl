@@ -693,7 +693,7 @@ function exchange_vlasov_ghosts!(
         grid::DGGrid{ND};
         bc_type::Symbol = :outflow,
     ) where {ND, FT}
-    if !isempty(ps.patch_list) && _is_gpu_patch(ps.patch_list[1])
+    if _is_gpu_ps(ps)
         return _gpu_exchange_vlasov_ghosts!(ps, geom, grid; bc_type = bc_type)
     end
     P, Pv = grid.P, grid.Pv
@@ -790,7 +790,7 @@ function _pack_mpi_send_face!(
     return nothing
 end
 
-const _MIN_FACE_BATCH = 512
+const _MIN_FACE_BATCH = 128
 
 @inline function _pack_mpi_send_face_item!(
         idx::Int, buf, f, coords, blist, fc_to_slot, full::Bool,
@@ -1054,6 +1054,33 @@ function _copy_face_multipatch!(
     return nothing
 end
 
+@inline function _find_covering_patch(
+        patch_list::Vector{PP},
+        src::PP,
+        target_ax::Int,
+        ::Val{AX},
+    ) where {ND, FT, PP <: PhasePatch{ND, FT}, AX}
+    @inbounds for p in patch_list
+        if AX == 1
+            if (target_ax in p.rx) && (first(src.ry) >= first(p.ry)) && (last(src.ry) <= last(p.ry)) &&
+                    (first(src.rz) >= first(p.rz)) && (last(src.rz) <= last(p.rz))
+                return p
+            end
+        elseif AX == 2
+            if (target_ax in p.ry) && (first(src.rx) >= first(p.rx)) && (last(src.rx) <= last(p.rx)) &&
+                    (first(src.rz) >= first(p.rz)) && (last(src.rz) <= last(p.rz))
+                return p
+            end
+        else
+            if (target_ax in p.rz) && (first(src.rx) >= first(p.rx)) && (last(src.rx) <= last(p.rx)) &&
+                    (first(src.ry) >= first(p.ry)) && (last(src.ry) <= last(p.ry))
+                return p
+            end
+        end
+    end
+    return nothing
+end
+
 function _exchange_axis_local!(
         patch_list::Vector{PP},
         vnd::Val{ND},
@@ -1091,7 +1118,12 @@ function _exchange_axis_local!(
                 if single_patch
                     _copy_face_direct!(src.f_bc[bc_hi_idx], f, coords, blist_lo, Nv, src.rx, src.ry, src.rz, vnd, vax, 1, P, Pv, nf)
                 else
-                    _copy_face_multipatch!(patch_list, f, coords, blist_lo, Nv, target_ax, bc_hi_idx, vnd, vax, 1, P, Pv, nf)
+                    dst = _find_covering_patch(patch_list, src, target_ax, vax)
+                    if dst !== nothing
+                        _copy_face_direct!(dst.f_bc[bc_hi_idx], f, coords, blist_lo, Nv, dst.rx, dst.ry, dst.rz, vnd, vax, 1, P, Pv, nf)
+                    else
+                        _copy_face_multipatch!(patch_list, f, coords, blist_lo, Nv, target_ax, bc_hi_idx, vnd, vax, 1, P, Pv, nf)
+                    end
                 end
             end
         end
@@ -1109,7 +1141,12 @@ function _exchange_axis_local!(
                 if single_patch
                     _copy_face_direct!(src.f_bc[bc_lo_idx], f, coords, blist_hi, Nv, src.rx, src.ry, src.rz, vnd, vax, P, P, Pv, nf)
                 else
-                    _copy_face_multipatch!(patch_list, f, coords, blist_hi, Nv, target_ax, bc_lo_idx, vnd, vax, P, P, Pv, nf)
+                    dst = _find_covering_patch(patch_list, src, target_ax, vax)
+                    if dst !== nothing
+                        _copy_face_direct!(dst.f_bc[bc_lo_idx], f, coords, blist_hi, Nv, dst.rx, dst.ry, dst.rz, vnd, vax, P, P, Pv, nf)
+                    else
+                        _copy_face_multipatch!(patch_list, f, coords, blist_hi, Nv, target_ax, bc_lo_idx, vnd, vax, P, P, Pv, nf)
+                    end
                 end
             end
         end
@@ -1173,7 +1210,7 @@ function activate_halo_blocks!(
         grid::DGGrid{ND};
         f_spawn::Real = 1.0e-7,
     )::Int where {ND, FT}
-    if !isempty(ps.patch_list) && _is_gpu_patch(ps.patch_list[1])
+    if _is_gpu_ps(ps)
         return _gpu_activate_halo_blocks!(ps, grid; f_spawn = f_spawn)
     end
     nvx, nvy, nvz = grid.Nv
@@ -1258,7 +1295,7 @@ function prune_empty_blocks!(
         grid::DGGrid{ND};
         f_prune::Real = 1.0e-9,
     )::Int where {ND, FT}
-    if !isempty(ps.patch_list) && _is_gpu_patch(ps.patch_list[1])
+    if _is_gpu_ps(ps)
         return _gpu_prune_empty_blocks!(ps, grid; f_prune = f_prune)
     end
     thresh = FT(f_prune)
@@ -1325,7 +1362,7 @@ function set_cells_maxwellian!(
         pred_fn::F;
         f_thresh::Real = 1.0e-7,
     ) where {ND, FT, P, Pv, F}
-    if (!isempty(ps.patch_list) && _is_gpu_patch(ps.patch_list[1])) || grid.is_gpu
+    if _is_gpu_ps(ps) || grid.is_gpu
         return _gpu_set_cells_maxwellian!(
             ps, basis_x, basis_v, grid, n_mf, ux_mf, uy_mf, uz_mf, vth_mf,
             cell_status_mf, pred_fn; f_thresh = f_thresh,

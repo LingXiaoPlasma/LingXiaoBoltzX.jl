@@ -102,6 +102,39 @@ function solve_poisson_1d!(
     return nothing
 end
 
+function _grad_phi_to_E!(
+        fields::DGHybridFields{ND},
+        basis::GLLBasis{P, Float64},
+        grid::DGGrid{ND, GPU},
+        lev::Int;
+        E0::SVector{3, Float64} = SVector{3, Float64}(0.0, 0.0, 0.0),
+    ) where {ND, P, GPU}
+    L = lev + 1
+    nn = fields.n_nodes
+    geom = AMReX.geometry(grid, lev)
+    per = grid.is_periodic
+    vg = Val(GPU)
+    _fill_field_ghosts!(fields.Phi[L], geom, P, Val(ND), vg; is_periodic = per)
+    _spatial_derivative_mf!(fields.Ex[L], fields.Phi[L], basis, geom, Val(ND), Val(1), vg; is_periodic = per, fill_ghosts = false)
+    AMReX.scale!(fields.Ex[L], -1.0)
+    E0[1] != 0.0 && AMReX.plus_val!(fields.Ex[L], E0[1], Int32(0), Int32(nn), Int32(0))
+    if ND >= 2
+        _spatial_derivative_mf!(fields.Ey[L], fields.Phi[L], basis, geom, Val(ND), Val(2), vg; is_periodic = per, fill_ghosts = false)
+        AMReX.scale!(fields.Ey[L], -1.0)
+        E0[2] != 0.0 && AMReX.plus_val!(fields.Ey[L], E0[2], Int32(0), Int32(nn), Int32(0))
+    else
+        AMReX.set_val!(fields.Ey[L], E0[2])
+    end
+    if ND >= 3
+        _spatial_derivative_mf!(fields.Ez[L], fields.Phi[L], basis, geom, Val(ND), Val(3), vg; is_periodic = per, fill_ghosts = false)
+        AMReX.scale!(fields.Ez[L], -1.0)
+        E0[3] != 0.0 && AMReX.plus_val!(fields.Ez[L], E0[3], Int32(0), Int32(nn), Int32(0))
+    else
+        AMReX.set_val!(fields.Ez[L], E0[3])
+    end
+    return nothing
+end
+
 """
     solve_poisson_amrex!(fields, basis, grid, lev=0; n_bg=1.0, reltol=1e-10)
 
@@ -126,22 +159,7 @@ function solve_poisson_amrex!(
     dm = AMReX.dist_map(grid, lev)
     nbg = Float64(n_bg)
 
-    wx = basis.w
-    inv_vol = 1.0 / (2.0^ND)
-    w_avg = Vector{Float64}(undef, nn)
-    if ND == 1
-        for ax in 1:P
-            w_avg[ax] = wx[ax] * inv_vol
-        end
-    elseif ND == 2
-        for ay in 1:P, ax in 1:P
-            w_avg[node_index_2d(ax, ay, P)] = wx[ax] * wx[ay] * inv_vol
-        end
-    else
-        for az in 1:P, ay in 1:P, ax in 1:P
-            w_avg[node_index_3d(ax, ay, az, P)] = wx[ax] * wx[ay] * wx[az] * inv_vol
-        end
-    end
+    w_avg = spatial_node_weights(basis, Val(ND)) .* (1.0 / (2.0^ND))
 
     rhs_cc = AMReX.MultiFab(ba, dm, 1, 0)
     sol_cc = AMReX.MultiFab(ba, dm, 1, 1)
@@ -175,22 +193,7 @@ function solve_poisson_amrex!(
             phi_arr[i, j, k, sp] = s_arr[i, j, k, 1]
         end
     end
-    per = grid.is_periodic
-    fill_field_ghosts!(fields.Phi[L], geom, P, Val(ND); is_periodic = per)
-    spatial_derivative_mf!(fields.Ex[L], fields.Phi[L], basis, geom, Val(ND), Val(1); is_periodic = per, fill_ghosts = false)
-    AMReX.scale!(fields.Ex[L], -1.0)
-    if ND >= 2
-        spatial_derivative_mf!(fields.Ey[L], fields.Phi[L], basis, geom, Val(ND), Val(2); is_periodic = per, fill_ghosts = false)
-        AMReX.scale!(fields.Ey[L], -1.0)
-    else
-        AMReX.set_val!(fields.Ey[L], 0.0)
-    end
-    if ND >= 3
-        spatial_derivative_mf!(fields.Ez[L], fields.Phi[L], basis, geom, Val(ND), Val(3); is_periodic = per, fill_ghosts = false)
-        AMReX.scale!(fields.Ez[L], -1.0)
-    else
-        AMReX.set_val!(fields.Ez[L], 0.0)
-    end
+    _grad_phi_to_E!(fields, basis, grid, lev)
     return nothing
 end
 
@@ -258,21 +261,7 @@ function solve_poisson!(
     sol .-= sum(sol) / max(1, n_dof)
     _vec_to_mf!(fields.Phi[L], sol, nn)
 
-    fill_field_ghosts!(fields.Phi[L], geom, P, Val(ND); is_periodic = per)
-    spatial_derivative_mf!(fields.Ex[L], fields.Phi[L], basis, geom, Val(ND), Val(1); is_periodic = per, fill_ghosts = false)
-    AMReX.scale!(fields.Ex[L], -1.0)
-    if ND >= 2
-        spatial_derivative_mf!(fields.Ey[L], fields.Phi[L], basis, geom, Val(ND), Val(2); is_periodic = per, fill_ghosts = false)
-        AMReX.scale!(fields.Ey[L], -1.0)
-    else
-        AMReX.set_val!(fields.Ey[L], 0.0)
-    end
-    if ND >= 3
-        spatial_derivative_mf!(fields.Ez[L], fields.Phi[L], basis, geom, Val(ND), Val(3); is_periodic = per, fill_ghosts = false)
-        AMReX.scale!(fields.Ez[L], -1.0)
-    else
-        AMReX.set_val!(fields.Ez[L], 0.0)
-    end
+    _grad_phi_to_E!(fields, basis, grid, lev)
     return nothing
 end
 
@@ -320,10 +309,10 @@ function solve_quasineutral!(
     dnx = allocate_field_mf(grid, lev, nn, 1)
     dny = allocate_field_mf(grid, lev, nn, 1)
     dnz = allocate_field_mf(grid, lev, nn, 1)
-    fill_field_ghosts!(fields.n[L], geom, P, Val(ND); is_periodic = per)
-    spatial_derivative_mf!(dnx, fields.n[L], basis, geom, Val(ND), Val(1); is_periodic = per, fill_ghosts = false)
-    ND >= 2 && spatial_derivative_mf!(dny, fields.n[L], basis, geom, Val(ND), Val(2); is_periodic = per, fill_ghosts = false)
-    ND >= 3 && spatial_derivative_mf!(dnz, fields.n[L], basis, geom, Val(ND), Val(3); is_periodic = per, fill_ghosts = false)
+    _cpu_fill_field_ghosts!(fields.n[L], geom, P, Val(ND); is_periodic = per)
+    _cpu_spatial_derivative_mf!(dnx, fields.n[L], basis, geom, Val(ND), Val(1); is_periodic = per, fill_ghosts = false)
+    ND >= 2 && _cpu_spatial_derivative_mf!(dny, fields.n[L], basis, geom, Val(ND), Val(2); is_periodic = per, fill_ghosts = false)
+    ND >= 3 && _cpu_spatial_derivative_mf!(dnz, fields.n[L], basis, geom, Val(ND), Val(3); is_periodic = per, fill_ghosts = false)
 
     # Assemble RHS flux F_rhs = n (u_i - u_n) + n μ_e E0 + T_e μ_e ∇n, then take ∇ · F_rhs
     fx = allocate_field_mf(grid, lev, nn, 1)
@@ -355,13 +344,13 @@ function solve_quasineutral!(
 
     rhs_mf = allocate_field_mf(grid, lev, nn, 1)
     tmp = allocate_field_mf(grid, lev, nn, 1)
-    spatial_derivative_mf!(rhs_mf, fx, basis, geom, Val(ND), Val(1); is_periodic = per)
+    _cpu_spatial_derivative_mf!(rhs_mf, fx, basis, geom, Val(ND), Val(1); is_periodic = per)
     if ND >= 2
-        spatial_derivative_mf!(tmp, fy, basis, geom, Val(ND), Val(2); is_periodic = per)
+        _cpu_spatial_derivative_mf!(tmp, fy, basis, geom, Val(ND), Val(2); is_periodic = per)
         AMReX.saxpy!(rhs_mf, 1.0, tmp, 0, 0, nn, 0)
     end
     if ND >= 3
-        spatial_derivative_mf!(tmp, fz, basis, geom, Val(ND), Val(3); is_periodic = per)
+        _cpu_spatial_derivative_mf!(tmp, fz, basis, geom, Val(ND), Val(3); is_periodic = per)
         AMReX.saxpy!(rhs_mf, 1.0, tmp, 0, 0, nn, 0)
     end
 
@@ -377,15 +366,15 @@ function solve_quasineutral!(
 
     function matvec!(y, x)
         _vec_to_mf!(phi_mf, x, nn)
-        fill_field_ghosts!(phi_mf, geom, P, Val(ND); is_periodic = per)
-        spatial_derivative_mf!(dpx, phi_mf, basis, geom, Val(ND), Val(1); is_periodic = per, fill_ghosts = false)
+        _cpu_fill_field_ghosts!(phi_mf, geom, P, Val(ND); is_periodic = per)
+        _cpu_spatial_derivative_mf!(dpx, phi_mf, basis, geom, Val(ND), Val(1); is_periodic = per, fill_ghosts = false)
         if ND >= 2
-            spatial_derivative_mf!(dpy, phi_mf, basis, geom, Val(ND), Val(2); is_periodic = per, fill_ghosts = false)
+            _cpu_spatial_derivative_mf!(dpy, phi_mf, basis, geom, Val(ND), Val(2); is_periodic = per, fill_ghosts = false)
         else
             AMReX.set_val!(dpy, 0.0)
         end
         if ND >= 3
-            spatial_derivative_mf!(dpz, phi_mf, basis, geom, Val(ND), Val(3); is_periodic = per, fill_ghosts = false)
+            _cpu_spatial_derivative_mf!(dpz, phi_mf, basis, geom, Val(ND), Val(3); is_periodic = per, fill_ghosts = false)
         else
             AMReX.set_val!(dpz, 0.0)
         end
@@ -410,13 +399,13 @@ function solve_quasineutral!(
                 fza[i, j, k, c] = flux[3]
             end
         end
-        spatial_derivative_mf!(rhs_mf, fx, basis, geom, Val(ND), Val(1); is_periodic = per)
+        _cpu_spatial_derivative_mf!(rhs_mf, fx, basis, geom, Val(ND), Val(1); is_periodic = per)
         if ND >= 2
-            spatial_derivative_mf!(tmp, fy, basis, geom, Val(ND), Val(2); is_periodic = per)
+            _cpu_spatial_derivative_mf!(tmp, fy, basis, geom, Val(ND), Val(2); is_periodic = per)
             AMReX.saxpy!(rhs_mf, 1.0, tmp, 0, 0, nn, 0)
         end
         if ND >= 3
-            spatial_derivative_mf!(tmp, fz, basis, geom, Val(ND), Val(3); is_periodic = per)
+            _cpu_spatial_derivative_mf!(tmp, fz, basis, geom, Val(ND), Val(3); is_periodic = per)
             AMReX.saxpy!(rhs_mf, 1.0, tmp, 0, 0, nn, 0)
         end
         _mf_to_vec!(y, rhs_mf, nn)
@@ -429,20 +418,6 @@ function solve_quasineutral!(
     sol .-= sum(sol) / max(1, n_dof)
     _vec_to_mf!(fields.Phi[L], sol, nn)
 
-    fill_field_ghosts!(fields.Phi[L], geom, P, Val(ND); is_periodic = per)
-    spatial_derivative_mf!(fields.Ex[L], fields.Phi[L], basis, geom, Val(ND), Val(1); is_periodic = per, fill_ghosts = false)
-    AMReX.scale!(fields.Ex[L], -1.0); AMReX.plus_val!(fields.Ex[L], e0[1], Int32(0), Int32(nn), Int32(0))
-    if ND >= 2
-        spatial_derivative_mf!(fields.Ey[L], fields.Phi[L], basis, geom, Val(ND), Val(2); is_periodic = per, fill_ghosts = false)
-        AMReX.scale!(fields.Ey[L], -1.0); AMReX.plus_val!(fields.Ey[L], e0[2], Int32(0), Int32(nn), Int32(0))
-    else
-        AMReX.set_val!(fields.Ey[L], e0[2])
-    end
-    if ND >= 3
-        spatial_derivative_mf!(fields.Ez[L], fields.Phi[L], basis, geom, Val(ND), Val(3); is_periodic = per, fill_ghosts = false)
-        AMReX.scale!(fields.Ez[L], -1.0); AMReX.plus_val!(fields.Ez[L], e0[3], Int32(0), Int32(nn), Int32(0))
-    else
-        AMReX.set_val!(fields.Ez[L], e0[3])
-    end
+    _grad_phi_to_E!(fields, basis, grid, lev; E0 = e0)
     return nothing
 end

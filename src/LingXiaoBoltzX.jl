@@ -17,17 +17,17 @@ Architecture:
 """
 module LingXiaoBoltzX
 
-using AMReX: AMReX, MPIDistVector, build_amrcore, cache_level_geometries, ensure_amrex_init,
+using AMReX: AMReX, build_amrcore, cache_level_geometries, ensure_amrex_init,
     finest_level, n_levels, solve_cell_poisson_mlmg!
 using Adapt: Adapt
 using Exosphere: ExosphereProfile, exosphere_profile
 using JLD2: JLD2
 using KernelAbstractions
 using Krylov: Krylov
-using LinearAlgebra: LAPACK, LinearAlgebra, I, Symmetric, cholesky, cross, dot, issuccess, norm
+using LinearAlgebra: LAPACK, LinearAlgebra, cross, dot, norm
 using LingXiaoBase: @_cpu_batch, AbstractAMReXGrid, AbstractCallback, AbstractObstacle, AbstractPlasmaSimulation,
-    AbstractPlasmaSpecies, AbstractPlasmaUnits, AbstractUnitSystem, CylinderShape, EllipsoidShape, GLLBasis, GLLMortar,
-    HybridUnits, LingXiaoBase, NormalizedUnits, SphereShape, cell_node_coord, contains_point, cuda_backend, geo_shape,
+    AbstractPlasmaSpecies, AbstractUnitSystem, CylinderShape, EllipsoidShape, GLLBasis, GLLMortar,
+    HybridUnits, LingXiaoBase, NormalizedUnits, SphereShape, contains_point, cuda_backend, geo_shape,
     gll_basis, gll_mortar, ndim_spatial, node_index_1d, node_index_2d, node_index_3d, reallocate_fields!,
     signed_distance, spatial_node_weights, step!, surface_normal, to_normalized_B, to_normalized_E,
     to_normalized_density, to_normalized_length, to_normalized_time, to_normalized_velocity,
@@ -38,7 +38,7 @@ using MagnetostaticsCore: AbstractMagneticField
 using MuladdMacro: @muladd
 using PrecompileTools: @setup_workload, @compile_workload
 using StaticArrays
-using TimerOutputs: TimerOutput, @timeit, reset_timer!, print_timer
+using TimerOutputs: TimerOutput, @timeit
 using WriteVTK: WriteVTK
 
 include("normalization.jl")

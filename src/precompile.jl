@@ -83,14 +83,9 @@ function _precompile_dim(::Val{ND}, ::Val{P}, ::Val{Pv}) where {ND, P, Pv}
         )
     end
 
-    # 5. Positivity limiters (trigger negative-node branch as well)
+    # 5. Default positivity limiter (trigger negative-node branch as well)
     patch.f[1, 1, 1, 1, 1] = -0.05
     _zhang_shu_patch!(patch, bx.w, bv.w, 1.0e-12, 1.0 / (2.0^(ND + 3)), nn)
-    patch.f[1, 1, 1, 1, 1] = -0.05
-    _subcell_patch!(patch, bx.w, bv.w, 1.0e-12)
-    patch.f[1, 1, 1, 1, 1] = -0.05
-    s_dv, c0 = _mp_normalize_dv2(dv, FT)
-    _moment_preserving_patch!(patch, bx.w, bv.ξ, bv.w, s_dv, c0, 1.0e-12)
     return nothing
 end
 
@@ -143,15 +138,17 @@ end
         # Signature-only precompilation for AMReX-backed high-level drivers
         # (compiles Julia methods & closures without calling AMReX.amrex_init)
         precompile(Simulation, ())
+        DefaultMode = _SimMode{:ssprk3, :explicit_rk3, :isothermal, :zhang_shu, false, false, false}
         for (ND, P, Pv) in ((1, 4, 4), (2, 4, 4), (2, 3, 3), (3, 4, 4))
             Mx = SMatrix{P, P, Float64, P * P}
             Mv = SMatrix{Pv, Pv, Float64, Pv * Pv}
+            GridT = DGGrid{ND, false}
             PP = PhasePatch{ND, Float64, KernelAbstractions.CPU, Array{Float64, 5}, Array{Float64, 6}, Matrix{Int32}, Vector{Int}}
             PS = PhaseSpaceLevel{ND, Float64, PP, Nothing}
-            SimT = Simulation{ND, Float64, P, Pv, Mx, Mv, Mx, NormalizedUnits, Nothing, Nothing, Nothing, Nothing, Nothing, Nothing, Nothing, KernelAbstractions.CPU, PS}
+            SimT = Simulation{ND, Float64, P, Pv, Mx, Mv, Mx, NormalizedUnits, Nothing, Nothing, Nothing, Nothing, Nothing, Nothing, Nothing, KernelAbstractions.CPU, PS, false, DefaultMode}
             precompile(DGGrid{ND}, (NTuple{ND, Int}, NTuple{ND, Tuple{Float64, Float64}}, NTuple{3, Int}, NTuple{3, Tuple{Float64, Float64}}))
-            precompile(DGHybridFields, (DGGrid{ND},))
-            precompile(PhaseSpaceLevel, (Type{Float64}, DGGrid{ND}, Int))
+            precompile(DGHybridFields, (GridT,))
+            precompile(PhaseSpaceLevel, (Type{Float64}, GridT, Int))
             precompile(
                 Core.kwcall, (
                     NamedTuple{
@@ -164,46 +161,46 @@ end
             precompile(step!, (SimT,))
             precompile(Core.kwcall, (NamedTuple{(:dt,), Tuple{Float64}}, typeof(step!), SimT))
             precompile(ssp_rk3_hybrid_step!, (SimT, Float64))
-            precompile(ssp_rk2_lowstorage_hybrid_step!, (SimT, Float64))
             precompile(compute_vlasov_dt, (SimT,))
             precompile(compute_diagnostics, (SimT,))
             precompile(init_maxwellian!, (SimT,))
+            precompile(_post_init_moments_and_fields!, (SimT,))
             precompile(
                 vlasov_stage_update!, (
-                    PhaseSpaceLevel{ND, Float64}, DGHybridFields{ND},
+                    PS, DGHybridFields{ND},
                     GLLBasis{P, Float64, Mx},
                     GLLBasis{Pv, Float64, Mv},
-                    DGGrid{ND}, Float64, Float64, Float64,
+                    GridT, Float64, Float64, Float64,
                 )
             )
             precompile(
                 compute_moments!, (
-                    DGHybridFields{ND}, PhaseSpaceLevel{ND, Float64},
+                    DGHybridFields{ND}, PS,
                     GLLBasis{Pv, Float64, Mv},
-                    DGGrid{ND},
+                    GridT,
                 )
             )
             precompile(
                 compute_ohm_electric_field!, (
                     DGHybridFields{ND}, GLLBasis{P, Float64, Mx},
-                    DGGrid{ND}, Int,
+                    GridT, Int,
                 )
             )
             precompile(
                 solve_fields_subcycled!, (
                     DGHybridFields{ND}, GLLBasis{P, Float64, Mx},
-                    DGGrid{ND}, Float64, Int,
+                    GridT, Float64, Int,
                 )
             )
             precompile(
                 faraday_glm_rhs!, (
                     DGHybridFields{ND}, GLLBasis{P, Float64, Mx},
-                    DGGrid{ND}, Int,
+                    GridT, Int,
                 )
             )
             precompile(
                 exchange_vlasov_ghosts!, (
-                    PhaseSpaceLevel{ND, Float64}, AMReX.JlGeometry, DGGrid{ND},
+                    PS, AMReX.JlGeometryAllocated, GridT,
                 )
             )
         end
@@ -212,9 +209,9 @@ end
         PP1 = PhasePatch{1, Float64, KernelAbstractions.CPU, Array{Float64, 5}, Array{Float64, 6}, Matrix{Int32}, Vector{Int}}
         PP2 = PhasePatch{2, Float64, KernelAbstractions.CPU, Array{Float64, 5}, Array{Float64, 6}, Matrix{Int32}, Vector{Int}}
         PP3 = PhasePatch{3, Float64, KernelAbstractions.CPU, Array{Float64, 5}, Array{Float64, 6}, Matrix{Int32}, Vector{Int}}
-        precompile(init_alfven_wave_1d!, (Simulation{1, Float64, 4, 4, M4, M4, M4, NormalizedUnits, Nothing, Nothing, Nothing, Nothing, Nothing, Nothing, Nothing, KernelAbstractions.CPU, PhaseSpaceLevel{1, Float64, PP1, Nothing}},))
-        precompile(init_alfven_wave_2d!, (Simulation{2, Float64, 4, 4, M4, M4, M4, NormalizedUnits, Nothing, Nothing, Nothing, Nothing, Nothing, Nothing, Nothing, KernelAbstractions.CPU, PhaseSpaceLevel{2, Float64, PP2, Nothing}},))
-        precompile(init_alfven_wave_2d!, (Simulation{2, Float64, 3, 3, M3, M3, M3, NormalizedUnits, Nothing, Nothing, Nothing, Nothing, Nothing, Nothing, Nothing, KernelAbstractions.CPU, PhaseSpaceLevel{2, Float64, PP2, Nothing}},))
-        precompile(init_alfven_wave_3d!, (Simulation{3, Float64, 4, 4, M4, M4, M4, NormalizedUnits, Nothing, Nothing, Nothing, Nothing, Nothing, Nothing, Nothing, KernelAbstractions.CPU, PhaseSpaceLevel{3, Float64, PP3, Nothing}},))
+        precompile(init_alfven_wave_1d!, (Simulation{1, Float64, 4, 4, M4, M4, M4, NormalizedUnits, Nothing, Nothing, Nothing, Nothing, Nothing, Nothing, Nothing, KernelAbstractions.CPU, PhaseSpaceLevel{1, Float64, PP1, Nothing}, false, DefaultMode},))
+        precompile(init_alfven_wave_2d!, (Simulation{2, Float64, 4, 4, M4, M4, M4, NormalizedUnits, Nothing, Nothing, Nothing, Nothing, Nothing, Nothing, Nothing, KernelAbstractions.CPU, PhaseSpaceLevel{2, Float64, PP2, Nothing}, false, DefaultMode},))
+        precompile(init_alfven_wave_2d!, (Simulation{2, Float64, 3, 3, M3, M3, M3, NormalizedUnits, Nothing, Nothing, Nothing, Nothing, Nothing, Nothing, Nothing, KernelAbstractions.CPU, PhaseSpaceLevel{2, Float64, PP2, Nothing}, false, DefaultMode},))
+        precompile(init_alfven_wave_3d!, (Simulation{3, Float64, 4, 4, M4, M4, M4, NormalizedUnits, Nothing, Nothing, Nothing, Nothing, Nothing, Nothing, Nothing, KernelAbstractions.CPU, PhaseSpaceLevel{3, Float64, PP3, Nothing}, false, DefaultMode},))
     end
 end

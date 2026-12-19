@@ -76,8 +76,9 @@ function _fill_electron_velocity_and_ohm!(
         uex::MF, uey::MF, uez::MF,
         Q_ohm::Union{Nothing, MF},
         fields::DGHybridFields{ND}, lev::Int, n_floor::Float64, ohm_coef::Float64,
-    ) where {ND, MF <: AMReX.JlMultiFab}
-    if _is_gpu_mf(uex)
+        ::Val{GPU} = Val(false),
+    ) where {ND, MF <: AMReX.JlMultiFab, GPU}
+    if GPU
         return _gpu_fill_electron_velocity_and_ohm!(uex, uey, uez, Q_ohm, fields, lev, n_floor, ohm_coef)
     end
     L = lev + 1
@@ -119,11 +120,12 @@ end
         nn::Int,
         vnd::Val{ND},
         vax::Val{AX},
-    ) where {ND, AX, P, MF <: AMReX.JlMultiFab, G <: AMReX.JlGeometry}
-    if _is_gpu_mf(rhs_A)
+        vg::Val{GPU} = Val(false),
+    ) where {ND, AX, P, MF <: AMReX.JlMultiFab, G <: AMReX.JlGeometry, GPU}
+    if GPU
         return _gpu_advect_axis!(rhs_A, A, ue_mf, d_tmp, basis, geom, per, nn, vnd, vax)
     end
-    spatial_derivative_mf!(d_tmp, A, basis, geom, vnd, vax; is_periodic = per, fill_ghosts = false)
+    _cpu_spatial_derivative_mf!(d_tmp, A, basis, geom, vnd, vax; is_periodic = per, fill_ghosts = false)
     AMReX.each_fab(rhs_A) do mfi, vbx, ra
         da = AMReX.array4(d_tmp, mfi)
         ua = AMReX.array4(ue_mf, mfi)
@@ -142,17 +144,18 @@ function _advect_scalar_rhs!(
         uex::MF, uey::MF, uez::MF,
         d_tmp::MF,
         basis::GLLBasis{P, Float64},
-        grid::DGGrid{ND},
+        grid::DGGrid{ND, GPU},
         lev::Int,
-    ) where {ND, P, MF <: AMReX.JlMultiFab}
+    ) where {ND, P, MF <: AMReX.JlMultiFab, GPU}
     geom = AMReX.geometry(grid, lev)
     per = grid.is_periodic
     nn = P^ND
-    fill_field_ghosts!(A, geom, P, Val(ND); is_periodic = per)
+    vg = Val(GPU)
+    _fill_field_ghosts!(A, geom, P, Val(ND), vg; is_periodic = per)
     AMReX.set_val!(rhs_A, 0.0)
-    _advect_axis!(rhs_A, A, uex, d_tmp, basis, geom, per, nn, Val(ND), Val(1))
-    ND >= 2 && _advect_axis!(rhs_A, A, uey, d_tmp, basis, geom, per, nn, Val(ND), Val(2))
-    ND >= 3 && _advect_axis!(rhs_A, A, uez, d_tmp, basis, geom, per, nn, Val(ND), Val(3))
+    _advect_axis!(rhs_A, A, uex, d_tmp, basis, geom, per, nn, Val(ND), Val(1), vg)
+    ND >= 2 && _advect_axis!(rhs_A, A, uey, d_tmp, basis, geom, per, nn, Val(ND), Val(2), vg)
+    ND >= 3 && _advect_axis!(rhs_A, A, uez, d_tmp, basis, geom, per, nn, Val(ND), Val(3), vg)
     return nothing
 end
 
@@ -197,14 +200,14 @@ function advance_electron_pressure_pe!(
     # Precompute ∇ · u_e
     AMReX.set_val!(div_ue, 0.0)
     d_tmp = fields.d1[L]
-    spatial_derivative_mf!(d_tmp, uex, basis, geom, Val(ND), Val(1); is_periodic = per)
+    _cpu_spatial_derivative_mf!(d_tmp, uex, basis, geom, Val(ND), Val(1); is_periodic = per)
     AMReX.saxpy!(div_ue, 1.0, d_tmp, 0, 0, nn, 0)
     if ND >= 2
-        spatial_derivative_mf!(d_tmp, uey, basis, geom, Val(ND), Val(2); is_periodic = per)
+        _cpu_spatial_derivative_mf!(d_tmp, uey, basis, geom, Val(ND), Val(2); is_periodic = per)
         AMReX.saxpy!(div_ue, 1.0, d_tmp, 0, 0, nn, 0)
     end
     if ND >= 3
-        spatial_derivative_mf!(d_tmp, uez, basis, geom, Val(ND), Val(3); is_periodic = per)
+        _cpu_spatial_derivative_mf!(d_tmp, uez, basis, geom, Val(ND), Val(3); is_periodic = per)
         AMReX.saxpy!(div_ue, 1.0, d_tmp, 0, 0, nn, 0)
     end
 
@@ -480,18 +483,18 @@ function cgl_pressure_divergence!(
         end
     end
 
-    spatial_derivative_mf!(divPx, Pxx, basis, geom, Val(ND), Val(1); is_periodic = per)
-    spatial_derivative_mf!(divPy, Pxy, basis, geom, Val(ND), Val(1); is_periodic = per)
-    spatial_derivative_mf!(divPz, Pxz, basis, geom, Val(ND), Val(1); is_periodic = per)
+    _cpu_spatial_derivative_mf!(divPx, Pxx, basis, geom, Val(ND), Val(1); is_periodic = per)
+    _cpu_spatial_derivative_mf!(divPy, Pxy, basis, geom, Val(ND), Val(1); is_periodic = per)
+    _cpu_spatial_derivative_mf!(divPz, Pxz, basis, geom, Val(ND), Val(1); is_periodic = per)
     if ND >= 2
-        spatial_derivative_mf!(tmp, Pxy, basis, geom, Val(ND), Val(2); is_periodic = per); AMReX.saxpy!(divPx, 1.0, tmp, 0, 0, nn, 0)
-        spatial_derivative_mf!(tmp, Pyy, basis, geom, Val(ND), Val(2); is_periodic = per); AMReX.saxpy!(divPy, 1.0, tmp, 0, 0, nn, 0)
-        spatial_derivative_mf!(tmp, Pyz, basis, geom, Val(ND), Val(2); is_periodic = per); AMReX.saxpy!(divPz, 1.0, tmp, 0, 0, nn, 0)
+        _cpu_spatial_derivative_mf!(tmp, Pxy, basis, geom, Val(ND), Val(2); is_periodic = per); AMReX.saxpy!(divPx, 1.0, tmp, 0, 0, nn, 0)
+        _cpu_spatial_derivative_mf!(tmp, Pyy, basis, geom, Val(ND), Val(2); is_periodic = per); AMReX.saxpy!(divPy, 1.0, tmp, 0, 0, nn, 0)
+        _cpu_spatial_derivative_mf!(tmp, Pyz, basis, geom, Val(ND), Val(2); is_periodic = per); AMReX.saxpy!(divPz, 1.0, tmp, 0, 0, nn, 0)
     end
     if ND >= 3
-        spatial_derivative_mf!(tmp, Pxz, basis, geom, Val(ND), Val(3); is_periodic = per); AMReX.saxpy!(divPx, 1.0, tmp, 0, 0, nn, 0)
-        spatial_derivative_mf!(tmp, Pyz, basis, geom, Val(ND), Val(3); is_periodic = per); AMReX.saxpy!(divPy, 1.0, tmp, 0, 0, nn, 0)
-        spatial_derivative_mf!(tmp, Pzz, basis, geom, Val(ND), Val(3); is_periodic = per); AMReX.saxpy!(divPz, 1.0, tmp, 0, 0, nn, 0)
+        _cpu_spatial_derivative_mf!(tmp, Pxz, basis, geom, Val(ND), Val(3); is_periodic = per); AMReX.saxpy!(divPx, 1.0, tmp, 0, 0, nn, 0)
+        _cpu_spatial_derivative_mf!(tmp, Pyz, basis, geom, Val(ND), Val(3); is_periodic = per); AMReX.saxpy!(divPy, 1.0, tmp, 0, 0, nn, 0)
+        _cpu_spatial_derivative_mf!(tmp, Pzz, basis, geom, Val(ND), Val(3); is_periodic = per); AMReX.saxpy!(divPz, 1.0, tmp, 0, 0, nn, 0)
     end
     return nothing
 end
@@ -548,28 +551,29 @@ function _curl_mf!(
         per::NTuple{3, Bool},
         nn::Int,
         vnd::Val{ND},
-    ) where {ND, P, MF <: AMReX.JlMultiFab, G <: AMReX.JlGeometry}
-    fill_field_ghosts!(ux, geom, P, vnd; is_periodic = per)
-    fill_field_ghosts!(uy, geom, P, vnd; is_periodic = per)
-    fill_field_ghosts!(uz, geom, P, vnd; is_periodic = per)
+        vg::Val{GPU} = Val(false),
+    ) where {ND, P, MF <: AMReX.JlMultiFab, G <: AMReX.JlGeometry, GPU}
+    _fill_field_ghosts!(ux, geom, P, vnd, vg; is_periodic = per)
+    _fill_field_ghosts!(uy, geom, P, vnd, vg; is_periodic = per)
+    _fill_field_ghosts!(uz, geom, P, vnd, vg; is_periodic = per)
     if ND == 2
-        spatial_derivative_mf!(cx, uz, basis, geom, Val(2), Val(2); is_periodic = per, fill_ghosts = false)
-        spatial_derivative_mf!(cy, uz, basis, geom, Val(2), Val(1); is_periodic = per, fill_ghosts = false)
+        _spatial_derivative_mf!(cx, uz, basis, geom, Val(2), Val(2), vg; is_periodic = per, fill_ghosts = false)
+        _spatial_derivative_mf!(cy, uz, basis, geom, Val(2), Val(1), vg; is_periodic = per, fill_ghosts = false)
         AMReX.scale!(cy, -1.0)
-        spatial_derivative_mf!(d1, uy, basis, geom, Val(2), Val(1); is_periodic = per, fill_ghosts = false)
-        spatial_derivative_mf!(d2, ux, basis, geom, Val(2), Val(2); is_periodic = per, fill_ghosts = false)
+        _spatial_derivative_mf!(d1, uy, basis, geom, Val(2), Val(1), vg; is_periodic = per, fill_ghosts = false)
+        _spatial_derivative_mf!(d2, ux, basis, geom, Val(2), Val(2), vg; is_periodic = per, fill_ghosts = false)
         AMReX.lincomb!(cz, 1.0, d1, 0, -1.0, d2, 0, 0, nn, 0)
     else
-        spatial_derivative_mf!(d1, uz, basis, geom, Val(3), Val(2); is_periodic = per, fill_ghosts = false)
-        spatial_derivative_mf!(d2, uy, basis, geom, Val(3), Val(3); is_periodic = per, fill_ghosts = false)
+        _spatial_derivative_mf!(d1, uz, basis, geom, Val(3), Val(2), vg; is_periodic = per, fill_ghosts = false)
+        _spatial_derivative_mf!(d2, uy, basis, geom, Val(3), Val(3), vg; is_periodic = per, fill_ghosts = false)
         AMReX.lincomb!(cx, 1.0, d1, 0, -1.0, d2, 0, 0, nn, 0)
 
-        spatial_derivative_mf!(d1, ux, basis, geom, Val(3), Val(3); is_periodic = per, fill_ghosts = false)
-        spatial_derivative_mf!(d2, uz, basis, geom, Val(3), Val(1); is_periodic = per, fill_ghosts = false)
+        _spatial_derivative_mf!(d1, ux, basis, geom, Val(3), Val(3), vg; is_periodic = per, fill_ghosts = false)
+        _spatial_derivative_mf!(d2, uz, basis, geom, Val(3), Val(1), vg; is_periodic = per, fill_ghosts = false)
         AMReX.lincomb!(cy, 1.0, d1, 0, -1.0, d2, 0, 0, nn, 0)
 
-        spatial_derivative_mf!(d1, uy, basis, geom, Val(3), Val(1); is_periodic = per, fill_ghosts = false)
-        spatial_derivative_mf!(d2, ux, basis, geom, Val(3), Val(2); is_periodic = per, fill_ghosts = false)
+        _spatial_derivative_mf!(d1, uy, basis, geom, Val(3), Val(1), vg; is_periodic = per, fill_ghosts = false)
+        _spatial_derivative_mf!(d2, ux, basis, geom, Val(3), Val(2), vg; is_periodic = per, fill_ghosts = false)
         AMReX.lincomb!(cz, 1.0, d1, 0, -1.0, d2, 0, 0, nn, 0)
     end
     return nothing
@@ -603,7 +607,7 @@ function _apply_helmholtz_1d!(
         per::NTuple{3, Bool},
         nn::Int,
     ) where {P, MF <: AMReX.JlMultiFab, G <: AMReX.JlGeometry}
-    spatial_derivative_mf!(t1, u, basis, geom, Val(1), Val(1); is_periodic = per, fill_ghosts = true)
+    _cpu_spatial_derivative_mf!(t1, u, basis, geom, Val(1), Val(1); is_periodic = per, fill_ghosts = true)
     AMReX.each_fab(t1) do mfi, vbx, t1a
         ca = AMReX.array4(coef, mfi)
         rx, ry, rz = AMReX.bounds(vbx)
@@ -611,7 +615,7 @@ function _apply_helmholtz_1d!(
             t1a[i, j, k, c] *= ca[i, j, k, c]
         end
     end
-    spatial_derivative_mf!(t2, t1, basis, geom, Val(1), Val(1); is_periodic = per, fill_ghosts = true)
+    _cpu_spatial_derivative_mf!(t2, t1, basis, geom, Val(1), Val(1); is_periodic = per, fill_ghosts = true)
     AMReX.lincomb!(out, 1.0, u, 0, -1.0, t2, 0, 0, nn, 0)
     return nothing
 end
@@ -690,8 +694,8 @@ function _solve_inertial_helmholtz_1d!(
     end
 
     # Update Ey -= (m_e / n) ∂_x dBz, Ez += (m_e / n) ∂_x dBy
-    spatial_derivative_mf!(t1, rBz, basis, geom, Val(1), Val(1); is_periodic = per, fill_ghosts = true)
-    spatial_derivative_mf!(t2, rBy, basis, geom, Val(1), Val(1); is_periodic = per, fill_ghosts = true)
+    _cpu_spatial_derivative_mf!(t1, rBz, basis, geom, Val(1), Val(1); is_periodic = per, fill_ghosts = true)
+    _cpu_spatial_derivative_mf!(t2, rBy, basis, geom, Val(1), Val(1); is_periodic = per, fill_ghosts = true)
     AMReX.each_fab(Ey_mf) do mfi, vbx, ey_a
         ez_a = AMReX.array4(Ez_mf, mfi)
         ca = AMReX.array4(coef, mfi)
@@ -858,25 +862,26 @@ function _sbp_laplacian_mf!(
         tmp1::AMReX.JlMultiFab,
         tmp2::AMReX.JlMultiFab,
         basis::GLLBasis{P, Float64},
-        grid::DGGrid{ND},
+        grid::DGGrid{ND, GPU},
         lev::Int,
-    ) where {ND, P}
+    ) where {ND, P, GPU}
     geom = AMReX.geometry(grid, lev)
     per = grid.is_periodic
     nn = P^ND
+    vg = Val(GPU)
     AMReX.set_val!(lapU, 0.0)
-    fill_field_ghosts!(U, geom, P, Val(ND); is_periodic = per)
-    spatial_derivative_mf!(tmp1, U, basis, geom, Val(ND), Val(1); is_periodic = per, fill_ghosts = false)
-    spatial_derivative_mf!(tmp2, tmp1, basis, geom, Val(ND), Val(1); is_periodic = per, fill_ghosts = true)
+    _fill_field_ghosts!(U, geom, P, Val(ND), vg; is_periodic = per)
+    _spatial_derivative_mf!(tmp1, U, basis, geom, Val(ND), Val(1), vg; is_periodic = per, fill_ghosts = false)
+    _spatial_derivative_mf!(tmp2, tmp1, basis, geom, Val(ND), Val(1), vg; is_periodic = per, fill_ghosts = true)
     AMReX.saxpy!(lapU, 1.0, tmp2, 0, 0, nn, 0)
     if ND >= 2
-        spatial_derivative_mf!(tmp1, U, basis, geom, Val(ND), Val(2); is_periodic = per, fill_ghosts = false)
-        spatial_derivative_mf!(tmp2, tmp1, basis, geom, Val(ND), Val(2); is_periodic = per, fill_ghosts = true)
+        _spatial_derivative_mf!(tmp1, U, basis, geom, Val(ND), Val(2), vg; is_periodic = per, fill_ghosts = false)
+        _spatial_derivative_mf!(tmp2, tmp1, basis, geom, Val(ND), Val(2), vg; is_periodic = per, fill_ghosts = true)
         AMReX.saxpy!(lapU, 1.0, tmp2, 0, 0, nn, 0)
     end
     if ND >= 3
-        spatial_derivative_mf!(tmp1, U, basis, geom, Val(ND), Val(3); is_periodic = per, fill_ghosts = false)
-        spatial_derivative_mf!(tmp2, tmp1, basis, geom, Val(ND), Val(3); is_periodic = per, fill_ghosts = true)
+        _spatial_derivative_mf!(tmp1, U, basis, geom, Val(ND), Val(3), vg; is_periodic = per, fill_ghosts = false)
+        _spatial_derivative_mf!(tmp2, tmp1, basis, geom, Val(ND), Val(3), vg; is_periodic = per, fill_ghosts = true)
         AMReX.saxpy!(lapU, 1.0, tmp2, 0, 0, nn, 0)
     end
     return nothing

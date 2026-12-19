@@ -25,6 +25,95 @@ using LingXiaoBoltzX
                 @test abs(d_post.kinetic_energy - d_pre.kinetic_energy) / d_pre.kinetic_energy < 1.0e-3
             end
         end
+
+        # Invalid limiter mode validation (Symbol and Val)
+        sim_bad = Simulation(;
+            dim = 1, N_cells = (4,), x_bounds = ((0.0, 4.0),),
+            Nv = (2, 2, 2), v_bounds = ((-2.0, 2.0), (-2.0, 2.0), (-2.0, 2.0)),
+            P = 3,
+        )
+        @test_throws ArgumentError apply_limiter!(
+            sim_bad.phase[1], sim_bad.basis_x, sim_bad.basis_v, sim_bad.grid;
+            mode = Val(:bogus),
+        )
+        @test_throws ArgumentError apply_limiter!(
+            sim_bad.phase[1], sim_bad.basis_x, sim_bad.basis_v, sim_bad.grid;
+            mode = :bogus,
+        )
+    end
+
+    @testset "Moment-Preserving Limiter Cancellation-Free Small Undershoot" begin
+        sim = Simulation(;
+            dim = 1, N_cells = (4,), x_bounds = ((0.0, 4.0),),
+            Nv = (4, 4, 4), v_bounds = ((-3.0, 3.0), (-3.0, 3.0), (-3.0, 3.0)),
+            P = 3, Pv = 3, limiter_mode = :moment_preserving,
+        )
+        # Scale Maxwellian so block f_max ≈ 8e-4, then inject a tiny undershoot
+        # f_min = -2.8e-12 across the whole spatial fiber so spatial-fiber Zhang-Shu
+        # cannot fix it and the shifted dual 5-moment solver must resolve it without
+        # catastrophic cancellation.
+        init_maxwellian!(sim; n_fn = (x, y, z) -> 3.0e-3, u_fn = (x, y, z) -> (0.2, -0.1, 0.05), vth = 0.6)
+        ps = sim.phase[1]
+        p = first(values(ps.patches))
+        b_core = findfirst(
+            b -> p.block_coords[4, b] == 2 && p.block_coords[5, b] == 2 && p.block_coords[6, b] == 2,
+            1:p.n_active,
+        )
+        @test b_core !== nothing
+        blk_max = maximum(@view p.f[:, :, :, :, b_core])
+        @test 5.0e-4 < blk_max < 2.0e-3
+        p.f[1, 1, 1, :, b_core] .= -2.8e-12
+        wv = sim.basis_v.w
+        ξv = sim.basis_v.ξ
+        s_dv = SVector{3, Float64}(sim.grid.dv[1]^2, sim.grid.dv[2]^2, sim.grid.dv[3]^2)
+        c0 = (s_dv[1] + s_dv[2] + s_dv[3]) / 3.0
+        function _local_5_moments(arr)
+            m1 = 0.0; m2 = 0.0; m3 = 0.0; m4 = 0.0; m5 = 0.0
+            for δ in 1:3, γ in 1:3, β in 1:3
+                wt = wv[β] * wv[γ] * wv[δ] * arr[β, γ, δ]
+                m1 += wt
+                m2 += wt * ξv[β]
+                m3 += wt * ξv[γ]
+                m4 += wt * ξv[δ]
+                m5 += wt * (s_dv[1] * ξv[β]^2 + s_dv[2] * ξv[γ]^2 + s_dv[3] * ξv[δ]^2 - c0)
+            end
+            return SVector(m1, m2, m3, m4, m5)
+        end
+        m_pre = [_local_5_moments(@view p.f[:, :, :, sp, b_core]) for sp in 1:sim.grid.P]
+        d_pre = compute_diagnostics(sim)
+        @test d_pre.f_min < 0.0
+
+        apply_limiter!(ps, sim.basis_x, sim.basis_v, sim.grid; mode = Val(:moment_preserving))
+        d_post = compute_diagnostics(sim)
+        @test d_post.f_min >= 0.0
+        @test minimum(@view p.f[:, :, :, :, b_core]) >= 0.0
+        for sp in 1:sim.grid.P
+            m_post = _local_5_moments(@view p.f[:, :, :, sp, b_core])
+            for k in 1:5
+                @test abs(m_post[k] - m_pre[sp][k]) <= 1.0e-13 * max(abs(m_pre[sp][k]), m_pre[sp][1])
+            end
+        end
+        @test abs(d_post.mass - d_pre.mass) / d_pre.mass < 1.0e-13
+        for d in 1:3
+            @test abs(d_post.momentum[d] - d_pre.momentum[d]) < 1.0e-15
+        end
+        @test abs(d_post.kinetic_energy - d_pre.kinetic_energy) / d_pre.kinetic_energy < 1.0e-13
+
+        # Soundness check for _is_gpu_ps (concrete CPU, empty CPU, and abstract-backend CPU patch)
+        @test !LingXiaoBoltzX._is_gpu_ps(ps)
+        KA = LingXiaoBoltzX.KernelAbstractions
+        PP_abs_be = LingXiaoBoltzX.PhasePatch{1, Float64, KA.Backend, Array{Float64, 5}, Array{Float64, 6}, Matrix{Int32}, Vector{Int}}
+        f_dummy = zeros(2, 2, 2, 2, 1)
+        p_abs = PP_abs_be(
+            0, 0:0, 0:0, 0:0, 2, 2, (1, 1, 1), false, 1, 1, 1.5,
+            f_dummy, copy(f_dummy), copy(f_dummy), zeros(Int32, 6, 1), zeros(Int32, 8, 1),
+            [zeros(2, 2, 2, 1, 1, 1) for _ in 1:2], [Int[], Int[]], [1, 2], [1],
+            KA.CPU(),
+        )
+        ps_abs_cpu = LingXiaoBoltzX.PhaseSpaceLevel{1, Float64, PP_abs_be, Nothing}(0, Dict(0 => p_abs), [p_abs], 1, nothing)
+        @test !LingXiaoBoltzX._is_gpu_ps(ps_abs_cpu)
+        ps_empty_cpu = LingXiaoBoltzX.PhaseSpaceLevel{1, Float64, typeof(p), Nothing}(0, Dict{Int, typeof(p)}(), typeof(p)[], 1, nothing)
+        @test !LingXiaoBoltzX._is_gpu_ps(ps_empty_cpu)
     end
 
     @testset "Rodrigues Rotation Exact Energy Preservation" begin
@@ -159,7 +248,7 @@ using LingXiaoBoltzX
     @testset "QMSL Cubic B-Spline Boris Rotation (Pv = 2)" begin
         sim = Simulation(;
             dim = 2, N_cells = (2, 2), x_bounds = ((-1.0, 1.0), (-1.0, 1.0)),
-            Nv = (14, 12, 12), v_bounds = ((-4.50, 6.70), (-4.50, 4.50), (-4.50, 4.50)),
+            Nv = (14, 12, 12), v_bounds = ((-4.5, 6.7), (-4.5, 4.5), (-4.5, 4.5)),
             P = 2, Pv = 2, FT = Float32, stepper = :boris_strang,
         )
         @test_throws ArgumentError boris_rotation_step!(

@@ -82,7 +82,7 @@ function _conserve_mass_patch_cpu!(
             scale[sp, il, jl, kl] = FT(clamp(ns / nd, 0.85, 1.15))
         end
     end
-    Threads.@threads :static for b in 1:n_act
+    @_cpu_batch for b in 1:n_act
         @inbounds begin
             il = Int(coords[1, b]) - i0 + 1
             jl = Int(coords[2, b]) - j0 + 1
@@ -99,6 +99,104 @@ function _conserve_mass_patch_cpu!(
     return nothing
 end
 
+@inline function _boris_rotate_block!(
+        b::Int, f, f_tmp, coords, bidx, em, p,
+    )
+    bx_a, by_a, bz_a, b0x, b0y, b0z, ex_a, ey_a, ez_a = em
+    has_B0, use_exb, vE_cap, ξv, vmin, dv, dv_inv, qm_dt, i0, j0, k0, nvx, nvy, nvz, nn = p
+    FT = eltype(f)
+    Pv = length(ξv)
+    @inbounds begin
+        ci, cj, ck = Int(coords[1, b]), Int(coords[2, b]), Int(coords[3, b])
+        ivx, ivy, ivz = Int(coords[4, b]), Int(coords[5, b]), Int(coords[6, b])
+        il = ci - i0 + 1
+        jl = cj - j0 + 1
+        kl = ck - k0 + 1
+        for sp in 1:nn
+            B = SVector{3, Float64}(
+                bx_a[ci, cj, ck, sp] + (has_B0 ? b0x[ci, cj, ck, sp] : 0.0),
+                by_a[ci, cj, ck, sp] + (has_B0 ? b0y[ci, cj, ck, sp] : 0.0),
+                bz_a[ci, cj, ck, sp] + (has_B0 ? b0z[ci, cj, ck, sp] : 0.0),
+            )
+            norm(B) < 1.0e-15 && continue
+            vE = if use_exb
+                E = SVector{3, Float64}(ex_a[ci, cj, ck, sp], ey_a[ci, cj, ck, sp], ez_a[ci, cj, ck, sp])
+                _exb_drift(E, B, vE_cap)[1]
+            else
+                SVector{3, Float64}(0.0, 0.0, 0.0)
+            end
+            for δ in 1:Pv, γ in 1:Pv, β in 1:Pv
+                v = SVector{3, Float64}(
+                    vmin[1] + dv[1] * ((ivx - 1) + (Float64(ξv[β]) + 1.0) * 0.5),
+                    vmin[2] + dv[2] * ((ivy - 1) + (Float64(ξv[γ]) + 1.0) * 0.5),
+                    vmin[3] + dv[3] * ((ivz - 1) + (Float64(ξv[δ]) + 1.0) * 0.5),
+                )
+                # Back-trace characteristic by -dt in E×B frame
+                v_src = vE + rodrigues_rotate(v - vE, B, -qm_dt)
+                fx = (v_src[1] - vmin[1]) * dv_inv[1]
+                fy = (v_src[2] - vmin[2]) * dv_inv[2]
+                fz = (v_src[3] - vmin[3]) * dv_inv[3]
+                ix_s = floor(Int, fx) + 1
+                iy_s = floor(Int, fy) + 1
+                iz_s = floor(Int, fz) + 1
+                if !(1 <= ix_s <= nvx && 1 <= iy_s <= nvy && 1 <= iz_s <= nvz)
+                    f[β, γ, δ, sp, b] = zero(FT)
+                    continue
+                end
+                bs = Int(bidx[ix_s, iy_s, iz_s, il, jl, kl])
+                if bs == 0
+                    f[β, γ, δ, sp, b] = zero(FT)
+                    continue
+                end
+                ξ1 = 2.0 * (fx - (ix_s - 1)) - 1.0
+                ξ2 = 2.0 * (fy - (iy_s - 1)) - 1.0
+                ξ3 = 2.0 * (fz - (iz_s - 1)) - 1.0
+                w1 = ntuple(
+                    j -> begin
+                        xj = Float64(ξv[j]); lj = 1.0
+                        for k in 1:Pv
+                            k == j && continue; lj *= (ξ1 - Float64(ξv[k])) / (xj - Float64(ξv[k]))
+                        end
+                        lj
+                    end, Val(Pv)
+                )
+                w2 = ntuple(
+                    j -> begin
+                        xj = Float64(ξv[j]); lj = 1.0
+                        for k in 1:Pv
+                            k == j && continue; lj *= (ξ2 - Float64(ξv[k])) / (xj - Float64(ξv[k]))
+                        end
+                        lj
+                    end, Val(Pv)
+                )
+                w3 = ntuple(
+                    j -> begin
+                        xj = Float64(ξv[j]); lj = 1.0
+                        for k in 1:Pv
+                            k == j && continue; lj *= (ξ3 - Float64(ξv[k])) / (xj - Float64(ξv[k]))
+                        end
+                        lj
+                    end, Val(Pv)
+                )
+                val = 0.0
+                for k3 in 1:Pv
+                    s2 = 0.0
+                    for k2 in 1:Pv
+                        s1 = 0.0
+                        for k1 in 1:Pv
+                            s1 += w1[k1] * Float64(f_tmp[k1, k2, k3, sp, bs])
+                        end
+                        s2 += w2[k2] * s1
+                    end
+                    val += w3[k3] * s2
+                end
+                f[β, γ, δ, sp, b] = FT(val)
+            end
+        end
+    end
+    return nothing
+end
+
 function _boris_rotate_patch_cpu!(
         f, f_tmp, coords, bidx,
         bx_a, by_a, bz_a, b0x, b0y, b0z, has_B0::Bool,
@@ -107,95 +205,10 @@ function _boris_rotate_patch_cpu!(
         qm_dt::Float64, i0::Int, j0::Int, k0::Int,
         nvx::Int, nvy::Int, nvz::Int, nn::Int, n_act::Int,
     ) where {Pv, FT}
-    Threads.@threads :static for b in 1:n_act
-        @inbounds begin
-            ci, cj, ck = Int(coords[1, b]), Int(coords[2, b]), Int(coords[3, b])
-            ivx, ivy, ivz = Int(coords[4, b]), Int(coords[5, b]), Int(coords[6, b])
-            il = ci - i0 + 1
-            jl = cj - j0 + 1
-            kl = ck - k0 + 1
-            for sp in 1:nn
-                B = SVector{3, Float64}(
-                    bx_a[ci, cj, ck, sp] + (has_B0 ? b0x[ci, cj, ck, sp] : 0.0),
-                    by_a[ci, cj, ck, sp] + (has_B0 ? b0y[ci, cj, ck, sp] : 0.0),
-                    bz_a[ci, cj, ck, sp] + (has_B0 ? b0z[ci, cj, ck, sp] : 0.0),
-                )
-                norm(B) < 1.0e-15 && continue
-                vE = if use_exb
-                    E = SVector{3, Float64}(ex_a[ci, cj, ck, sp], ey_a[ci, cj, ck, sp], ez_a[ci, cj, ck, sp])
-                    _exb_drift(E, B, vE_cap)[1]
-                else
-                    SVector{3, Float64}(0.0, 0.0, 0.0)
-                end
-                for δ in 1:Pv, γ in 1:Pv, β in 1:Pv
-                    v = SVector{3, Float64}(
-                        vmin[1] + dv[1] * ((ivx - 1) + (Float64(ξv[β]) + 1.0) * 0.5),
-                        vmin[2] + dv[2] * ((ivy - 1) + (Float64(ξv[γ]) + 1.0) * 0.5),
-                        vmin[3] + dv[3] * ((ivz - 1) + (Float64(ξv[δ]) + 1.0) * 0.5),
-                    )
-                    # Back-trace characteristic by -dt in E×B frame
-                    v_src = vE + rodrigues_rotate(v - vE, B, -qm_dt)
-                    fx = (v_src[1] - vmin[1]) * dv_inv[1]
-                    fy = (v_src[2] - vmin[2]) * dv_inv[2]
-                    fz = (v_src[3] - vmin[3]) * dv_inv[3]
-                    ix_s = floor(Int, fx) + 1
-                    iy_s = floor(Int, fy) + 1
-                    iz_s = floor(Int, fz) + 1
-                    if !(1 <= ix_s <= nvx && 1 <= iy_s <= nvy && 1 <= iz_s <= nvz)
-                        f[β, γ, δ, sp, b] = zero(FT)
-                        continue
-                    end
-                    bs = Int(bidx[ix_s, iy_s, iz_s, il, jl, kl])
-                    if bs == 0
-                        f[β, γ, δ, sp, b] = zero(FT)
-                        continue
-                    end
-                    ξ1 = 2.0 * (fx - (ix_s - 1)) - 1.0
-                    ξ2 = 2.0 * (fy - (iy_s - 1)) - 1.0
-                    ξ3 = 2.0 * (fz - (iz_s - 1)) - 1.0
-                    w1 = ntuple(
-                        j -> begin
-                            xj = Float64(ξv[j]); lj = 1.0
-                            for k in 1:Pv
-                                k == j && continue; lj *= (ξ1 - Float64(ξv[k])) / (xj - Float64(ξv[k]))
-                            end
-                            lj
-                        end, Val(Pv)
-                    )
-                    w2 = ntuple(
-                        j -> begin
-                            xj = Float64(ξv[j]); lj = 1.0
-                            for k in 1:Pv
-                                k == j && continue; lj *= (ξ2 - Float64(ξv[k])) / (xj - Float64(ξv[k]))
-                            end
-                            lj
-                        end, Val(Pv)
-                    )
-                    w3 = ntuple(
-                        j -> begin
-                            xj = Float64(ξv[j]); lj = 1.0
-                            for k in 1:Pv
-                                k == j && continue; lj *= (ξ3 - Float64(ξv[k])) / (xj - Float64(ξv[k]))
-                            end
-                            lj
-                        end, Val(Pv)
-                    )
-                    val = 0.0
-                    for k3 in 1:Pv
-                        s2 = 0.0
-                        for k2 in 1:Pv
-                            s1 = 0.0
-                            for k1 in 1:Pv
-                                s1 += w1[k1] * Float64(f_tmp[k1, k2, k3, sp, bs])
-                            end
-                            s2 += w2[k2] * s1
-                        end
-                        val += w3[k3] * s2
-                    end
-                    f[β, γ, δ, sp, b] = FT(val)
-                end
-            end
-        end
+    em = (bx_a, by_a, bz_a, b0x, b0y, b0z, ex_a, ey_a, ez_a)
+    p = (has_B0, use_exb, vE_cap, ξv, vmin, dv, dv_inv, qm_dt, i0, j0, k0, nvx, nvy, nvz, nn)
+    @_cpu_batch for b in 1:n_act
+        _boris_rotate_block!(b, f, f_tmp, coords, bidx, em, p)
     end
     return nothing
 end
@@ -694,9 +707,12 @@ function _boris_es_advect_rk2!(
     end
 
     # 2-stage SSP-RK2 on spatial advection + E_rem acceleration
-    for s in 1:n_sp, lev in 0:(nlev - 1)
-        ps = ms === nothing ? sim.phase[lev + 1] : ms.phases[s][lev + 1]
-        _copy_patch_f_to_f0!(ps)
+    lim_val = Val(sim.limiter_mode)
+    if pin_phase_fn !== nothing
+        for s in 1:n_sp, lev in 0:(nlev - 1)
+            ps = ms === nothing ? sim.phase[lev + 1] : ms.phases[s][lev + 1]
+            _copy_patch_f_to_f0!(ps)
+        end
     end
     for (stage_idx, (cb, cs, cdt)) in enumerate(((0.0, 1.0, dt_sub), (0.5, 0.5, 0.5 * dt_sub)))
         if pin_phase_fn !== nothing
@@ -707,22 +723,29 @@ function _boris_es_advect_rk2!(
             pl = ms === nothing ? sim.phase : ms.phases[s]
             qm_s = ms === nothing ? nothing : ms.species[s].qm
             for lev in 0:(nlev - 1)
-                ct_imf = sim.obstacle_masks === nothing ? nothing : sim.obstacle_masks[lev + 1]
+                ct_imf = _obstacle_mask_for_level(sim, lev)
                 vlasov_stage_update!(
                     pl[lev + 1], sim.fields, sim.basis_x, sim.basis_v, grid,
                     cb, cs, cdt; dest_field = :rhs, src_field = :f, base_field = :f0,
                     qm_override = qm_s, cell_type_imf = ct_imf,
                 )
             end
-            for lev in (nlev - 1):-1:1
-                reflux_coarse_fine_vlasov!(
-                    pl[lev], pl[lev + 1], sim.basis_x, sim.basis_v, grid, cdt;
-                    dest_field = :rhs, src_field = :f,
-                )
+            if _has_amr(sim)
+                for lev in (nlev - 1):-1:1
+                    reflux_coarse_fine_vlasov!(
+                        pl[lev], pl[lev + 1], sim.basis_x, sim.basis_v, grid, cdt;
+                        dest_field = :rhs, src_field = :f,
+                    )
+                end
             end
             for lev in 0:(nlev - 1)
-                _swap_patch_f_rhs!(pl[lev + 1])
-                sim.use_limiter && apply_limiter!(pl[lev + 1], sim.basis_x, sim.basis_v, grid; mode = sim.limiter_mode)
+                ps = pl[lev + 1]
+                if stage_idx == 1 && pin_phase_fn === nothing
+                    _rotate_patch_f_to_f0_rhs_to_f!(ps)
+                else
+                    _swap_patch_f_rhs!(ps)
+                end
+                sim.use_limiter && _apply_limiter!(ps, sim.basis_x, sim.basis_v, grid, lim_val)
             end
         end
     end
@@ -778,7 +801,7 @@ function _boris_strang_hybrid_step_impl!(sim, dt_f::Float64, pre_ohm_fn, post_oh
                 pl[lev + 1], sim.fields, sim.basis_v, grid, dt_f;
                 qm_override = qm_s, use_exb = use_exb, vE_cap = vE_cap, conserve_mass = use_exb,
             )
-            sim.use_limiter && apply_limiter!(pl[lev + 1], sim.basis_x, sim.basis_v, grid; mode = sim.limiter_mode)
+            sim.use_limiter && _apply_limiter!(pl[lev + 1], sim.basis_x, sim.basis_v, grid, Val(sim.limiter_mode))
         end
     end
 
@@ -940,7 +963,7 @@ function _lts_hybrid_step_impl!(sim, dt_f::Float64, r_core::Real)
         for lev in 0:(nlev - 1)
             ps = pl[lev + 1]
             sh = shells_by[s][lev + 1]
-            ct_imf = sim.obstacle_masks === nothing ? nothing : sim.obstacle_masks[lev + 1]
+            ct_imf = _obstacle_mask_for_level(sim, lev)
             vlasov_stage_update_subset!(
                 ps, sim.fields, sim.basis_x, sim.basis_v, grid,
                 0.0, 1.0, dt_f, sh.core_blocks;
@@ -969,7 +992,7 @@ function _lts_hybrid_step_impl!(sim, dt_f::Float64, r_core::Real)
         for lev in 0:(nlev - 1)
             ps = pl[lev + 1]
             sh = shells_by[s][lev + 1]
-            ct_imf = sim.obstacle_masks === nothing ? nothing : sim.obstacle_masks[lev + 1]
+            ct_imf = _obstacle_mask_for_level(sim, lev)
             vlasov_stage_update_subset!(
                 ps, sim.fields, sim.basis_x, sim.basis_v, grid,
                 0.5, 0.5, 0.5 * h, sh.tail_blocks;
@@ -991,7 +1014,7 @@ function _lts_hybrid_step_impl!(sim, dt_f::Float64, r_core::Real)
         for lev in 0:(nlev - 1)
             ps = pl[lev + 1]
             sh = shells_by[s][lev + 1]
-            ct_imf = sim.obstacle_masks === nothing ? nothing : sim.obstacle_masks[lev + 1]
+            ct_imf = _obstacle_mask_for_level(sim, lev)
             vlasov_stage_update_subset!(
                 ps, sim.fields, sim.basis_x, sim.basis_v, grid,
                 0.0, 1.0, h, sh.tail_blocks;
@@ -1014,7 +1037,7 @@ function _lts_hybrid_step_impl!(sim, dt_f::Float64, r_core::Real)
         for lev in 0:(nlev - 1)
             ps = pl[lev + 1]
             sh = shells_by[s][lev + 1]
-            ct_imf = sim.obstacle_masks === nothing ? nothing : sim.obstacle_masks[lev + 1]
+            ct_imf = _obstacle_mask_for_level(sim, lev)
             vlasov_stage_update_subset!(
                 ps, sim.fields, sim.basis_x, sim.basis_v, grid,
                 0.5, 0.5, 0.5 * h, sh.tail_blocks;
@@ -1038,7 +1061,7 @@ function _lts_hybrid_step_impl!(sim, dt_f::Float64, r_core::Real)
         for lev in 0:(nlev - 1)
             ps = pl[lev + 1]
             sh = shells_by[s][lev + 1]
-            ct_imf = sim.obstacle_masks === nothing ? nothing : sim.obstacle_masks[lev + 1]
+            ct_imf = _obstacle_mask_for_level(sim, lev)
             vlasov_stage_update_subset!(
                 ps, sim.fields, sim.basis_x, sim.basis_v, grid,
                 0.5, 0.5, 0.5 * dt_f, sh.core_blocks;
@@ -1046,7 +1069,7 @@ function _lts_hybrid_step_impl!(sim, dt_f::Float64, r_core::Real)
                 qm_override = qm_s, cell_type_imf = ct_imf,
             )
             _copy_patch_blocks!(ps, sh.core_blocks, :f, :rhs)
-            sim.use_limiter && apply_limiter!(ps, sim.basis_x, sim.basis_v, grid; mode = sim.limiter_mode)
+            sim.use_limiter && _apply_limiter!(ps, sim.basis_x, sim.basis_v, grid, Val(sim.limiter_mode))
         end
     end
 
@@ -1805,7 +1828,7 @@ function _imex_ark2_hybrid_step_impl!(
         for lev in 0:(nlev - 1)
             L = lev + 1
             ps = pl[L]
-            ct_imf = sim.obstacle_masks === nothing ? nothing : sim.obstacle_masks[L]
+            ct_imf = _obstacle_mask_for_level(sim, lev)
             _imex_copy_patch_arrs!(f_n_maps[s][L], :f, ps)
             vlasov_stage_update!(
                 ps, sim.fields, sim.basis_x, sim.basis_v, grid,
@@ -1872,7 +1895,7 @@ function _imex_ark2_hybrid_step_impl!(
         for lev in 0:(nlev - 1)
             L = lev + 1
             ps = pl[L]
-            ct_imf = sim.obstacle_masks === nothing ? nothing : sim.obstacle_masks[L]
+            ct_imf = _obstacle_mask_for_level(sim, lev)
             vlasov_stage_update!(
                 ps, sim.fields, sim.basis_x, sim.basis_v, grid,
                 0.0, 0.0, 1.0; dest_field = :rhs, src_field = :f, base_field = :f,
@@ -1934,7 +1957,7 @@ function _imex_ark2_hybrid_step_impl!(
     for s in 1:n_sp
         pl = ms === nothing ? sim.phase : ms.phases[s]
         for lev in 0:(nlev - 1)
-            sim.use_limiter && apply_limiter!(pl[lev + 1], sim.basis_x, sim.basis_v, grid; mode = sim.limiter_mode)
+            sim.use_limiter && _apply_limiter!(pl[lev + 1], sim.basis_x, sim.basis_v, grid, Val(sim.limiter_mode))
         end
     end
     _recompute_all_moments!(sim)

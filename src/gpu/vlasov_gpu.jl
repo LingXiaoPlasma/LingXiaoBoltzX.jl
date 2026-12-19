@@ -101,7 +101,9 @@ end
         end
 
         rhs_v = -(cx * lx + cvx * lvx + cvy * lvy + cvz * lvz)
-        dest[β, γ, δ, ax, b] = c_base * f_base[β, γ, δ, ax, b] + c_src * own + c_dt * rhs_v
+        dest[β, γ, δ, ax, b] = c_base == zero(FT) ?
+            (c_src * own + c_dt * rhs_v) :
+            (c_base * f_base[β, γ, δ, ax, b] + c_src * own + c_dt * rhs_v)
     end
 end
 
@@ -253,7 +255,9 @@ end
         end
 
         rhs_v = -(cx * lx + cvx * lvx + cvy * lvy + cvz * lvz)
-        dest[β, γ, δ, ax, b] = c_base * f_base[β, γ, δ, ax, b] + c_src * own + c_dt * rhs_v
+        dest[β, γ, δ, ax, b] = c_base == zero(FT) ?
+            (c_src * own + c_dt * rhs_v) :
+            (c_base * f_base[β, γ, δ, ax, b] + c_src * own + c_dt * rhs_v)
     end
 end
 
@@ -353,7 +357,9 @@ end
         end
 
         rhs_v = -(cx * lx + cy * ly + cvx * lvx + cvy * lvy + cvz * lvz)
-        dest[β, γ, δ, sp, b] = c_base * f_base[β, γ, δ, sp, b] + c_src * own + c_dt * rhs_v
+        dest[β, γ, δ, sp, b] = c_base == zero(FT) ?
+            (c_src * own + c_dt * rhs_v) :
+            (c_base * f_base[β, γ, δ, sp, b] + c_src * own + c_dt * rhs_v)
     end
 end
 
@@ -473,7 +479,9 @@ end
         end
 
         rhs_v = -(cx * lx + cy * ly + cz * lz + cvx * lvx + cvy * lvy + cvz * lvz)
-        dest[β, γ, δ, sp, b] = c_base * f_base[β, γ, δ, sp, b] + c_src * own + c_dt * rhs_v
+        dest[β, γ, δ, sp, b] = c_base == zero(FT) ?
+            (c_src * own + c_dt * rhs_v) :
+            (c_base * f_base[β, γ, δ, sp, b] + c_src * own + c_dt * rhs_v)
     end
 end
 
@@ -650,7 +658,9 @@ end
         end
 
         rhs_v = -(cx * lx + cy * ly + cz * lz + cvx * lvx + cvy * lvy + cvz * lvz)
-        dest[β, γ, δ, sp, b] = c_base * f_base[β, γ, δ, sp, b] + c_src * own + c_dt * rhs_v
+        dest[β, γ, δ, sp, b] = c_base == zero(FT) ?
+            (c_src * own + c_dt * rhs_v) :
+            (c_base * f_base[β, γ, δ, sp, b] + c_src * own + c_dt * rhs_v)
     end
 end
 
@@ -1827,51 +1837,51 @@ function _gpu_compute_multispecies_moments!(
     nn = fields.n_nodes
     nf = Float64(n_floor)
 
-    n_tot = allocate_field_mf(grid, lev, nn, 1; init_val = 0.0)
-    ux_tot = allocate_field_mf(grid, lev, nn, 1; init_val = 0.0)
-    uy_tot = allocate_field_mf(grid, lev, nn, 1; init_val = 0.0)
-    uz_tot = allocate_field_mf(grid, lev, nn, 1; init_val = 0.0)
+    ws = _get_closure_scratch!(fields, grid, lev, 4)
+    n_tot, ux_tot, uy_tot, uz_tot = ws[1], ws[2], ws[3], ws[4]
 
     isempty(ms.phases[1][L].patch_list) && return nothing
     backend = ms.phases[1][L].patch_list[1].backend
 
-    GC.@preserve n_tot ux_tot uy_tot uz_tot begin
-        _with_gpu_stream(grid; sync_on_exit = true) do
-            AMReX.set_val!(fields.n[L], 0.0)
-            AMReX.set_val!(fields.ux[L], 0.0)
-            AMReX.set_val!(fields.uy[L], 0.0)
-            AMReX.set_val!(fields.uz[L], 0.0)
+    _with_gpu_stream(grid; sync_on_exit = true) do
+        AMReX.set_val!(n_tot, 0.0)
+        AMReX.set_val!(ux_tot, 0.0)
+        AMReX.set_val!(uy_tot, 0.0)
+        AMReX.set_val!(uz_tot, 0.0)
+        AMReX.set_val!(fields.n[L], 0.0)
+        AMReX.set_val!(fields.ux[L], 0.0)
+        AMReX.set_val!(fields.uy[L], 0.0)
+        AMReX.set_val!(fields.uz[L], 0.0)
 
-            n_tot_d = _mf_desc(n_tot)
-            ux_tot_d = _mf_desc(ux_tot)
-            uy_tot_d = _mf_desc(uy_tot)
-            uz_tot_d = _mf_desc(uz_tot)
-            mx, my, mz = _mf_max_fab_dims(n_tot)
-            n_fabs = n_tot_d.n_fabs
-            if n_fabs > 0
-                wg = _choose_wg(mx, my, mz)
-                ndr = (mx, my, mz * n_fabs)
-                for (s, sp_info) in enumerate(ms.species)
-                    _gpu_compute_moments!(fields, ms.phases[s][L], basis_v, grid; n_floor = nf)
-                    AMReX.copy!(ms.n_s[s][L], fields.n[L], 0, 0, nn, 0)
-                    AMReX.copy!(ms.ux_s[s][L], fields.ux[L], 0, 0, nn, 0)
-                    AMReX.copy!(ms.uy_s[s][L], fields.uy[L], 0, 0, nn, 0)
-                    AMReX.copy!(ms.uz_s[s][L], fields.uz[L], 0, 0, nn, 0)
-                    _gpu_accum_multispecies_mf_kernel!(backend, wg)(
-                        n_tot_d, ux_tot_d, uy_tot_d, uz_tot_d,
-                        _mf_desc(ms.n_s[s][L]), _mf_desc(ms.ux_s[s][L]),
-                        _mf_desc(ms.uy_s[s][L]), _mf_desc(ms.uz_s[s][L]),
-                        Float64(sp_info.charge), nn;
-                        ndrange = ndr,
-                    )
-                end
-                _gpu_finalize_multispecies_mf_kernel!(backend, wg)(
-                    _mf_desc(fields.n[L]), _mf_desc(fields.ux[L]),
-                    _mf_desc(fields.uy[L]), _mf_desc(fields.uz[L]),
-                    n_tot_d, ux_tot_d, uy_tot_d, uz_tot_d, nf, nn;
+        n_tot_d = _mf_desc(n_tot)
+        ux_tot_d = _mf_desc(ux_tot)
+        uy_tot_d = _mf_desc(uy_tot)
+        uz_tot_d = _mf_desc(uz_tot)
+        mx, my, mz = _mf_max_fab_dims(n_tot)
+        n_fabs = n_tot_d.n_fabs
+        if n_fabs > 0
+            wg = _choose_wg(mx, my, mz)
+            ndr = (mx, my, mz * n_fabs)
+            for (s, sp_info) in enumerate(ms.species)
+                _gpu_compute_moments!(fields, ms.phases[s][L], basis_v, grid; n_floor = nf)
+                AMReX.copy!(ms.n_s[s][L], fields.n[L], 0, 0, nn, 0)
+                AMReX.copy!(ms.ux_s[s][L], fields.ux[L], 0, 0, nn, 0)
+                AMReX.copy!(ms.uy_s[s][L], fields.uy[L], 0, 0, nn, 0)
+                AMReX.copy!(ms.uz_s[s][L], fields.uz[L], 0, 0, nn, 0)
+                _gpu_accum_multispecies_mf_kernel!(backend, wg)(
+                    n_tot_d, ux_tot_d, uy_tot_d, uz_tot_d,
+                    _mf_desc(ms.n_s[s][L]), _mf_desc(ms.ux_s[s][L]),
+                    _mf_desc(ms.uy_s[s][L]), _mf_desc(ms.uz_s[s][L]),
+                    Float64(sp_info.charge), nn;
                     ndrange = ndr,
                 )
             end
+            _gpu_finalize_multispecies_mf_kernel!(backend, wg)(
+                _mf_desc(fields.n[L]), _mf_desc(fields.ux[L]),
+                _mf_desc(fields.uy[L]), _mf_desc(fields.uz[L]),
+                n_tot_d, ux_tot_d, uy_tot_d, uz_tot_d, nf, nn;
+                ndrange = ndr,
+            )
         end
     end
     return nothing
@@ -2209,314 +2219,7 @@ function _gpu_zhang_shu_limiter!(
     return nothing
 end
 
-# Static SPD Cholesky solve (N = 4 or 5) safe inside GPU kernels without LAPACK/exceptions
-@muladd @inline function _gpu_chol_solve(
-        A::SMatrix{N, N, FT},
-        b::SVector{N, FT},
-    ) where {N, FT}
-    L = zero(MMatrix{N, N, FT})
-    @inbounds for j in 1:N
-        s = A[j, j]
-        for k in 1:(j - 1)
-            v = L[j, k]
-            s -= v * v
-        end
-        s <= zero(FT) && return (false, zero(SVector{N, FT}))
-        d = sqrt(s)
-        L[j, j] = d
-        inv_d = inv(d)
-        for i in (j + 1):N
-            t = A[i, j]
-            for k in 1:(j - 1)
-                t -= L[i, k] * L[j, k]
-            end
-            L[i, j] = t * inv_d
-        end
-    end
-    y = zero(MVector{N, FT})
-    @inbounds for i in 1:N
-        s = b[i]
-        for k in 1:(i - 1)
-            s -= L[i, k] * y[k]
-        end
-        y[i] = s / L[i, i]
-    end
-    x = zero(MVector{N, FT})
-    @inbounds for i in N:-1:1
-        s = y[i]
-        for k in (i + 1):N
-            s -= L[k, i] * x[k]
-        end
-        x[i] = s / L[i, i]
-    end
-    return (true, SVector{N, FT}(x))
-end
-
-@muladd @inline function _gpu_mp_try_5!(
-        f::AbstractArray{FT}, base::Int, ξv, wv, s_dv::SVector{3, FT}, c0::FT,
-        m::SVector{5, FT}, vpv::Val{Pv},
-    ) where {FT, Pv}
-    tol = FT === Float32 ? FT(5.0e-5) : FT(1.0e-13)
-    rtol = tol * m[1]
-    lam = zero(SVector{5, FT})
-    I5 = SMatrix{5, 5, FT}(1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1)
-    for _ in 1:12
-        psi, R, J, n_pos = _mp_eval_dual_5(f, base, ξv, wv, s_dv, c0, lam, m, vpv)
-        res_inf = max(abs(R[1]), max(abs(R[2]), max(abs(R[3]), max(abs(R[4]), abs(R[5])))))
-        if res_inf <= rtol
-            stride_z = Pv * Pv
-            sx, sy, sz = s_dv[1], s_dv[2], s_dv[3]
-            l1, l2, l3, l4, l5 = lam[1], lam[2], lam[3], lam[4], lam[5]
-            @inbounds for δ in 1:Pv
-                xz = ξv[δ]
-                qz = sz * xz * xz - c0
-                off_d = base + (δ - 1) * stride_z
-                for γ in 1:Pv
-                    xy = ξv[γ]
-                    qyz = sy * xy * xy + qz
-                    off_gd = off_d + (γ - 1) * Pv
-                    for β in 1:Pv
-                        xx = ξv[β]
-                        val = f[off_gd + β] + (l1 + l2 * xx + l3 * xy + l4 * xz + l5 * (sx * xx * xx + qyz))
-                        f[off_gd + β] = val > zero(FT) ? val : zero(FT)
-                    end
-                end
-            end
-            return true
-        end
-        n_pos < 5 && return false
-        trJ = J[1, 1] + J[2, 2] + J[3, 3] + J[4, 4] + J[5, 5]
-        ok, dlam_pos = _gpu_chol_solve(J + (FT(1.0e-13) * trJ) * I5, R)
-        if !ok
-            ok, dlam_pos = _gpu_chol_solve(J + (FT(1.0e-9) * trJ) * I5, R)
-            ok || return false
-        end
-        dlam = -dlam_pos
-        slope = R[1] * dlam[1] + R[2] * dlam[2] + R[3] * dlam[3] + R[4] * dlam[4] + R[5] * dlam[5]
-        slope >= zero(FT) && return false
-        alpha = one(FT)
-        accepted = false
-        for _ in 1:8
-            cand = lam + alpha * dlam
-            psi_c = _mp_eval_psi_5(f, base, ξv, wv, s_dv, c0, cand, m, vpv)
-            if isfinite(psi_c) && psi_c <= psi + FT(1.0e-4) * alpha * slope
-                lam = cand
-                accepted = true
-                break
-            end
-            alpha *= FT(0.5)
-        end
-        accepted || return false
-    end
-    return false
-end
-
-@muladd @inline function _gpu_mp_try_4!(
-        f::AbstractArray{FT}, base::Int, ξv, wv, m4::SVector{4, FT}, vpv::Val{Pv},
-    ) where {FT, Pv}
-    tol = FT === Float32 ? FT(5.0e-5) : FT(1.0e-13)
-    rtol = tol * m4[1]
-    lam = zero(SVector{4, FT})
-    I4 = SMatrix{4, 4, FT}(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1)
-    for _ in 1:12
-        psi, R, J, n_pos = _mp_eval_dual_4(f, base, ξv, wv, lam, m4, vpv)
-        res_inf = max(abs(R[1]), max(abs(R[2]), max(abs(R[3]), abs(R[4]))))
-        if res_inf <= rtol
-            stride_z = Pv * Pv
-            l1, l2, l3, l4 = lam[1], lam[2], lam[3], lam[4]
-            @inbounds for δ in 1:Pv
-                xz = ξv[δ]
-                off_d = base + (δ - 1) * stride_z
-                for γ in 1:Pv
-                    xy = ξv[γ]
-                    off_gd = off_d + (γ - 1) * Pv
-                    for β in 1:Pv
-                        val = f[off_gd + β] + (l1 + l2 * ξv[β] + l3 * xy + l4 * xz)
-                        f[off_gd + β] = val > zero(FT) ? val : zero(FT)
-                    end
-                end
-            end
-            return true
-        end
-        n_pos < 4 && return false
-        trJ = J[1, 1] + J[2, 2] + J[3, 3] + J[4, 4]
-        ok, dlam_pos = _gpu_chol_solve(J + (FT(1.0e-13) * trJ) * I4, R)
-        if !ok
-            ok, dlam_pos = _gpu_chol_solve(J + (FT(1.0e-9) * trJ) * I4, R)
-            ok || return false
-        end
-        dlam = -dlam_pos
-        slope = R[1] * dlam[1] + R[2] * dlam[2] + R[3] * dlam[3] + R[4] * dlam[4]
-        slope >= zero(FT) && return false
-        alpha = one(FT)
-        accepted = false
-        for _ in 1:8
-            cand = lam + alpha * dlam
-            psi_c, _, _, _ = _mp_eval_dual_4(f, base, ξv, wv, cand, m4, vpv)
-            if isfinite(psi_c) && psi_c <= psi + FT(1.0e-4) * alpha * slope
-                lam = cand
-                accepted = true
-                break
-            end
-            alpha *= FT(0.5)
-        end
-        accepted || return false
-    end
-    return false
-end
-
-@muladd @inline function _gpu_mp_velocity_slice!(
-        f::AbstractArray{FT}, base::Int, ξv, wv, s_dv::SVector{3, FT}, c0::FT,
-        eps_tiny::FT, vpv::Val{Pv},
-    ) where {FT, Pv}
-    @inbounds begin
-        stride_z = Pv * Pv
-        stride_v = Pv * stride_z
-        v0 = f[base + 1]
-        s_min = v0
-        s_max = v0
-        for k in 2:stride_v
-            vk = f[base + k]
-            s_min = min(s_min, vk)
-            s_max = max(s_max, vk)
-        end
-        s_min >= zero(FT) && return false
-        s_max <= zero(FT) && return true
-
-        sx, sy, sz = s_dv[1], s_dv[2], s_dv[3]
-        m1 = zero(FT); m2 = zero(FT); m3 = zero(FT); m4 = zero(FT); m5 = zero(FT)
-        for δ in 1:Pv
-            wd = wv[δ]
-            xz = ξv[δ]
-            qz = sz * xz * xz - c0
-            off_d = base + (δ - 1) * stride_z
-            for γ in 1:Pv
-                wgd = wv[γ] * wd
-                xy = ξv[γ]
-                qyz = sy * xy * xy + qz
-                off_gd = off_d + (γ - 1) * Pv
-                for β in 1:Pv
-                    xx = ξv[β]
-                    wf = f[off_gd + β] * (wv[β] * wgd)
-                    m1 += wf
-                    m2 += wf * xx
-                    m3 += wf * xy
-                    m4 += wf * xz
-                    m5 += wf * (sx * xx * xx + qyz)
-                end
-            end
-        end
-        m1 <= zero(FT) && return true
-
-        m5v = SVector{5, FT}(m1, m2, m3, m4, m5)
-        if _gpu_mp_try_5!(f, base, ξv, wv, s_dv, c0, m5v, vpv)
-            return false
-        end
-        m4v = SVector{4, FT}(m1, m2, m3, m4)
-        if _gpu_mp_try_4!(f, base, ξv, wv, m4v, vpv)
-            return false
-        end
-        return _subcell_velocity_slice!(f, base, wv, eps_tiny, vpv)
-    end
-end
-
-@muladd @inline function _gpu_mp_block_nd!(
-        f::AbstractArray{FT}, w, ξv, wv, s_dv::SVector{3, FT}, c0::FT,
-        b::Int, eps_tiny::FT, vp::Val{P}, vpv::Val{Pv}, vnd::Val{ND},
-    ) where {FT, P, Pv, ND}
-    @inbounds begin
-        stride_z = Pv * Pv
-        stride_v = Pv * stride_z
-        nsp = P^ND
-        n_blk = nsp * stride_v
-        base_b = (b - 1) * n_blk
-
-        f_min_blk = f[base_b + 1]
-        for k in 2:n_blk
-            f_min_blk = min(f_min_blk, f[base_b + k])
-        end
-        f_min_blk >= zero(FT) && return nothing
-
-        inv_sp = FT(1 / 2^ND)
-        any_neg_after_sp = false
-        for gd in 0:(stride_z - 1)
-            off = base_b + gd * Pv
-            f_min_v = SVector{Pv, FT}(ntuple(β -> @inbounds(f[off + β]), vpv))
-            for s in 1:(nsp - 1)
-                off_s = off + s * stride_v
-                row_s = SVector{Pv, FT}(ntuple(β -> @inbounds(f[off_s + β]), vpv))
-                f_min_v = min.(f_min_v, row_s)
-            end
-            has_neg = false
-            for β in 1:Pv
-                has_neg |= (f_min_v[β] < zero(FT))
-            end
-            !has_neg && continue
-
-            s_w_v = zero(SVector{Pv, FT})
-            for s in 0:(nsp - 1)
-                ws = _sp_weight_flat(w, s, vp, vnd)
-                off_s = off + s * stride_v
-                row_s = SVector{Pv, FT}(ntuple(β -> @inbounds(f[off_s + β]), vpv))
-                s_w_v = s_w_v .+ row_s .* ws
-            end
-            f_bar_v = s_w_v .* inv_sp
-
-            for β in 1:Pv
-                f_min_sp = f_min_v[β]
-                f_min_sp >= zero(FT) && continue
-                f_bar_sp = f_bar_v[β]
-                if f_bar_sp > zero(FT)
-                    denom = f_bar_sp - f_min_sp
-                    theta = denom > zero(FT) ? min(one(FT), f_bar_sp / denom) : one(FT)
-                    for s in 0:(nsp - 1)
-                        i = off + s * stride_v + β
-                        val = f[i]
-                        f[i] = max(zero(FT), theta * (val - f_bar_sp) + f_bar_sp)
-                    end
-                else
-                    any_neg_after_sp = true
-                end
-            end
-        end
-        !any_neg_after_sp && return nothing
-
-        still_neg = false
-        for idx in 0:(nsp - 1)
-            still_neg |= _gpu_mp_velocity_slice!(f, base_b + idx * stride_v, ξv, wv, s_dv, c0, eps_tiny, vpv)
-        end
-        !still_neg && return nothing
-
-        sum_w = zero(FT)
-        f_min = f[base_b + 1]
-        for s in 0:(nsp - 1)
-            ws = _sp_weight_flat(w, s, vp, vnd)
-            off_s = base_b + s * stride_v
-            for δ in 1:Pv
-                wd = wv[δ] * ws
-                off_d = off_s + (δ - 1) * stride_z
-                for γ in 1:Pv
-                    wgd = wv[γ] * wd
-                    off_gd = off_d + (γ - 1) * Pv
-                    for β in 1:Pv
-                        val = f[off_gd + β]
-                        sum_w = sum_w + val * (wv[β] * wgd)
-                        f_min = min(f_min, val)
-                    end
-                end
-            end
-        end
-        f_bar = sum_w * FT(1 / 2^(3 + ND))
-        theta = (f_min < zero(FT) && f_bar > zero(FT)) ?
-            min(one(FT), f_bar / (f_bar - f_min + eps_tiny)) :
-            (f_bar <= zero(FT) ? zero(FT) : one(FT))
-        for k in 1:n_blk
-            val = f[base_b + k]
-            f[base_b + k] = max(zero(FT), theta * (val - f_bar) + f_bar)
-        end
-    end
-    return nothing
-end
+const _gpu_chol_solve = _chol_solve
 
 @kernel function _gpu_subcell_limiter_kernel!(
         f, w::SVector{P, FT}, wv::SVector{Pv, FT}, eps_t::FT, ::Val{ND},
@@ -2530,7 +2233,7 @@ end
         s_dv::SVector{3, FT}, c0::FT, eps_t::FT, ::Val{ND},
     ) where {ND, FT, P, Pv}
     b = @index(Global)
-    _gpu_mp_block_nd!(f, w, ξv, wv, s_dv, c0, b, eps_t, Val(P), Val(Pv), Val(ND))
+    _mp_block_nd!(f, w, ξv, wv, s_dv, c0, b, eps_t, Val(P), Val(Pv), Val(ND))
 end
 
 function _gpu_subcell_limiter!(

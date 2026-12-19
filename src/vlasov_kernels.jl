@@ -14,6 +14,125 @@
 @inline _upwind(a::SVector{Pv, FT}, fm::SVector{Pv, FT}, fp::SVector{Pv, FT}) where {Pv, FT} =
     ifelse.(a .> zero(FT), a .* fm, a .* fp)
 
+@inline function _add_ends(v::SVector{Pv, FT}, d1::FT, dP::FT) where {Pv, FT}
+    return SVector{Pv, FT}(
+        ntuple(β -> β == 1 ? @inbounds(v[1]) + d1 : (β == Pv ? @inbounds(v[Pv]) + dP : @inbounds(v[β])), Val(Pv))
+    )
+end
+
+@inline function _upwind_vx_pos_face(
+        vx::SVector{Pv, FT}, vx_all_pos::Bool, own::SVector{Pv, FT}, f, bc,
+        n_p::Int, γ::Int, δ::Int, sp_nbr::Int, s_bc::Int, fc::Int, iv::Int,
+        ::Val{Pv},
+    ) where {Pv, FT}
+    vx_all_pos && return vx .* own
+    nbr = n_p > 0 ? _vrow(f, γ, δ, sp_nbr, n_p, Val(Pv)) : (n_p < 0 ? _bcrow(bc, γ, δ, s_bc, fc, iv, Val(Pv)) : zero(SVector{Pv, FT}))
+    return _upwind(vx, own, nbr)
+end
+
+@inline function _upwind_vx_neg_face(
+        vx::SVector{Pv, FT}, vx_all_neg::Bool, own::SVector{Pv, FT}, f, bc,
+        n_m::Int, γ::Int, δ::Int, sp_nbr::Int, s_bc::Int, fc::Int, iv::Int,
+        ::Val{Pv},
+    ) where {Pv, FT}
+    vx_all_neg && return vx .* own
+    nbr = n_m > 0 ? _vrow(f, γ, δ, sp_nbr, n_m, Val(Pv)) : (n_m < 0 ? _bcrow(bc, γ, δ, s_bc, fc, iv, Val(Pv)) : zero(SVector{Pv, FT}))
+    return _upwind(vx, nbr, own)
+end
+
+@inline function _upwind_scalar_pos_face(
+        a::FT, own::SVector{Pv, FT}, f, bc,
+        n_p::Int, γ::Int, δ::Int, sp_nbr::Int, s_bc::Int, fc::Int, iv::Int,
+        ::Val{Pv},
+    ) where {Pv, FT}
+    if a > zero(FT)
+        return a .* own
+    elseif a < zero(FT)
+        nbr = n_p > 0 ? _vrow(f, γ, δ, sp_nbr, n_p, Val(Pv)) : (n_p < 0 ? _bcrow(bc, γ, δ, s_bc, fc, iv, Val(Pv)) : zero(SVector{Pv, FT}))
+        return a .* nbr
+    else
+        return zero(SVector{Pv, FT})
+    end
+end
+
+@inline function _upwind_scalar_neg_face(
+        a::FT, own::SVector{Pv, FT}, f, bc,
+        n_m::Int, γ::Int, δ::Int, sp_nbr::Int, s_bc::Int, fc::Int, iv::Int,
+        ::Val{Pv},
+    ) where {Pv, FT}
+    if a < zero(FT)
+        return a .* own
+    elseif a > zero(FT)
+        nbr = n_m > 0 ? _vrow(f, γ, δ, sp_nbr, n_m, Val(Pv)) : (n_m < 0 ? _bcrow(bc, γ, δ, s_bc, fc, iv, Val(Pv)) : zero(SVector{Pv, FT}))
+        return a .* nbr
+    else
+        return zero(SVector{Pv, FT})
+    end
+end
+
+@muladd @inline function _vlasov_vel_rhs(
+        own::SVector{Pv, FT}, f,
+        γ::Int, δ::Int, sp::Int, b::Int,
+        ax_s::FT, a_y::SVector{Pv, FT}, a_z::SVector{Pv, FT},
+        n_vxp::Int, n_vxm::Int, n_vyp::Int, n_vym::Int, n_vzp::Int, n_vzm::Int,
+        Dwv::SMatrix{Pv, Pv, FT}, winvv::SVector{Pv, FT},
+        cvx::FT, cvy::FT, cvz::FT,
+        ::Val{Pv},
+    ) where {Pv, FT}
+    z = zero(SVector{Pv, FT})
+    @inbounds begin
+        Lvx = z
+        Lvy = z
+        Lvz = z
+        for m in 1:Pv
+            Lvx = Lvx .+ Dwv[:, m] .* own[m]
+            Lvy = Lvy .+ Dwv[γ, m] .* _vrow(f, m, δ, sp, b, Val(Pv))
+            Lvz = Lvz .+ Dwv[δ, m] .* _vrow(f, γ, m, sp, b, Val(Pv))
+        end
+        Lvx = Lvx .* ax_s
+        Lvy = Lvy .* a_y
+        Lvz = Lvz .* a_z
+
+        fpx = n_vxp == 0 ? zero(FT) : f[1, γ, δ, sp, n_vxp]
+        fmx = n_vxm == 0 ? zero(FT) : f[Pv, γ, δ, sp, n_vxm]
+        tP = ax_s > zero(FT) ? ax_s * own[Pv] : ax_s * fpx
+        t1 = ax_s > zero(FT) ? ax_s * fmx : ax_s * own[1]
+        Lvx = _add_ends(Lvx, -t1 * winvv[1], tP * winvv[Pv])
+
+        if γ == Pv
+            nbr = n_vyp == 0 ? z : _vrow(f, 1, δ, sp, n_vyp, Val(Pv))
+            Lvy = Lvy .+ _upwind(a_y, own, nbr) .* winvv[Pv]
+        elseif γ == 1
+            nbr = n_vym == 0 ? z : _vrow(f, Pv, δ, sp, n_vym, Val(Pv))
+            Lvy = Lvy .- _upwind(a_y, nbr, own) .* winvv[1]
+        end
+
+        if δ == Pv
+            nbr = n_vzp == 0 ? z : _vrow(f, γ, 1, sp, n_vzp, Val(Pv))
+            Lvz = Lvz .+ _upwind(a_z, own, nbr) .* winvv[Pv]
+        elseif δ == 1
+            nbr = n_vzm == 0 ? z : _vrow(f, γ, Pv, sp, n_vzm, Val(Pv))
+            Lvz = Lvz .- _upwind(a_z, nbr, own) .* winvv[1]
+        end
+
+        return cvx .* Lvx .+ cvy .* Lvy .+ cvz .* Lvz
+    end
+end
+
+@muladd @inline function _write_stage_row!(
+        dest, f_base, own::SVector{Pv, FT}, rhs_v::SVector{Pv, FT},
+        c_base::FT, c_src::FT, c_dt::FT,
+        γ::Int, δ::Int, sp::Int, b::Int, ::Val{Pv},
+    ) where {Pv, FT}
+    res = c_base == zero(FT) ?
+        (c_src .* own .+ c_dt .* rhs_v) :
+        (c_base .* _vrow(f_base, γ, δ, sp, b, Val(Pv)) .+ c_src .* own .+ c_dt .* rhs_v)
+    @inbounds for β in 1:Pv
+        dest[β, γ, δ, sp, b] = res[β]
+    end
+    return nothing
+end
+
 function _vlasov_stage_impl!(
         ps::PhaseSpaceLevel{ND, FT},
         fields::DGHybridFields{ND},
@@ -172,8 +291,6 @@ struct _VlasovStageParams{FT <: AbstractFloat, P, Pv, DxM, DvM}
     winvx::SVector{P, FT}
     Dwv::DvM
     winvv::SVector{Pv, FT}
-    lane1::SVector{Pv, Bool}
-    laneP::SVector{Pv, Bool}
     rx::UnitRange{Int}
     ry::UnitRange{Int}
     rz::UnitRange{Int}
@@ -201,14 +318,11 @@ end
     vx_ref = SVector{Pv, FT}(ntuple(β -> dv[1] * ((ξv[β] + one(FT)) * half), Val(Pv)))
     vy_ref = SVector{Pv, FT}(ntuple(γ -> dv[2] * ((ξv[γ] + one(FT)) * half), Val(Pv)))
     vz_ref = SVector{Pv, FT}(ntuple(δ -> dv[3] * ((ξv[δ] + one(FT)) * half), Val(Pv)))
-    lane1 = SVector{Pv, Bool}(ntuple(β -> β == 1, Val(Pv)))
-    laneP = SVector{Pv, Bool}(ntuple(β -> β == Pv, Val(Pv)))
     return _VlasovStageParams{FT, P, Pv, DxM, DvM}(
         c_base, c_src, c_dt, qm, has_B0,
         cx, cy, cz, cvx, cvy, cvz,
         vmin, dv, vx_ref, vy_ref, vz_ref,
         basis_x.D_weak, basis_x.w_inv, basis_v.D_weak, basis_v.w_inv,
-        lane1, laneP,
         patch.rx, patch.ry, patch.rz, patch.Nv,
     )
 end
@@ -234,7 +348,7 @@ end
     vmin = p.vmin; dv = p.dv
     cx = p.cx; cvx = p.cvx; cvy = p.cvy; cvz = p.cvz
     c_base = p.c_base; c_src = p.c_src; c_dt = p.c_dt
-    lane1 = p.lane1; laneP = p.laneP
+    vpv = Val(Pv)
 
     @inbounds begin
         ci = Int(coords[1, b]); cj = Int(coords[2, b]); ck = Int(coords[3, b])
@@ -249,71 +363,51 @@ end
         vx = p.vx_ref .+ (vmin[1] + dv[1] * FT(ivx - 1))
         vy_v = p.vy_ref .+ (vmin[2] + dv[2] * FT(ivy - 1))
         vz_v = p.vz_ref .+ (vmin[3] + dv[3] * FT(ivz - 1))
+        vx_all_pos = vx[1] >= zero(FT)
+        vx_all_neg = vx[Pv] <= zero(FT)
 
         for ax in 1:P
-            ex = FT(Ex[ci, cj, ck, ax]); ey = FT(Ey[ci, cj, ck, ax]); ez = FT(Ez[ci, cj, ck, ax])
-            bx = has_B0 ? FT(Bx[ci, cj, ck, ax] + B0x[ci, cj, ck, ax]) : FT(Bx[ci, cj, ck, ax])
-            by = has_B0 ? FT(By[ci, cj, ck, ax] + B0y[ci, cj, ck, ax]) : FT(By[ci, cj, ck, ax])
-            bz = has_B0 ? FT(Bz[ci, cj, ck, ax] + B0z[ci, cj, ck, ax]) : FT(Bz[ci, cj, ck, ax])
+            qex = qm * FT(Ex[ci, cj, ck, ax])
+            qey = qm * FT(Ey[ci, cj, ck, ax])
+            qez = qm * FT(Ez[ci, cj, ck, ax])
+            qbx = qm * (has_B0 ? FT(Bx[ci, cj, ck, ax] + B0x[ci, cj, ck, ax]) : FT(Bx[ci, cj, ck, ax]))
+            qby = qm * (has_B0 ? FT(By[ci, cj, ck, ax] + B0y[ci, cj, ck, ax]) : FT(By[ci, cj, ck, ax]))
+            qbz = qm * (has_B0 ? FT(Bz[ci, cj, ck, ax] + B0z[ci, cj, ck, ax]) : FT(Bz[ci, cj, ck, ax]))
+            vx_qbz = vx .* qbz
+            vx_qby = vx .* qby
 
-            for δ in 1:Pv, γ in 1:Pv
-                vy = vy_v[γ]
+            for δ in 1:Pv
                 vz = vz_v[δ]
+                vz_qby = vz * qby
+                a_y = (qey + vz * qbx) .- vx_qbz
 
-                a_x = fill(qm * (ex + vy * bz - vz * by), SVector{Pv, FT})
-                a_y = qm .* ((ey + vz * bx) .- vx .* bz)
-                a_z = qm .* ((ez - vy * bx) .+ vx .* by)
+                for γ in 1:Pv
+                    vy = vy_v[γ]
+                    ax_s = qex + vy * qbz - vz_qby
+                    a_z = (qez - vy * qbx) .+ vx_qby
+                    own = _vrow(f, γ, δ, ax, b, vpv)
 
-                # Velocity volume terms
-                Lvx = z; Lvy = z; Lvz = z
-                for m in 1:Pv
-                    Lvx = Lvx .+ Dwv[:, m] .* f[m, γ, δ, ax, b]
-                    Lvy = Lvy .+ Dwv[γ, m] .* _vrow(f, m, δ, ax, b, Val(Pv))
-                    Lvz = Lvz .+ Dwv[δ, m] .* _vrow(f, γ, m, ax, b, Val(Pv))
-                end
-                Lvx = Lvx .* a_x; Lvy = Lvy .* a_y; Lvz = Lvz .* a_z
+                    Lv = _vlasov_vel_rhs(
+                        own, f, γ, δ, ax, b,
+                        ax_s, a_y, a_z,
+                        n_vxp, n_vxm, n_vyp, n_vym, n_vzp, n_vzm,
+                        Dwv, winvv, cvx, cvy, cvz, vpv,
+                    )
 
-                # Velocity surface terms
-                fpx = n_vxp == 0 ? zero(FT) : f[1, γ, δ, ax, n_vxp]
-                fmx = n_vxm == 0 ? zero(FT) : f[Pv, γ, δ, ax, n_vxm]
-                tP = a_x[Pv] > 0 ? a_x[Pv] * f[Pv, γ, δ, ax, b] : a_x[Pv] * fpx
-                t1 = a_x[1] > 0 ? a_x[1] * fmx : a_x[1] * f[1, γ, δ, ax, b]
-                Lvx = ifelse.(laneP, Lvx .+ tP .* winvv[Pv], ifelse.(lane1, Lvx .- t1 .* winvv[1], Lvx))
+                    # Spatial x volume + surface
+                    Lx = z
+                    for m in 1:P
+                        Lx = Lx .+ Dwx[ax, m] .* _vrow(f, γ, δ, m, b, vpv)
+                    end
+                    Lx = Lx .* vx
+                    if ax == P
+                        Lx = Lx .+ _upwind_vx_pos_face(vx, vx_all_pos, own, f, bc_xp, n_xp, γ, δ, 1, 1, 1, iv, vpv) .* winvx[P]
+                    elseif ax == 1
+                        Lx = Lx .- _upwind_vx_neg_face(vx, vx_all_neg, own, f, bc_xm, n_xm, γ, δ, P, 1, 1, iv, vpv) .* winvx[1]
+                    end
 
-                own = _vrow(f, γ, δ, ax, b, Val(Pv))
-                if γ == Pv
-                    nbr = n_vyp == 0 ? z : _vrow(f, 1, δ, ax, n_vyp, Val(Pv))
-                    Lvy = Lvy .+ _upwind(a_y, own, nbr) .* winvv[Pv]
-                elseif γ == 1
-                    nbr = n_vym == 0 ? z : _vrow(f, Pv, δ, ax, n_vym, Val(Pv))
-                    Lvy = Lvy .- _upwind(a_y, nbr, own) .* winvv[1]
-                end
-                if δ == Pv
-                    nbr = n_vzp == 0 ? z : _vrow(f, γ, 1, ax, n_vzp, Val(Pv))
-                    Lvz = Lvz .+ _upwind(a_z, own, nbr) .* winvv[Pv]
-                elseif δ == 1
-                    nbr = n_vzm == 0 ? z : _vrow(f, γ, Pv, ax, n_vzm, Val(Pv))
-                    Lvz = Lvz .- _upwind(a_z, nbr, own) .* winvv[1]
-                end
-
-                # Spatial x volume + surface
-                Lx = z
-                for m in 1:P
-                    Lx = Lx .+ Dwx[ax, m] .* _vrow(f, γ, δ, m, b, Val(Pv))
-                end
-                Lx = Lx .* vx
-                if ax == P
-                    nbr = n_xp > 0 ? _vrow(f, γ, δ, 1, n_xp, Val(Pv)) : (n_xp < 0 ? _bcrow(bc_xp, γ, δ, 1, 1, iv, Val(Pv)) : z)
-                    Lx = Lx .+ _upwind(vx, own, nbr) .* winvx[P]
-                elseif ax == 1
-                    nbr = n_xm > 0 ? _vrow(f, γ, δ, P, n_xm, Val(Pv)) : (n_xm < 0 ? _bcrow(bc_xm, γ, δ, 1, 1, iv, Val(Pv)) : z)
-                    Lx = Lx .- _upwind(vx, nbr, own) .* winvx[1]
-                end
-
-                rhs_v = .-(cx .* Lx .+ cvx .* Lvx .+ cvy .* Lvy .+ cvz .* Lvz)
-                res = c_base .* _vrow(f_base, γ, δ, ax, b, Val(Pv)) .+ c_src .* own .+ c_dt .* rhs_v
-                for β in 1:Pv
-                    dest[β, γ, δ, ax, b] = res[β]
+                    rhs_v = .-(cx .* Lx .+ Lv)
+                    _write_stage_row!(dest, f_base, own, rhs_v, c_base, c_src, c_dt, γ, δ, ax, b, vpv)
                 end
             end
         end
@@ -378,7 +472,7 @@ end
     vmin = p.vmin; dv = p.dv
     cx = p.cx; cy = p.cy; cvx = p.cvx; cvy = p.cvy; cvz = p.cvz
     c_base = p.c_base; c_src = p.c_src; c_dt = p.c_dt
-    lane1 = p.lane1; laneP = p.laneP
+    vpv = Val(Pv)
 
     @inbounds begin
         ci = Int(coords[1, b]); cj = Int(coords[2, b]); ck = Int(coords[3, b])
@@ -396,91 +490,71 @@ end
         vx = p.vx_ref .+ (vmin[1] + dv[1] * FT(ivx - 1))
         vy_v = p.vy_ref .+ (vmin[2] + dv[2] * FT(ivy - 1))
         vz_v = p.vz_ref .+ (vmin[3] + dv[3] * FT(ivz - 1))
+        vx_all_pos = vx[1] >= zero(FT)
+        vx_all_neg = vx[Pv] <= zero(FT)
         is_cut = ct_arr !== nothing && ct_arr[ci, cj, ck, 1] == Int32(1)
 
         for ay in 1:P, ax in 1:P
             sp = node_index_2d(ax, ay, P)
-            ex = FT(Ex[ci, cj, ck, sp]); ey = FT(Ey[ci, cj, ck, sp]); ez = FT(Ez[ci, cj, ck, sp])
-            bx = has_B0 ? FT(Bx[ci, cj, ck, sp] + B0x[ci, cj, ck, sp]) : FT(Bx[ci, cj, ck, sp])
-            by = has_B0 ? FT(By[ci, cj, ck, sp] + B0y[ci, cj, ck, sp]) : FT(By[ci, cj, ck, sp])
-            bz = has_B0 ? FT(Bz[ci, cj, ck, sp] + B0z[ci, cj, ck, sp]) : FT(Bz[ci, cj, ck, sp])
+            qex = qm * FT(Ex[ci, cj, ck, sp])
+            qey = qm * FT(Ey[ci, cj, ck, sp])
+            qez = qm * FT(Ez[ci, cj, ck, sp])
+            qbx = qm * (has_B0 ? FT(Bx[ci, cj, ck, sp] + B0x[ci, cj, ck, sp]) : FT(Bx[ci, cj, ck, sp]))
+            qby = qm * (has_B0 ? FT(By[ci, cj, ck, sp] + B0y[ci, cj, ck, sp]) : FT(By[ci, cj, ck, sp]))
+            qbz = qm * (has_B0 ? FT(Bz[ci, cj, ck, sp] + B0z[ci, cj, ck, sp]) : FT(Bz[ci, cj, ck, sp]))
+            vx_qbz = vx .* qbz
+            vx_qby = vx .* qby
 
-            for δ in 1:Pv, γ in 1:Pv
-                vy = vy_v[γ]
+            for δ in 1:Pv
                 vz = vz_v[δ]
-                vyv = fill(vy, SVector{Pv, FT})
+                vz_qby = vz * qby
+                a_y = (qey + vz * qbx) .- vx_qbz
 
-                a_x = fill(qm * (ex + vy * bz - vz * by), SVector{Pv, FT})
-                a_y = qm .* ((ey + vz * bx) .- vx .* bz)
-                a_z = qm .* ((ez - vy * bx) .+ vx .* by)
+                for γ in 1:Pv
+                    vy = vy_v[γ]
+                    ax_s = qex + vy * qbz - vz_qby
+                    a_z = (qez - vy * qbx) .+ vx_qby
+                    own = _vrow(f, γ, δ, sp, b, vpv)
 
-                Lvx = z; Lvy = z; Lvz = z
-                for m in 1:Pv
-                    Lvx = Lvx .+ Dwv[:, m] .* f[m, γ, δ, sp, b]
-                    Lvy = Lvy .+ Dwv[γ, m] .* _vrow(f, m, δ, sp, b, Val(Pv))
-                    Lvz = Lvz .+ Dwv[δ, m] .* _vrow(f, γ, m, sp, b, Val(Pv))
-                end
-                Lvx = Lvx .* a_x; Lvy = Lvy .* a_y; Lvz = Lvz .* a_z
+                    Lv = _vlasov_vel_rhs(
+                        own, f, γ, δ, sp, b,
+                        ax_s, a_y, a_z,
+                        n_vxp, n_vxm, n_vyp, n_vym, n_vzp, n_vzm,
+                        Dwv, winvv, cvx, cvy, cvz, vpv,
+                    )
 
-                fpx = n_vxp == 0 ? zero(FT) : f[1, γ, δ, sp, n_vxp]
-                fmx = n_vxm == 0 ? zero(FT) : f[Pv, γ, δ, sp, n_vxm]
-                tP = a_x[Pv] > 0 ? a_x[Pv] * f[Pv, γ, δ, sp, b] : a_x[Pv] * fpx
-                t1 = a_x[1] > 0 ? a_x[1] * fmx : a_x[1] * f[1, γ, δ, sp, b]
-                Lvx = ifelse.(laneP, Lvx .+ tP .* winvv[Pv], ifelse.(lane1, Lvx .- t1 .* winvv[1], Lvx))
+                    # Spatial x & y (switches to conservative GLL sub-cell upwind FV on obstacle cut cells)
+                    if is_cut
+                        vyv = fill(vy, SVector{Pv, FT})
+                        fl_x = ax == 1 ? (n_xm > 0 ? _vrow(f, γ, δ, node_index_2d(P, ay, P), n_xm, vpv) : (n_xm < 0 ? _bcrow(bc_xm, γ, δ, ay, fc_x, iv, vpv) : z)) : _vrow(f, γ, δ, node_index_2d(ax - 1, ay, P), b, vpv)
+                        fr_x = ax == P ? (n_xp > 0 ? _vrow(f, γ, δ, node_index_2d(1, ay, P), n_xp, vpv) : (n_xp < 0 ? _bcrow(bc_xp, γ, δ, ay, fc_x, iv, vpv) : z)) : _vrow(f, γ, δ, node_index_2d(ax + 1, ay, P), b, vpv)
+                        Lx = (_upwind(vx, own, fr_x) .- _upwind(vx, fl_x, own)) .* winvx[ax]
+                        fl_y = ay == 1 ? (n_ym > 0 ? _vrow(f, γ, δ, node_index_2d(ax, P, P), n_ym, vpv) : (n_ym < 0 ? _bcrow(bc_ym, γ, δ, ax, fc_y, iv, vpv) : z)) : _vrow(f, γ, δ, node_index_2d(ax, ay - 1, P), b, vpv)
+                        fr_y = ay == P ? (n_yp > 0 ? _vrow(f, γ, δ, node_index_2d(ax, 1, P), n_yp, vpv) : (n_yp < 0 ? _bcrow(bc_yp, γ, δ, ax, fc_y, iv, vpv) : z)) : _vrow(f, γ, δ, node_index_2d(ax, ay + 1, P), b, vpv)
+                        Ly = (_upwind(vyv, own, fr_y) .- _upwind(vyv, fl_y, own)) .* winvx[ay]
+                    else
+                        Lx = z; Ly = z
+                        for m in 1:P
+                            Lx = Lx .+ Dwx[ax, m] .* _vrow(f, γ, δ, node_index_2d(m, ay, P), b, vpv)
+                            Ly = Ly .+ Dwx[ay, m] .* _vrow(f, γ, δ, node_index_2d(ax, m, P), b, vpv)
+                        end
+                        Lx = Lx .* vx
+                        Ly = Ly .* vy
 
-                own = _vrow(f, γ, δ, sp, b, Val(Pv))
-                if γ == Pv
-                    nbr = n_vyp == 0 ? z : _vrow(f, 1, δ, sp, n_vyp, Val(Pv))
-                    Lvy = Lvy .+ _upwind(a_y, own, nbr) .* winvv[Pv]
-                elseif γ == 1
-                    nbr = n_vym == 0 ? z : _vrow(f, Pv, δ, sp, n_vym, Val(Pv))
-                    Lvy = Lvy .- _upwind(a_y, nbr, own) .* winvv[1]
-                end
-                if δ == Pv
-                    nbr = n_vzp == 0 ? z : _vrow(f, γ, 1, sp, n_vzp, Val(Pv))
-                    Lvz = Lvz .+ _upwind(a_z, own, nbr) .* winvv[Pv]
-                elseif δ == 1
-                    nbr = n_vzm == 0 ? z : _vrow(f, γ, Pv, sp, n_vzm, Val(Pv))
-                    Lvz = Lvz .- _upwind(a_z, nbr, own) .* winvv[1]
-                end
-
-                # Spatial x & y (switches to conservative GLL sub-cell upwind FV on obstacle cut cells)
-                if is_cut
-                    fl_x = ax == 1 ? (n_xm > 0 ? _vrow(f, γ, δ, node_index_2d(P, ay, P), n_xm, Val(Pv)) : (n_xm < 0 ? _bcrow(bc_xm, γ, δ, ay, fc_x, iv, Val(Pv)) : z)) : _vrow(f, γ, δ, node_index_2d(ax - 1, ay, P), b, Val(Pv))
-                    fr_x = ax == P ? (n_xp > 0 ? _vrow(f, γ, δ, node_index_2d(1, ay, P), n_xp, Val(Pv)) : (n_xp < 0 ? _bcrow(bc_xp, γ, δ, ay, fc_x, iv, Val(Pv)) : z)) : _vrow(f, γ, δ, node_index_2d(ax + 1, ay, P), b, Val(Pv))
-                    Lx = (_upwind(vx, own, fr_x) .- _upwind(vx, fl_x, own)) .* winvx[ax]
-                    fl_y = ay == 1 ? (n_ym > 0 ? _vrow(f, γ, δ, node_index_2d(ax, P, P), n_ym, Val(Pv)) : (n_ym < 0 ? _bcrow(bc_ym, γ, δ, ax, fc_y, iv, Val(Pv)) : z)) : _vrow(f, γ, δ, node_index_2d(ax, ay - 1, P), b, Val(Pv))
-                    fr_y = ay == P ? (n_yp > 0 ? _vrow(f, γ, δ, node_index_2d(ax, 1, P), n_yp, Val(Pv)) : (n_yp < 0 ? _bcrow(bc_yp, γ, δ, ax, fc_y, iv, Val(Pv)) : z)) : _vrow(f, γ, δ, node_index_2d(ax, ay + 1, P), b, Val(Pv))
-                    Ly = (_upwind(vyv, own, fr_y) .- _upwind(vyv, fl_y, own)) .* winvx[ay]
-                else
-                    Lx = z; Ly = z
-                    for m in 1:P
-                        Lx = Lx .+ Dwx[ax, m] .* _vrow(f, γ, δ, node_index_2d(m, ay, P), b, Val(Pv))
-                        Ly = Ly .+ Dwx[ay, m] .* _vrow(f, γ, δ, node_index_2d(ax, m, P), b, Val(Pv))
+                        if ax == P
+                            Lx = Lx .+ _upwind_vx_pos_face(vx, vx_all_pos, own, f, bc_xp, n_xp, γ, δ, node_index_2d(1, ay, P), ay, fc_x, iv, vpv) .* winvx[P]
+                        elseif ax == 1
+                            Lx = Lx .- _upwind_vx_neg_face(vx, vx_all_neg, own, f, bc_xm, n_xm, γ, δ, node_index_2d(P, ay, P), ay, fc_x, iv, vpv) .* winvx[1]
+                        end
+                        if ay == P
+                            Ly = Ly .+ _upwind_scalar_pos_face(vy, own, f, bc_yp, n_yp, γ, δ, node_index_2d(ax, 1, P), ax, fc_y, iv, vpv) .* winvx[P]
+                        elseif ay == 1
+                            Ly = Ly .- _upwind_scalar_neg_face(vy, own, f, bc_ym, n_ym, γ, δ, node_index_2d(ax, P, P), ax, fc_y, iv, vpv) .* winvx[1]
+                        end
                     end
-                    Lx = Lx .* vx
-                    Ly = Ly .* vy
 
-                    if ax == P
-                        nbr = n_xp > 0 ? _vrow(f, γ, δ, node_index_2d(1, ay, P), n_xp, Val(Pv)) : (n_xp < 0 ? _bcrow(bc_xp, γ, δ, ay, fc_x, iv, Val(Pv)) : z)
-                        Lx = Lx .+ _upwind(vx, own, nbr) .* winvx[P]
-                    elseif ax == 1
-                        nbr = n_xm > 0 ? _vrow(f, γ, δ, node_index_2d(P, ay, P), n_xm, Val(Pv)) : (n_xm < 0 ? _bcrow(bc_xm, γ, δ, ay, fc_x, iv, Val(Pv)) : z)
-                        Lx = Lx .- _upwind(vx, nbr, own) .* winvx[1]
-                    end
-                    if ay == P
-                        nbr = n_yp > 0 ? _vrow(f, γ, δ, node_index_2d(ax, 1, P), n_yp, Val(Pv)) : (n_yp < 0 ? _bcrow(bc_yp, γ, δ, ax, fc_y, iv, Val(Pv)) : z)
-                        Ly = Ly .+ _upwind(vyv, own, nbr) .* winvx[P]
-                    elseif ay == 1
-                        nbr = n_ym > 0 ? _vrow(f, γ, δ, node_index_2d(ax, P, P), n_ym, Val(Pv)) : (n_ym < 0 ? _bcrow(bc_ym, γ, δ, ax, fc_y, iv, Val(Pv)) : z)
-                        Ly = Ly .- _upwind(vyv, nbr, own) .* winvx[1]
-                    end
-                end
-
-                rhs_v = .-(cx .* Lx .+ cy .* Ly .+ cvx .* Lvx .+ cvy .* Lvy .+ cvz .* Lvz)
-                res = c_base .* _vrow(f_base, γ, δ, sp, b, Val(Pv)) .+ c_src .* own .+ c_dt .* rhs_v
-                for β in 1:Pv
-                    dest[β, γ, δ, sp, b] = res[β]
+                    rhs_v = .-(cx .* Lx .+ cy .* Ly .+ Lv)
+                    _write_stage_row!(dest, f_base, own, rhs_v, c_base, c_src, c_dt, γ, δ, sp, b, vpv)
                 end
             end
         end
@@ -546,7 +620,7 @@ end
     vmin = p.vmin; dv = p.dv
     cx = p.cx; cy = p.cy; cz = p.cz; cvx = p.cvx; cvy = p.cvy; cvz = p.cvz
     c_base = p.c_base; c_src = p.c_src; c_dt = p.c_dt
-    lane1 = p.lane1; laneP = p.laneP
+    vpv = Val(Pv)
 
     @inbounds begin
         ci = Int(coords[1, b]); cj = Int(coords[2, b]); ck = Int(coords[3, b])
@@ -566,107 +640,85 @@ end
         vx = p.vx_ref .+ (vmin[1] + dv[1] * FT(ivx - 1))
         vy_v = p.vy_ref .+ (vmin[2] + dv[2] * FT(ivy - 1))
         vz_v = p.vz_ref .+ (vmin[3] + dv[3] * FT(ivz - 1))
+        vx_all_pos = vx[1] >= zero(FT)
+        vx_all_neg = vx[Pv] <= zero(FT)
         is_cut = ct_arr !== nothing && ct_arr[ci, cj, ck, 1] == Int32(1)
 
         for az in 1:P, ay in 1:P, ax in 1:P
             sp = node_index_3d(ax, ay, az, P)
-            ex = FT(Ex[ci, cj, ck, sp]); ey = FT(Ey[ci, cj, ck, sp]); ez = FT(Ez[ci, cj, ck, sp])
-            bx = has_B0 ? FT(Bx[ci, cj, ck, sp] + B0x[ci, cj, ck, sp]) : FT(Bx[ci, cj, ck, sp])
-            by = has_B0 ? FT(By[ci, cj, ck, sp] + B0y[ci, cj, ck, sp]) : FT(By[ci, cj, ck, sp])
-            bz = has_B0 ? FT(Bz[ci, cj, ck, sp] + B0z[ci, cj, ck, sp]) : FT(Bz[ci, cj, ck, sp])
+            qex = qm * FT(Ex[ci, cj, ck, sp])
+            qey = qm * FT(Ey[ci, cj, ck, sp])
+            qez = qm * FT(Ez[ci, cj, ck, sp])
+            qbx = qm * (has_B0 ? FT(Bx[ci, cj, ck, sp] + B0x[ci, cj, ck, sp]) : FT(Bx[ci, cj, ck, sp]))
+            qby = qm * (has_B0 ? FT(By[ci, cj, ck, sp] + B0y[ci, cj, ck, sp]) : FT(By[ci, cj, ck, sp]))
+            qbz = qm * (has_B0 ? FT(Bz[ci, cj, ck, sp] + B0z[ci, cj, ck, sp]) : FT(Bz[ci, cj, ck, sp]))
+            vx_qbz = vx .* qbz
+            vx_qby = vx .* qby
             sx = ay + P * (az - 1)
             sy = ax + P * (az - 1)
             sz = ax + P * (ay - 1)
 
-            for δ in 1:Pv, γ in 1:Pv
-                vy = vy_v[γ]
+            for δ in 1:Pv
                 vz = vz_v[δ]
-                vyv = fill(vy, SVector{Pv, FT})
-                vzv = fill(vz, SVector{Pv, FT})
+                vz_qby = vz * qby
+                a_y = (qey + vz * qbx) .- vx_qbz
 
-                a_x = fill(qm * (ex + vy * bz - vz * by), SVector{Pv, FT})
-                a_y = qm .* ((ey + vz * bx) .- vx .* bz)
-                a_z = qm .* ((ez - vy * bx) .+ vx .* by)
+                for γ in 1:Pv
+                    vy = vy_v[γ]
+                    ax_s = qex + vy * qbz - vz_qby
+                    a_z = (qez - vy * qbx) .+ vx_qby
+                    own = _vrow(f, γ, δ, sp, b, vpv)
 
-                Lvx = z; Lvy = z; Lvz = z
-                for m in 1:Pv
-                    Lvx = Lvx .+ Dwv[:, m] .* f[m, γ, δ, sp, b]
-                    Lvy = Lvy .+ Dwv[γ, m] .* _vrow(f, m, δ, sp, b, Val(Pv))
-                    Lvz = Lvz .+ Dwv[δ, m] .* _vrow(f, γ, m, sp, b, Val(Pv))
-                end
-                Lvx = Lvx .* a_x; Lvy = Lvy .* a_y; Lvz = Lvz .* a_z
+                    Lv = _vlasov_vel_rhs(
+                        own, f, γ, δ, sp, b,
+                        ax_s, a_y, a_z,
+                        n_vxp, n_vxm, n_vyp, n_vym, n_vzp, n_vzm,
+                        Dwv, winvv, cvx, cvy, cvz, vpv,
+                    )
 
-                fpx = n_vxp == 0 ? zero(FT) : f[1, γ, δ, sp, n_vxp]
-                fmx = n_vxm == 0 ? zero(FT) : f[Pv, γ, δ, sp, n_vxm]
-                tP = a_x[Pv] > 0 ? a_x[Pv] * f[Pv, γ, δ, sp, b] : a_x[Pv] * fpx
-                t1 = a_x[1] > 0 ? a_x[1] * fmx : a_x[1] * f[1, γ, δ, sp, b]
-                Lvx = ifelse.(laneP, Lvx .+ tP .* winvv[Pv], ifelse.(lane1, Lvx .- t1 .* winvv[1], Lvx))
+                    # Spatial x, y & z (switches to conservative GLL sub-cell upwind FV on obstacle cut cells)
+                    if is_cut
+                        vyv = fill(vy, SVector{Pv, FT})
+                        vzv = fill(vz, SVector{Pv, FT})
+                        fl_x = ax == 1 ? (n_xm > 0 ? _vrow(f, γ, δ, node_index_3d(P, ay, az, P), n_xm, vpv) : (n_xm < 0 ? _bcrow(bc_xm, γ, δ, sx, fc_x, iv, vpv) : z)) : _vrow(f, γ, δ, node_index_3d(ax - 1, ay, az, P), b, vpv)
+                        fr_x = ax == P ? (n_xp > 0 ? _vrow(f, γ, δ, node_index_3d(1, ay, az, P), n_xp, vpv) : (n_xp < 0 ? _bcrow(bc_xp, γ, δ, sx, fc_x, iv, vpv) : z)) : _vrow(f, γ, δ, node_index_3d(ax + 1, ay, az, P), b, vpv)
+                        Lx = (_upwind(vx, own, fr_x) .- _upwind(vx, fl_x, own)) .* winvx[ax]
 
-                own = _vrow(f, γ, δ, sp, b, Val(Pv))
-                if γ == Pv
-                    nbr = n_vyp == 0 ? z : _vrow(f, 1, δ, sp, n_vyp, Val(Pv))
-                    Lvy = Lvy .+ _upwind(a_y, own, nbr) .* winvv[Pv]
-                elseif γ == 1
-                    nbr = n_vym == 0 ? z : _vrow(f, Pv, δ, sp, n_vym, Val(Pv))
-                    Lvy = Lvy .- _upwind(a_y, nbr, own) .* winvv[1]
-                end
-                if δ == Pv
-                    nbr = n_vzp == 0 ? z : _vrow(f, γ, 1, sp, n_vzp, Val(Pv))
-                    Lvz = Lvz .+ _upwind(a_z, own, nbr) .* winvv[Pv]
-                elseif δ == 1
-                    nbr = n_vzm == 0 ? z : _vrow(f, γ, Pv, sp, n_vzm, Val(Pv))
-                    Lvz = Lvz .- _upwind(a_z, nbr, own) .* winvv[1]
-                end
+                        fl_y = ay == 1 ? (n_ym > 0 ? _vrow(f, γ, δ, node_index_3d(ax, P, az, P), n_ym, vpv) : (n_ym < 0 ? _bcrow(bc_ym, γ, δ, sy, fc_y, iv, vpv) : z)) : _vrow(f, γ, δ, node_index_3d(ax, ay - 1, az, P), b, vpv)
+                        fr_y = ay == P ? (n_yp > 0 ? _vrow(f, γ, δ, node_index_3d(ax, 1, az, P), n_yp, vpv) : (n_yp < 0 ? _bcrow(bc_yp, γ, δ, sy, fc_y, iv, vpv) : z)) : _vrow(f, γ, δ, node_index_3d(ax, ay + 1, az, P), b, vpv)
+                        Ly = (_upwind(vyv, own, fr_y) .- _upwind(vyv, fl_y, own)) .* winvx[ay]
 
-                # Spatial x, y & z (switches to conservative GLL sub-cell upwind FV on obstacle cut cells)
-                if is_cut
-                    fl_x = ax == 1 ? (n_xm > 0 ? _vrow(f, γ, δ, node_index_3d(P, ay, az, P), n_xm, Val(Pv)) : (n_xm < 0 ? _bcrow(bc_xm, γ, δ, sx, fc_x, iv, Val(Pv)) : z)) : _vrow(f, γ, δ, node_index_3d(ax - 1, ay, az, P), b, Val(Pv))
-                    fr_x = ax == P ? (n_xp > 0 ? _vrow(f, γ, δ, node_index_3d(1, ay, az, P), n_xp, Val(Pv)) : (n_xp < 0 ? _bcrow(bc_xp, γ, δ, sx, fc_x, iv, Val(Pv)) : z)) : _vrow(f, γ, δ, node_index_3d(ax + 1, ay, az, P), b, Val(Pv))
-                    Lx = (_upwind(vx, own, fr_x) .- _upwind(vx, fl_x, own)) .* winvx[ax]
+                        fl_z = az == 1 ? (n_zm > 0 ? _vrow(f, γ, δ, node_index_3d(ax, ay, P, P), n_zm, vpv) : (n_zm < 0 ? _bcrow(bc_zm, γ, δ, sz, fc_z, iv, vpv) : z)) : _vrow(f, γ, δ, node_index_3d(ax, ay, az - 1, P), b, vpv)
+                        fr_z = az == P ? (n_zp > 0 ? _vrow(f, γ, δ, node_index_3d(ax, ay, 1, P), n_zp, vpv) : (n_zp < 0 ? _bcrow(bc_zp, γ, δ, sz, fc_z, iv, vpv) : z)) : _vrow(f, γ, δ, node_index_3d(ax, ay, az + 1, P), b, vpv)
+                        Lz = (_upwind(vzv, own, fr_z) .- _upwind(vzv, fl_z, own)) .* winvx[az]
+                    else
+                        Lx = z; Ly = z; Lz = z
+                        for m in 1:P
+                            Lx = Lx .+ Dwx[ax, m] .* _vrow(f, γ, δ, node_index_3d(m, ay, az, P), b, vpv)
+                            Ly = Ly .+ Dwx[ay, m] .* _vrow(f, γ, δ, node_index_3d(ax, m, az, P), b, vpv)
+                            Lz = Lz .+ Dwx[az, m] .* _vrow(f, γ, δ, node_index_3d(ax, ay, m, P), b, vpv)
+                        end
+                        Lx = Lx .* vx; Ly = Ly .* vy; Lz = Lz .* vz
 
-                    fl_y = ay == 1 ? (n_ym > 0 ? _vrow(f, γ, δ, node_index_3d(ax, P, az, P), n_ym, Val(Pv)) : (n_ym < 0 ? _bcrow(bc_ym, γ, δ, sy, fc_y, iv, Val(Pv)) : z)) : _vrow(f, γ, δ, node_index_3d(ax, ay - 1, az, P), b, Val(Pv))
-                    fr_y = ay == P ? (n_yp > 0 ? _vrow(f, γ, δ, node_index_3d(ax, 1, az, P), n_yp, Val(Pv)) : (n_yp < 0 ? _bcrow(bc_yp, γ, δ, sy, fc_y, iv, Val(Pv)) : z)) : _vrow(f, γ, δ, node_index_3d(ax, ay + 1, az, P), b, Val(Pv))
-                    Ly = (_upwind(vyv, own, fr_y) .- _upwind(vyv, fl_y, own)) .* winvx[ay]
-
-                    fl_z = az == 1 ? (n_zm > 0 ? _vrow(f, γ, δ, node_index_3d(ax, ay, P, P), n_zm, Val(Pv)) : (n_zm < 0 ? _bcrow(bc_zm, γ, δ, sz, fc_z, iv, Val(Pv)) : z)) : _vrow(f, γ, δ, node_index_3d(ax, ay, az - 1, P), b, Val(Pv))
-                    fr_z = az == P ? (n_zp > 0 ? _vrow(f, γ, δ, node_index_3d(ax, ay, 1, P), n_zp, Val(Pv)) : (n_zp < 0 ? _bcrow(bc_zp, γ, δ, sz, fc_z, iv, Val(Pv)) : z)) : _vrow(f, γ, δ, node_index_3d(ax, ay, az + 1, P), b, Val(Pv))
-                    Lz = (_upwind(vzv, own, fr_z) .- _upwind(vzv, fl_z, own)) .* winvx[az]
-                else
-                    Lx = z; Ly = z; Lz = z
-                    for m in 1:P
-                        Lx = Lx .+ Dwx[ax, m] .* _vrow(f, γ, δ, node_index_3d(m, ay, az, P), b, Val(Pv))
-                        Ly = Ly .+ Dwx[ay, m] .* _vrow(f, γ, δ, node_index_3d(ax, m, az, P), b, Val(Pv))
-                        Lz = Lz .+ Dwx[az, m] .* _vrow(f, γ, δ, node_index_3d(ax, ay, m, P), b, Val(Pv))
+                        if ax == P
+                            Lx = Lx .+ _upwind_vx_pos_face(vx, vx_all_pos, own, f, bc_xp, n_xp, γ, δ, node_index_3d(1, ay, az, P), sx, fc_x, iv, vpv) .* winvx[P]
+                        elseif ax == 1
+                            Lx = Lx .- _upwind_vx_neg_face(vx, vx_all_neg, own, f, bc_xm, n_xm, γ, δ, node_index_3d(P, ay, az, P), sx, fc_x, iv, vpv) .* winvx[1]
+                        end
+                        if ay == P
+                            Ly = Ly .+ _upwind_scalar_pos_face(vy, own, f, bc_yp, n_yp, γ, δ, node_index_3d(ax, 1, az, P), sy, fc_y, iv, vpv) .* winvx[P]
+                        elseif ay == 1
+                            Ly = Ly .- _upwind_scalar_neg_face(vy, own, f, bc_ym, n_ym, γ, δ, node_index_3d(ax, P, az, P), sy, fc_y, iv, vpv) .* winvx[1]
+                        end
+                        if az == P
+                            Lz = Lz .+ _upwind_scalar_pos_face(vz, own, f, bc_zp, n_zp, γ, δ, node_index_3d(ax, ay, 1, P), sz, fc_z, iv, vpv) .* winvx[P]
+                        elseif az == 1
+                            Lz = Lz .- _upwind_scalar_neg_face(vz, own, f, bc_zm, n_zm, γ, δ, node_index_3d(ax, ay, P, P), sz, fc_z, iv, vpv) .* winvx[1]
+                        end
                     end
-                    Lx = Lx .* vx; Ly = Ly .* vy; Lz = Lz .* vz
 
-                    if ax == P
-                        nbr = n_xp > 0 ? _vrow(f, γ, δ, node_index_3d(1, ay, az, P), n_xp, Val(Pv)) : (n_xp < 0 ? _bcrow(bc_xp, γ, δ, sx, fc_x, iv, Val(Pv)) : z)
-                        Lx = Lx .+ _upwind(vx, own, nbr) .* winvx[P]
-                    elseif ax == 1
-                        nbr = n_xm > 0 ? _vrow(f, γ, δ, node_index_3d(P, ay, az, P), n_xm, Val(Pv)) : (n_xm < 0 ? _bcrow(bc_xm, γ, δ, sx, fc_x, iv, Val(Pv)) : z)
-                        Lx = Lx .- _upwind(vx, nbr, own) .* winvx[1]
-                    end
-                    if ay == P
-                        nbr = n_yp > 0 ? _vrow(f, γ, δ, node_index_3d(ax, 1, az, P), n_yp, Val(Pv)) : (n_yp < 0 ? _bcrow(bc_yp, γ, δ, sy, fc_y, iv, Val(Pv)) : z)
-                        Ly = Ly .+ _upwind(vyv, own, nbr) .* winvx[P]
-                    elseif ay == 1
-                        nbr = n_ym > 0 ? _vrow(f, γ, δ, node_index_3d(ax, P, az, P), n_ym, Val(Pv)) : (n_ym < 0 ? _bcrow(bc_ym, γ, δ, sy, fc_y, iv, Val(Pv)) : z)
-                        Ly = Ly .- _upwind(vyv, nbr, own) .* winvx[1]
-                    end
-                    if az == P
-                        nbr = n_zp > 0 ? _vrow(f, γ, δ, node_index_3d(ax, ay, 1, P), n_zp, Val(Pv)) : (n_zp < 0 ? _bcrow(bc_zp, γ, δ, sz, fc_z, iv, Val(Pv)) : z)
-                        Lz = Lz .+ _upwind(vzv, own, nbr) .* winvx[P]
-                    elseif az == 1
-                        nbr = n_zm > 0 ? _vrow(f, γ, δ, node_index_3d(ax, ay, P, P), n_zm, Val(Pv)) : (n_zm < 0 ? _bcrow(bc_zm, γ, δ, sz, fc_z, iv, Val(Pv)) : z)
-                        Lz = Lz .- _upwind(vzv, nbr, own) .* winvx[1]
-                    end
-                end
-
-                rhs_v = .-(cx .* Lx .+ cy .* Ly .+ cz .* Lz .+ cvx .* Lvx .+ cvy .* Lvy .+ cvz .* Lvz)
-                res = c_base .* _vrow(f_base, γ, δ, sp, b, Val(Pv)) .+ c_src .* own .+ c_dt .* rhs_v
-                for β in 1:Pv
-                    dest[β, γ, δ, sp, b] = res[β]
+                    rhs_v = .-(cx .* Lx .+ cy .* Ly .+ cz .* Lz .+ Lv)
+                    _write_stage_row!(dest, f_base, own, rhs_v, c_base, c_src, c_dt, γ, δ, sp, b, vpv)
                 end
             end
         end
@@ -760,12 +812,6 @@ end
 # Moment Reduction directly into AMReX MultiFabs (n, ux, uy, uz)
 # ==============================================================================
 
-"""
-    compute_moments!(fields, ps, basis_v, grid; n_floor=1e-4)
-
-Integrate `n = ∫ f d³v` and `u = (1/max(n, n_floor)) ∫ v f d³v` from per-patch
-`PhaseSpaceLevel` directly into the AMReX `MultiFab`s `fields.n, ux, uy, uz`.
-"""
 @muladd @inline function _compute_moments_dense_node!(
         n_arr, ux_arr, uy_arr, uz_arr, f,
         ci::Int, cj::Int, ck::Int, ic::Int, sp::Int,
@@ -815,6 +861,15 @@ Integrate `n = ∫ f d³v` and `u = (1/max(n, n_floor)) ∫ v f d³v` from per-p
     return nothing
 end
 
+@inline function _decode_cell_ijk(ic::Int, ilo::Int, jlo::Int, klo::Int, nx::Int, ny::Int)
+    rem0 = ic - 1
+    di = rem0 % nx
+    rem1 = rem0 ÷ nx
+    dj = rem1 % ny
+    dk = rem1 ÷ ny
+    return (ilo + di, jlo + dj, klo + dk)
+end
+
 @muladd function _compute_moments_dense_patch!(
         n_arr, ux_arr, uy_arr, uz_arr,
         patch::PhasePatch{ND, FT},
@@ -844,12 +899,7 @@ end
     if n_sp_cells >= max(32, 2 * Threads.nthreads())
         @_cpu_batch for ic in 1:n_sp_cells
             @inbounds begin
-                rem0 = ic - 1
-                di = rem0 % nx
-                rem1 = rem0 ÷ nx
-                dj = rem1 % ny
-                dk = rem1 ÷ ny
-                ci = ilo + di; cj = jlo + dj; ck = klo + dk
+                ci, cj, ck = _decode_cell_ijk(ic, ilo, jlo, klo, nx, ny)
                 for sp in 1:nn
                     _compute_moments_dense_node!(
                         n_arr, ux_arr, uy_arr, uz_arr, f,
@@ -859,18 +909,13 @@ end
                 end
             end
         end
-    elseif n_sp_nodes >= 32 && n_sp_nodes * nvx * nvy * nvz >= 4096
+    elseif n_sp_nodes >= max(8, 2 * Threads.nthreads()) && n_sp_nodes * nvx * nvy * nvz >= 1024
         @_cpu_batch for idx in 1:n_sp_nodes
             @inbounds begin
                 rem_n = idx - 1
                 sp = rem_n % nn + 1
                 ic = rem_n ÷ nn + 1
-                rem0 = ic - 1
-                di = rem0 % nx
-                rem1 = rem0 ÷ nx
-                dj = rem1 % ny
-                dk = rem1 ÷ ny
-                ci = ilo + di; cj = jlo + dj; ck = klo + dk
+                ci, cj, ck = _decode_cell_ijk(ic, ilo, jlo, klo, nx, ny)
                 _compute_moments_dense_node!(
                     n_arr, ux_arr, uy_arr, uz_arr, f,
                     ci, cj, ck, ic, sp, n_sp_cells, nvx, nvy, nvz,
@@ -880,12 +925,7 @@ end
         end
     else
         @inbounds for ic in 1:n_sp_cells
-            rem0 = ic - 1
-            di = rem0 % nx
-            rem1 = rem0 ÷ nx
-            dj = rem1 % ny
-            dk = rem1 ÷ ny
-            ci = ilo + di; cj = jlo + dj; ck = klo + dk
+            ci, cj, ck = _decode_cell_ijk(ic, ilo, jlo, klo, nx, ny)
             for sp in 1:nn
                 _compute_moments_dense_node!(
                     n_arr, ux_arr, uy_arr, uz_arr, f,
@@ -1271,72 +1311,64 @@ end
     end
 end
 
-@muladd @inline function _subcell_block_nd!(
-        f::AbstractArray{FT}, w, wv, b::Int, eps_tiny::FT, vp::Val{P}, vpv::Val{Pv}, vnd::Val{ND},
+# Shared spatial-fiber Zhang-Shu pass across P^ND spatial nodes at fixed (β, γ, δ).
+# Returns `true` if any spatial fiber still has a non-positive mean (needs velocity-slice fallback).
+@muladd @inline function _spatial_fiber_zhang_shu_block!(
+        f::AbstractArray{FT}, w, base_b::Int, nsp::Int, stride_z::Int, stride_v::Int,
+        vp::Val{P}, vpv::Val{Pv}, vnd::Val{ND},
+    )::Bool where {FT, P, Pv, ND}
+    inv_sp = FT(1 / 2^ND)
+    any_neg_after_sp = false
+    @inbounds for gd in 0:(stride_z - 1)
+        off = base_b + gd * Pv
+        f_min_v = SVector{Pv, FT}(ntuple(β -> @inbounds(f[off + β]), vpv))
+        for s in 1:(nsp - 1)
+            off_s = off + s * stride_v
+            row_s = SVector{Pv, FT}(ntuple(β -> @inbounds(f[off_s + β]), vpv))
+            f_min_v = min.(f_min_v, row_s)
+        end
+        has_neg = false
+        for β in 1:Pv
+            has_neg |= (f_min_v[β] < zero(FT))
+        end
+        !has_neg && continue
+
+        s_w_v = zero(SVector{Pv, FT})
+        for s in 0:(nsp - 1)
+            ws = _sp_weight_flat(w, s, vp, vnd)
+            off_s = off + s * stride_v
+            row_s = SVector{Pv, FT}(ntuple(β -> @inbounds(f[off_s + β]), vpv))
+            s_w_v = s_w_v .+ row_s .* ws
+        end
+        f_bar_v = s_w_v .* inv_sp
+
+        for β in 1:Pv
+            f_min_sp = f_min_v[β]
+            f_min_sp >= zero(FT) && continue
+            f_bar_sp = f_bar_v[β]
+            if f_bar_sp > zero(FT)
+                denom = f_bar_sp - f_min_sp
+                theta = denom > zero(FT) ? min(one(FT), f_bar_sp / denom) : one(FT)
+                for s in 0:(nsp - 1)
+                    i = off + s * stride_v + β
+                    val = f[i]
+                    f[i] = max(zero(FT), theta * (val - f_bar_sp) + f_bar_sp)
+                end
+            else
+                any_neg_after_sp = true
+            end
+        end
+    end
+    return any_neg_after_sp
+end
+
+# Shared block-wise Zhang-Shu fallback for subcell and moment-preserving limiters.
+@muladd @inline function _blockwise_zhang_shu_fallback!(
+        f::AbstractArray{FT}, w, wv, base_b::Int, nsp::Int, n_blk::Int,
+        stride_z::Int, stride_v::Int, eps_tiny::FT,
+        vp::Val{P}, vpv::Val{Pv}, vnd::Val{ND},
     ) where {FT, P, Pv, ND}
     @inbounds begin
-        stride_z = Pv * Pv
-        stride_v = Pv * stride_z
-        nsp = P^ND
-        n_blk = nsp * stride_v
-        base_b = (b - 1) * n_blk
-
-        f_min_blk = f[base_b + 1]
-        @simd for k in 2:n_blk
-            f_min_blk = min(f_min_blk, f[base_b + k])
-        end
-        f_min_blk >= zero(FT) && return nothing
-
-        inv_sp = FT(1 / 2^ND)
-        any_neg_after_sp = false
-        for gd in 0:(stride_z - 1)
-            off = base_b + gd * Pv
-            f_min_v = SVector{Pv, FT}(ntuple(β -> @inbounds(f[off + β]), vpv))
-            for s in 1:(nsp - 1)
-                off_s = off + s * stride_v
-                row_s = SVector{Pv, FT}(ntuple(β -> @inbounds(f[off_s + β]), vpv))
-                f_min_v = min.(f_min_v, row_s)
-            end
-            has_neg = false
-            for β in 1:Pv
-                has_neg |= (f_min_v[β] < zero(FT))
-            end
-            !has_neg && continue
-
-            s_w_v = zero(SVector{Pv, FT})
-            for s in 0:(nsp - 1)
-                ws = _sp_weight_flat(w, s, vp, vnd)
-                off_s = off + s * stride_v
-                row_s = SVector{Pv, FT}(ntuple(β -> @inbounds(f[off_s + β]), vpv))
-                s_w_v = s_w_v .+ row_s .* ws
-            end
-            f_bar_v = s_w_v .* inv_sp
-
-            for β in 1:Pv
-                f_min_sp = f_min_v[β]
-                f_min_sp >= zero(FT) && continue
-                f_bar_sp = f_bar_v[β]
-                if f_bar_sp > zero(FT)
-                    denom = f_bar_sp - f_min_sp
-                    theta = denom > zero(FT) ? min(one(FT), f_bar_sp / denom) : one(FT)
-                    for s in 0:(nsp - 1)
-                        i = off + s * stride_v + β
-                        val = f[i]
-                        f[i] = max(zero(FT), theta * (val - f_bar_sp) + f_bar_sp)
-                    end
-                else
-                    any_neg_after_sp = true
-                end
-            end
-        end
-        !any_neg_after_sp && return nothing
-
-        still_neg = false
-        for idx in 0:(nsp - 1)
-            still_neg |= _subcell_velocity_slice!(f, base_b + idx * stride_v, wv, eps_tiny, vpv)
-        end
-        !still_neg && return nothing
-
         sum_w = zero(FT)
         f_min = f[base_b + 1]
         for s in 0:(nsp - 1)
@@ -1364,6 +1396,35 @@ end
             val = f[base_b + k]
             f[base_b + k] = max(zero(FT), theta * (val - f_bar) + f_bar)
         end
+    end
+    return nothing
+end
+
+@muladd @inline function _subcell_block_nd!(
+        f::AbstractArray{FT}, w, wv, b::Int, eps_tiny::FT, vp::Val{P}, vpv::Val{Pv}, vnd::Val{ND},
+    ) where {FT, P, Pv, ND}
+    @inbounds begin
+        stride_z = Pv * Pv
+        stride_v = Pv * stride_z
+        nsp = P^ND
+        n_blk = nsp * stride_v
+        base_b = (b - 1) * n_blk
+
+        f_min_blk = f[base_b + 1]
+        @simd for k in 2:n_blk
+            f_min_blk = min(f_min_blk, f[base_b + k])
+        end
+        f_min_blk >= zero(FT) && return nothing
+
+        _spatial_fiber_zhang_shu_block!(f, w, base_b, nsp, stride_z, stride_v, vp, vpv, vnd) || return nothing
+
+        still_neg = false
+        for idx in 0:(nsp - 1)
+            still_neg |= _subcell_velocity_slice!(f, base_b + idx * stride_v, wv, eps_tiny, vpv)
+        end
+        !still_neg && return nothing
+
+        _blockwise_zhang_shu_fallback!(f, w, wv, base_b, nsp, n_blk, stride_z, stride_v, eps_tiny, vp, vpv, vnd)
     end
     return nothing
 end
@@ -1429,9 +1490,21 @@ end
     return SVector{3, FT}(sx, sy, sz), c0
 end
 
+# Cancellation-free per-node increment of shifted dual objective:
+#   Δψ_k(Δ) = 0.5 * max(0, fk + Δ)^2 - 0.5 * max(0, fk)^2 - fk * Δ
+# Avoids O(f_pos^2) cancellation when |f_neg| << |f_pos|.
+@muladd @inline function _mp_dpsi_node(fk::FT, d::FT, val::FT) where {FT}
+    half = FT(0.5)
+    if fk > zero(FT)
+        return val > zero(FT) ? (half * d * d) : (fk * (half * fk - val))
+    else
+        return val > zero(FT) ? (half * (fk * fk + d * d)) : (-fk * d)
+    end
+end
+
 @muladd @inline function _mp_eval_dual_5(
         f::AbstractArray{FT}, base::Int, ξv, wv, s_dv::SVector{3, FT}, c0::FT,
-        lam::SVector{5, FT}, m::SVector{5, FT}, ::Val{Pv},
+        lam::SVector{5, FT}, ::Val{Pv},
     ) where {FT, Pv}
     stride_z = Pv * Pv
     sx, sy, sz = s_dv[1], s_dv[2], s_dv[3]
@@ -1441,7 +1514,7 @@ end
     j22 = zero(FT); j23 = zero(FT); j24 = zero(FT); j25 = zero(FT)
     j33 = zero(FT); j34 = zero(FT); j35 = zero(FT)
     j44 = zero(FT); j45 = zero(FT); j55 = zero(FT)
-    psi = zero(FT)
+    dpsi = zero(FT)
     n_pos = 0
     @inbounds for δ in 1:Pv
         wd = wv[δ]
@@ -1457,16 +1530,19 @@ end
                 wt = wv[β] * wgd
                 xx = ξv[β]
                 p5 = sx * xx * xx + qyz
-                val = f[off_gd + β] + (l1 + l2 * xx + l3 * xy + l4 * xz + l5 * p5)
+                fk = f[off_gd + β]
+                d = l1 + l2 * xx + l3 * xy + l4 * xz + l5 * p5
+                val = fk + d
+                dpsi += wt * _mp_dpsi_node(fk, d, val)
+                diff = val > zero(FT) ? d : -fk
+                wdiff = wt * diff
+                r1 += wdiff
+                r2 += wdiff * xx
+                r3 += wdiff * xy
+                r4 += wdiff * xz
+                r5 += wdiff * p5
                 if val > zero(FT)
                     n_pos += 1
-                    wv_val = wt * val
-                    psi += FT(0.5) * wv_val * val
-                    r1 += wv_val
-                    r2 += wv_val * xx
-                    r3 += wv_val * xy
-                    r4 += wv_val * xz
-                    r5 += wv_val * p5
                     j11 += wt
                     j12 += wt * xx
                     j13 += wt * xy
@@ -1486,8 +1562,7 @@ end
             end
         end
     end
-    R = SVector{5, FT}(r1 - m[1], r2 - m[2], r3 - m[3], r4 - m[4], r5 - m[5])
-    psi -= l1 * m[1] + l2 * m[2] + l3 * m[3] + l4 * m[4] + l5 * m[5]
+    R = SVector{5, FT}(r1, r2, r3, r4, r5)
     J = @SMatrix [
         j11 j12 j13 j14 j15;
         j12 j22 j23 j24 j25;
@@ -1495,17 +1570,17 @@ end
         j14 j24 j34 j44 j45;
         j15 j25 j35 j45 j55
     ]
-    return psi, R, J, n_pos
+    return dpsi, R, J, n_pos
 end
 
 @muladd @inline function _mp_eval_psi_5(
         f::AbstractArray{FT}, base::Int, ξv, wv, s_dv::SVector{3, FT}, c0::FT,
-        lam::SVector{5, FT}, m::SVector{5, FT}, ::Val{Pv},
+        lam::SVector{5, FT}, ::Val{Pv},
     ) where {FT, Pv}
     stride_z = Pv * Pv
     sx, sy, sz = s_dv[1], s_dv[2], s_dv[3]
     l1, l2, l3, l4, l5 = lam[1], lam[2], lam[3], lam[4], lam[5]
-    psi = zero(FT)
+    dpsi = zero(FT)
     @inbounds for δ in 1:Pv
         wd = wv[δ]
         xz = ξv[δ]
@@ -1517,26 +1592,69 @@ end
             qyz = sy * xy * xy + qz
             off_gd = off_d + (γ - 1) * Pv
             for β in 1:Pv
-                val = f[off_gd + β] + (l1 + l2 * ξv[β] + l3 * xy + l4 * xz + l5 * (sx * ξv[β] * ξv[β] + qyz))
-                if val > zero(FT)
-                    psi += FT(0.5) * (wv[β] * wgd) * val * val
-                end
+                xx = ξv[β]
+                fk = f[off_gd + β]
+                d = l1 + l2 * xx + l3 * xy + l4 * xz + l5 * (sx * xx * xx + qyz)
+                dpsi += (wv[β] * wgd) * _mp_dpsi_node(fk, d, fk + d)
             end
         end
     end
-    return psi - (l1 * m[1] + l2 * m[2] + l3 * m[3] + l4 * m[4] + l5 * m[5])
+    return dpsi
+end
+
+# Static SPD Cholesky solve (N = 4 or 5), portable across CPU and GPU kernels
+@muladd @inline function _chol_solve(
+        A::SMatrix{N, N, FT},
+        b::SVector{N, FT},
+    ) where {N, FT}
+    L = zero(MMatrix{N, N, FT})
+    @inbounds for j in 1:N
+        s = A[j, j]
+        for k in 1:(j - 1)
+            v = L[j, k]
+            s -= v * v
+        end
+        s <= zero(FT) && return (false, zero(SVector{N, FT}))
+        d = sqrt(s)
+        L[j, j] = d
+        inv_d = inv(d)
+        for i in (j + 1):N
+            t = A[i, j]
+            for k in 1:(j - 1)
+                t -= L[i, k] * L[j, k]
+            end
+            L[i, j] = t * inv_d
+        end
+    end
+    y = zero(MVector{N, FT})
+    @inbounds for i in 1:N
+        s = b[i]
+        for k in 1:(i - 1)
+            s -= L[i, k] * y[k]
+        end
+        y[i] = s / L[i, i]
+    end
+    x = zero(MVector{N, FT})
+    @inbounds for i in N:-1:1
+        s = y[i]
+        for k in (i + 1):N
+            s -= L[k, i] * x[k]
+        end
+        x[i] = s / L[i, i]
+    end
+    return (true, SVector{N, FT}(x))
 end
 
 @muladd @inline function _mp_try_5!(
         f::AbstractArray{FT}, base::Int, ξv, wv, s_dv::SVector{3, FT}, c0::FT,
-        m::SVector{5, FT}, vpv::Val{Pv},
+        m1::FT, vpv::Val{Pv},
     ) where {FT, Pv}
     tol = FT === Float32 ? FT(5.0e-5) : FT(1.0e-13)
-    rtol = tol * m[1]
+    rtol = tol * m1
     lam = zero(SVector{5, FT})
     I5 = SMatrix{5, 5, FT}(1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1)
     for _ in 1:12
-        psi, R, J, n_pos = _mp_eval_dual_5(f, base, ξv, wv, s_dv, c0, lam, m, vpv)
+        psi, R, J, n_pos = _mp_eval_dual_5(f, base, ξv, wv, s_dv, c0, lam, vpv)
         res_inf = max(abs(R[1]), max(abs(R[2]), max(abs(R[3]), max(abs(R[4]), abs(R[5])))))
         if res_inf <= rtol
             stride_z = Pv * Pv
@@ -1561,19 +1679,19 @@ end
         end
         n_pos < 5 && return false
         trJ = J[1, 1] + J[2, 2] + J[3, 3] + J[4, 4] + J[5, 5]
-        F = cholesky(Symmetric(J + (FT(1.0e-13) * trJ) * I5); check = false)
-        if !issuccess(F)
-            F = cholesky(Symmetric(J + (FT(1.0e-9) * trJ) * I5); check = false)
-            issuccess(F) || return false
+        ok, dlam_pos = _chol_solve(J + (FT(1.0e-13) * trJ) * I5, R)
+        if !ok
+            ok, dlam_pos = _chol_solve(J + (FT(1.0e-9) * trJ) * I5, R)
+            ok || return false
         end
-        dlam = -(F \ R)
+        dlam = -dlam_pos
         slope = R[1] * dlam[1] + R[2] * dlam[2] + R[3] * dlam[3] + R[4] * dlam[4] + R[5] * dlam[5]
         slope >= zero(FT) && return false
         alpha = one(FT)
         accepted = false
         for _ in 1:8
             cand = lam + alpha * dlam
-            psi_c = _mp_eval_psi_5(f, base, ξv, wv, s_dv, c0, cand, m, vpv)
+            psi_c = _mp_eval_psi_5(f, base, ξv, wv, s_dv, c0, cand, vpv)
             if isfinite(psi_c) && psi_c <= psi + FT(1.0e-4) * alpha * slope
                 lam = cand
                 accepted = true
@@ -1587,7 +1705,7 @@ end
 end
 
 @muladd @inline function _mp_eval_dual_4(
-        f::AbstractArray{FT}, base::Int, ξv, wv, lam::SVector{4, FT}, m::SVector{4, FT}, ::Val{Pv},
+        f::AbstractArray{FT}, base::Int, ξv, wv, lam::SVector{4, FT}, ::Val{Pv},
     ) where {FT, Pv}
     stride_z = Pv * Pv
     l1, l2, l3, l4 = lam[1], lam[2], lam[3], lam[4]
@@ -1595,7 +1713,7 @@ end
     j11 = zero(FT); j12 = zero(FT); j13 = zero(FT); j14 = zero(FT)
     j22 = zero(FT); j23 = zero(FT); j24 = zero(FT)
     j33 = zero(FT); j34 = zero(FT); j44 = zero(FT)
-    psi = zero(FT)
+    dpsi = zero(FT)
     n_pos = 0
     @inbounds for δ in 1:Pv
         wd = wv[δ]
@@ -1608,15 +1726,18 @@ end
             for β in 1:Pv
                 wt = wv[β] * wgd
                 xx = ξv[β]
-                val = f[off_gd + β] + (l1 + l2 * xx + l3 * xy + l4 * xz)
+                fk = f[off_gd + β]
+                d = l1 + l2 * xx + l3 * xy + l4 * xz
+                val = fk + d
+                dpsi += wt * _mp_dpsi_node(fk, d, val)
+                diff = val > zero(FT) ? d : -fk
+                wdiff = wt * diff
+                r1 += wdiff
+                r2 += wdiff * xx
+                r3 += wdiff * xy
+                r4 += wdiff * xz
                 if val > zero(FT)
                     n_pos += 1
-                    wv_val = wt * val
-                    psi += FT(0.5) * wv_val * val
-                    r1 += wv_val
-                    r2 += wv_val * xx
-                    r3 += wv_val * xy
-                    r4 += wv_val * xz
                     j11 += wt
                     j12 += wt * xx
                     j13 += wt * xy
@@ -1631,26 +1752,49 @@ end
             end
         end
     end
-    R = SVector{4, FT}(r1 - m[1], r2 - m[2], r3 - m[3], r4 - m[4])
-    psi -= l1 * m[1] + l2 * m[2] + l3 * m[3] + l4 * m[4]
+    R = SVector{4, FT}(r1, r2, r3, r4)
     J = @SMatrix [
         j11 j12 j13 j14;
         j12 j22 j23 j24;
         j13 j23 j33 j34;
         j14 j24 j34 j44
     ]
-    return psi, R, J, n_pos
+    return dpsi, R, J, n_pos
+end
+
+@muladd @inline function _mp_eval_psi_4(
+        f::AbstractArray{FT}, base::Int, ξv, wv, lam::SVector{4, FT}, ::Val{Pv},
+    ) where {FT, Pv}
+    stride_z = Pv * Pv
+    l1, l2, l3, l4 = lam[1], lam[2], lam[3], lam[4]
+    dpsi = zero(FT)
+    @inbounds for δ in 1:Pv
+        wd = wv[δ]
+        xz = ξv[δ]
+        off_d = base + (δ - 1) * stride_z
+        for γ in 1:Pv
+            wgd = wv[γ] * wd
+            xy = ξv[γ]
+            off_gd = off_d + (γ - 1) * Pv
+            for β in 1:Pv
+                fk = f[off_gd + β]
+                d = l1 + l2 * ξv[β] + l3 * xy + l4 * xz
+                dpsi += (wv[β] * wgd) * _mp_dpsi_node(fk, d, fk + d)
+            end
+        end
+    end
+    return dpsi
 end
 
 @muladd @inline function _mp_try_4!(
-        f::AbstractArray{FT}, base::Int, ξv, wv, m4::SVector{4, FT}, vpv::Val{Pv},
+        f::AbstractArray{FT}, base::Int, ξv, wv, m1::FT, vpv::Val{Pv},
     ) where {FT, Pv}
     tol = FT === Float32 ? FT(5.0e-5) : FT(1.0e-13)
-    rtol = tol * m4[1]
+    rtol = tol * m1
     lam = zero(SVector{4, FT})
     I4 = SMatrix{4, 4, FT}(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1)
     for _ in 1:12
-        psi, R, J, n_pos = _mp_eval_dual_4(f, base, ξv, wv, lam, m4, vpv)
+        psi, R, J, n_pos = _mp_eval_dual_4(f, base, ξv, wv, lam, vpv)
         res_inf = max(abs(R[1]), max(abs(R[2]), max(abs(R[3]), abs(R[4]))))
         if res_inf <= rtol
             stride_z = Pv * Pv
@@ -1671,19 +1815,19 @@ end
         end
         n_pos < 4 && return false
         trJ = J[1, 1] + J[2, 2] + J[3, 3] + J[4, 4]
-        F = cholesky(Symmetric(J + (FT(1.0e-13) * trJ) * I4); check = false)
-        if !issuccess(F)
-            F = cholesky(Symmetric(J + (FT(1.0e-9) * trJ) * I4); check = false)
-            issuccess(F) || return false
+        ok, dlam_pos = _chol_solve(J + (FT(1.0e-13) * trJ) * I4, R)
+        if !ok
+            ok, dlam_pos = _chol_solve(J + (FT(1.0e-9) * trJ) * I4, R)
+            ok || return false
         end
-        dlam = -(F \ R)
+        dlam = -dlam_pos
         slope = R[1] * dlam[1] + R[2] * dlam[2] + R[3] * dlam[3] + R[4] * dlam[4]
         slope >= zero(FT) && return false
         alpha = one(FT)
         accepted = false
         for _ in 1:8
             cand = lam + alpha * dlam
-            psi_c, _, _, _ = _mp_eval_dual_4(f, base, ξv, wv, cand, m4, vpv)
+            psi_c = _mp_eval_psi_4(f, base, ξv, wv, cand, vpv)
             if isfinite(psi_c) && psi_c <= psi + FT(1.0e-4) * alpha * slope
                 lam = cand
                 accepted = true
@@ -1714,37 +1858,24 @@ end
         s_min >= zero(FT) && return false
         s_max <= zero(FT) && return true
 
-        sx, sy, sz = s_dv[1], s_dv[2], s_dv[3]
-        m1 = zero(FT); m2 = zero(FT); m3 = zero(FT); m4 = zero(FT); m5 = zero(FT)
+        m1 = zero(FT)
         for δ in 1:Pv
             wd = wv[δ]
-            xz = ξv[δ]
-            qz = sz * xz * xz - c0
             off_d = base + (δ - 1) * stride_z
             for γ in 1:Pv
                 wgd = wv[γ] * wd
-                xy = ξv[γ]
-                qyz = sy * xy * xy + qz
                 off_gd = off_d + (γ - 1) * Pv
                 for β in 1:Pv
-                    xx = ξv[β]
-                    wf = f[off_gd + β] * (wv[β] * wgd)
-                    m1 += wf
-                    m2 += wf * xx
-                    m3 += wf * xy
-                    m4 += wf * xz
-                    m5 += wf * (sx * xx * xx + qyz)
+                    m1 += f[off_gd + β] * (wv[β] * wgd)
                 end
             end
         end
         m1 <= zero(FT) && return true
 
-        m5v = SVector{5, FT}(m1, m2, m3, m4, m5)
-        if _mp_try_5!(f, base, ξv, wv, s_dv, c0, m5v, vpv)
+        if _mp_try_5!(f, base, ξv, wv, s_dv, c0, m1, vpv)
             return false
         end
-        m4v = SVector{4, FT}(m1, m2, m3, m4)
-        if _mp_try_4!(f, base, ξv, wv, m4v, vpv)
+        if _mp_try_4!(f, base, ξv, wv, m1, vpv)
             return false
         end
         return _subcell_velocity_slice!(f, base, wv, eps_tiny, vpv)
@@ -1768,49 +1899,7 @@ end
         end
         f_min_blk >= zero(FT) && return nothing
 
-        inv_sp = FT(1 / 2^ND)
-        any_neg_after_sp = false
-        for gd in 0:(stride_z - 1)
-            off = base_b + gd * Pv
-            f_min_v = SVector{Pv, FT}(ntuple(β -> @inbounds(f[off + β]), vpv))
-            for s in 1:(nsp - 1)
-                off_s = off + s * stride_v
-                row_s = SVector{Pv, FT}(ntuple(β -> @inbounds(f[off_s + β]), vpv))
-                f_min_v = min.(f_min_v, row_s)
-            end
-            has_neg = false
-            for β in 1:Pv
-                has_neg |= (f_min_v[β] < zero(FT))
-            end
-            !has_neg && continue
-
-            s_w_v = zero(SVector{Pv, FT})
-            for s in 0:(nsp - 1)
-                ws = _sp_weight_flat(w, s, vp, vnd)
-                off_s = off + s * stride_v
-                row_s = SVector{Pv, FT}(ntuple(β -> @inbounds(f[off_s + β]), vpv))
-                s_w_v = s_w_v .+ row_s .* ws
-            end
-            f_bar_v = s_w_v .* inv_sp
-
-            for β in 1:Pv
-                f_min_sp = f_min_v[β]
-                f_min_sp >= zero(FT) && continue
-                f_bar_sp = f_bar_v[β]
-                if f_bar_sp > zero(FT)
-                    denom = f_bar_sp - f_min_sp
-                    theta = denom > zero(FT) ? min(one(FT), f_bar_sp / denom) : one(FT)
-                    for s in 0:(nsp - 1)
-                        i = off + s * stride_v + β
-                        val = f[i]
-                        f[i] = max(zero(FT), theta * (val - f_bar_sp) + f_bar_sp)
-                    end
-                else
-                    any_neg_after_sp = true
-                end
-            end
-        end
-        !any_neg_after_sp && return nothing
+        _spatial_fiber_zhang_shu_block!(f, w, base_b, nsp, stride_z, stride_v, vp, vpv, vnd) || return nothing
 
         still_neg = false
         for idx in 0:(nsp - 1)
@@ -1818,33 +1907,7 @@ end
         end
         !still_neg && return nothing
 
-        sum_w = zero(FT)
-        f_min = f[base_b + 1]
-        for s in 0:(nsp - 1)
-            ws = _sp_weight_flat(w, s, vp, vnd)
-            off_s = base_b + s * stride_v
-            for δ in 1:Pv
-                wd = wv[δ] * ws
-                off_d = off_s + (δ - 1) * stride_z
-                for γ in 1:Pv
-                    wgd = wv[γ] * wd
-                    off_gd = off_d + (γ - 1) * Pv
-                    for β in 1:Pv
-                        val = f[off_gd + β]
-                        sum_w = sum_w + val * (wv[β] * wgd)
-                        f_min = min(f_min, val)
-                    end
-                end
-            end
-        end
-        f_bar = sum_w * FT(1 / 2^(3 + ND))
-        theta = (f_min < zero(FT) && f_bar > zero(FT)) ?
-            min(one(FT), f_bar / (f_bar - f_min + eps_tiny)) :
-            (f_bar <= zero(FT) ? zero(FT) : one(FT))
-        @simd for k in 1:n_blk
-            val = f[base_b + k]
-            f[base_b + k] = max(zero(FT), theta * (val - f_bar) + f_bar)
-        end
+        _blockwise_zhang_shu_fallback!(f, w, wv, base_b, nsp, n_blk, stride_z, stride_v, eps_tiny, vp, vpv, vnd)
     end
     return nothing
 end
@@ -1904,15 +1967,26 @@ function moment_preserving_limiter!(
     return nothing
 end
 
+@inline _apply_limiter!(ps, basis_x, basis_v, grid, ::Val{:zhang_shu}) =
+    zhang_shu_limiter!(ps, basis_x, basis_v)
+@inline _apply_limiter!(ps, basis_x, basis_v, grid, ::Val{:subcell}) =
+    subcell_limiter!(ps, basis_x, basis_v)
+@inline _apply_limiter!(ps, basis_x, basis_v, grid, ::Val{:moment_preserving}) =
+    moment_preserving_limiter!(ps, basis_x, basis_v, grid)
+@noinline _apply_limiter!(ps, basis_x, basis_v, grid, ::Val{LM}) where {LM} =
+    throw(ArgumentError("Unknown limiter mode :$LM; expected :zhang_shu, :subcell, or :moment_preserving"))
+
 "Dispatch to the selected positivity limiter (`:zhang_shu`, `:subcell`, or `:moment_preserving`)."
 function apply_limiter!(
         ps::PhaseSpaceLevel{ND, FT},
         basis_x::GLLBasis{P, FT},
         basis_v::GLLBasis{Pv, FT},
         grid::DGGrid{ND};
-        mode::Symbol = :zhang_shu,
+        mode::Union{Symbol, Val} = :zhang_shu,
     ) where {ND, FT, P, Pv}
-    if mode === :zhang_shu
+    if mode isa Val
+        return _apply_limiter!(ps, basis_x, basis_v, grid, mode)
+    elseif mode === :zhang_shu
         zhang_shu_limiter!(ps, basis_x, basis_v)
     elseif mode === :subcell
         subcell_limiter!(ps, basis_x, basis_v)

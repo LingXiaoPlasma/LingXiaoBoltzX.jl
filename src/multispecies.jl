@@ -89,11 +89,13 @@ function compute_multispecies_moments!(
     AMReX.set_val!(fields.uy[L], 0.0)
     AMReX.set_val!(fields.uz[L], 0.0)
 
-    # Temporarily compute each species' moments into fields, copy to n_s/u_s, accumulate weighted sum
-    n_tot = allocate_field_mf(grid, lev, nn, 1; init_val = 0.0)
-    ux_tot = allocate_field_mf(grid, lev, nn, 1; init_val = 0.0)
-    uy_tot = allocate_field_mf(grid, lev, nn, 1; init_val = 0.0)
-    uz_tot = allocate_field_mf(grid, lev, nn, 1; init_val = 0.0)
+    # Reuse persistent closure_ws scratch instead of allocating 4 MultiFabs per call
+    ws = _get_closure_scratch!(fields, grid, lev, 4)
+    n_tot, ux_tot, uy_tot, uz_tot = ws[1], ws[2], ws[3], ws[4]
+    AMReX.set_val!(n_tot, 0.0)
+    AMReX.set_val!(ux_tot, 0.0)
+    AMReX.set_val!(uy_tot, 0.0)
+    AMReX.set_val!(uz_tot, 0.0)
 
     for (s, sp_info) in enumerate(ms.species)
         compute_moments!(fields, ms.phases[s][L], basis_v, grid; n_floor = nf)

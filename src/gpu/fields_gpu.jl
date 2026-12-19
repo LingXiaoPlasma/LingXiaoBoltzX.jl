@@ -552,16 +552,16 @@ function _gpu_compute_ohm_electric_field!(
         fields::DGHybridFields{ND},
         basis::GLLBasis{P, Float64},
         grid::DGGrid{ND},
-        lev::Int = 0;
-        Te::Real = 0.0,
-        gamma_e::Real = 5 / 3,
-        electron_model::Symbol = :isothermal,
-        electron_mass::Real = 0.0,
-        nu_en::Real = 0.0,
-        un::NTuple{3, Real} = (0.0, 0.0, 0.0),
-        eta::Real = 0.0,
-        n_floor::Real = 1.0e-4,
-    ) where {ND, P}
+        lev::Int,
+        ::Val{EM},
+        Te_f::Float64,
+        ge_f::Float64,
+        me_f::Float64,
+        nu_en_f::Float64,
+        un::NTuple{3, Float64},
+        eta_f::Float64,
+        nf_f::Float64,
+    ) where {ND, P, EM}
     L = lev + 1
     geom = AMReX.geometry(grid, lev)
     per = grid.is_periodic
@@ -572,12 +572,8 @@ function _gpu_compute_ohm_electric_field!(
     _with_gpu_stream(grid; sync_on_exit = false) do
         compute_current_density!(fields, basis, grid, lev)
 
-        Te_f = Float64(Te)
-        ge_f = Float64(gamma_e)
-        nf_f = Float64(n_floor)
-        eta_f = Float64(eta)
-        alpha_e = Float64(electron_mass) * Float64(nu_en)
-        unx, uny, unz = Float64(un[1]), Float64(un[2]), Float64(un[3])
+        alpha_e = me_f * nu_en_f
+        unx, uny, unz = un[1], un[2], un[3]
 
         pe_d = _mf_desc(fields.Pe[L])
         n_fabs = pe_d.n_fabs
@@ -585,26 +581,26 @@ function _gpu_compute_ohm_electric_field!(
         wg = _choose_wg(mx, my, mz)
         ndr = (mx, my, mz * n_fabs)
 
-        has_grad_pe = (electron_model === :cgl) || (electron_model === :pe) || (Te_f > 0.0)
-        if electron_model === :cgl
-            cgl_pressure_divergence!(fields.d1[L], fields.d2[L], fields.d3[L], fields, basis, grid, lev)
+        has_grad_pe = (EM === :cgl) || (EM === :pe) || (Te_f > 0.0)
+        if EM === :cgl
+            _gpu_cgl_pressure_divergence!(fields.d1[L], fields.d2[L], fields.d3[L], fields, basis, grid, lev)
         elseif has_grad_pe
-            if electron_model !== :pe && n_fabs > 0
-                is_adi = electron_model === :adiabatic
+            if EM !== :pe && n_fabs > 0
+                is_adi = EM === :adiabatic
                 _gpu_barotropic_pe_kernel!(b, wg)(
                     pe_d, _mf_desc(fields.n[L]), Te_f, ge_f, nf_f, is_adi, nn;
                     ndrange = ndr,
                 )
             end
-            fill_field_ghosts!(fields.Pe[L], geom, P, Val(ND); is_periodic = per)
-            spatial_derivative_mf!(fields.d1[L], fields.Pe[L], basis, geom, Val(ND), Val(1); is_periodic = per, fill_ghosts = false)
+            _gpu_fill_field_ghosts!(fields.Pe[L], geom, P, Val(ND); is_periodic = per)
+            _gpu_spatial_derivative_mf!(fields.d1[L], fields.Pe[L], basis, geom, Val(ND), Val(1); is_periodic = per, fill_ghosts = false)
             if ND >= 2
-                spatial_derivative_mf!(fields.d2[L], fields.Pe[L], basis, geom, Val(ND), Val(2); is_periodic = per, fill_ghosts = false)
+                _gpu_spatial_derivative_mf!(fields.d2[L], fields.Pe[L], basis, geom, Val(ND), Val(2); is_periodic = per, fill_ghosts = false)
             else
                 AMReX.set_val!(fields.d2[L], 0.0)
             end
             if ND >= 3
-                spatial_derivative_mf!(fields.d3[L], fields.Pe[L], basis, geom, Val(ND), Val(3); is_periodic = per, fill_ghosts = false)
+                _gpu_spatial_derivative_mf!(fields.d3[L], fields.Pe[L], basis, geom, Val(ND), Val(3); is_periodic = per, fill_ghosts = false)
             else
                 AMReX.set_val!(fields.d3[L], 0.0)
             end
@@ -626,10 +622,10 @@ function _gpu_compute_ohm_electric_field!(
             )
         end
 
-        if electron_model === :inertial && electron_mass > 0.0
-            apply_inertial_screening!(fields.Ex[L], fields.n[L], basis, grid, lev, electron_mass; n_floor = n_floor)
-            apply_inertial_screening!(fields.Ey[L], fields.n[L], basis, grid, lev, electron_mass; n_floor = n_floor)
-            apply_inertial_screening!(fields.Ez[L], fields.n[L], basis, grid, lev, electron_mass; n_floor = n_floor)
+        if EM === :inertial && me_f > 0.0
+            _gpu_apply_inertial_screening!(fields.Ex[L], fields.n[L], basis, grid, lev, me_f; n_floor = nf_f)
+            _gpu_apply_inertial_screening!(fields.Ey[L], fields.n[L], basis, grid, lev, me_f; n_floor = nf_f)
+            _gpu_apply_inertial_screening!(fields.Ez[L], fields.n[L], basis, grid, lev, me_f; n_floor = nf_f)
         end
     end
     return nothing
@@ -693,10 +689,13 @@ function _gpu_add_upwind_dissipation_mf!(
         geom::AMReX.JlGeometry,
         ::Val{ND},
         alpha_wave::Float64,
-        is_periodic::NTuple{3, Bool},
+        is_periodic::NTuple{3, Bool};
+        fill_ghosts::Bool = true,
     ) where {ND, P}
     alpha_wave <= 0.0 && return nothing
-    fill_field_ghosts!(B, geom, P, Val(ND); is_periodic = is_periodic)
+    if fill_ghosts
+        _gpu_fill_field_ghosts!(B, geom, P, Val(ND); is_periodic = is_periodic)
+    end
     desc = _mf_desc(rB)
     desc.n_fabs == 0 && return nothing
     inv_dx = AMReX.inv_cell_sizes(geom)
@@ -711,38 +710,10 @@ function _gpu_add_upwind_dissipation_mf!(
     return nothing
 end
 
-@kernel function _gpu_eval_rpsi_2d_kernel!(
-        @Const(rp_d), @Const(d1_d), @Const(d2_d), @Const(psi_d),
-        nn::Int, ch2::Float64, damp::Float64,
-    )
-    i0, j0, k0_fab = @index(Global, NTuple)
-    @inbounds begin
-        n_fabs = rp_d.n_fabs
-        if n_fabs > 0
-            mnz = rp_d.mnz
-            fab = (k0_fab - 1) ÷ mnz + 1
-            k_loc = (k0_fab - 1) % mnz
-            if fab <= n_fabs
-                e = rp_d.entries[fab]
-                nx = Int(e.valid_dims[1]); ny = Int(e.valid_dims[2]); nz = Int(e.valid_dims[3])
-                if i0 <= nx && j0 <= ny && (k_loc + 1) <= nz
-                    i = Int(e.valid_lo[1]) + i0 - 1
-                    j = Int(e.valid_lo[2]) + j0 - 1
-                    k = Int(e.valid_lo[3]) + k_loc
-                    rp = e.arr; d1 = d1_d.entries[fab].arr; d2 = d2_d.entries[fab].arr; pa = psi_d.entries[fab].arr
-                    for c in 1:nn
-                        rp[i, j, k, c] = -ch2 * (d1[i, j, k, c] + d2[i, j, k, c]) - damp * pa[i, j, k, c]
-                    end
-                end
-            end
-        end
-    end
-end
-
-@kernel function _gpu_eval_rpsi_3d_kernel!(
+@kernel function _gpu_eval_rpsi_kernel!(
         @Const(rp_d), @Const(d1_d), @Const(d2_d), @Const(d3_d), @Const(psi_d),
-        nn::Int, ch2::Float64, damp::Float64,
-    )
+        nn::Int, ch2::Float64, damp::Float64, ::Val{ND},
+    ) where {ND}
     i0, j0, k0_fab = @index(Global, NTuple)
     @inbounds begin
         n_fabs = rp_d.n_fabs
@@ -758,9 +729,12 @@ end
                     j = Int(e.valid_lo[2]) + j0 - 1
                     k = Int(e.valid_lo[3]) + k_loc
                     rp = e.arr; d1 = d1_d.entries[fab].arr; d2 = d2_d.entries[fab].arr
-                    d3 = d3_d.entries[fab].arr; pa = psi_d.entries[fab].arr
+                    d3 = ND == 3 ? d3_d.entries[fab].arr : d2
+                    pa = psi_d.entries[fab].arr
                     for c in 1:nn
-                        rp[i, j, k, c] = -ch2 * (d1[i, j, k, c] + d2[i, j, k, c] + d3[i, j, k, c]) - damp * pa[i, j, k, c]
+                        divB = ND == 3 ? (d1[i, j, k, c] + d2[i, j, k, c] + d3[i, j, k, c]) :
+                            (d1[i, j, k, c] + d2[i, j, k, c])
+                        rp[i, j, k, c] = -ch2 * divB - damp * pa[i, j, k, c]
                     end
                 end
             end
@@ -772,8 +746,9 @@ function _gpu_eval_rpsi_2d!(rPsi, d1, d2, psi, nn::Int, ch2::Float64, damp::Floa
     desc = _mf_desc(rPsi)
     desc.n_fabs == 0 && return nothing
     mx, my, mz = _mf_max_fab_dims(rPsi)
-    _gpu_eval_rpsi_2d_kernel!(cuda_backend(), _choose_wg(mx, my, mz))(
-        desc, _mf_desc(d1), _mf_desc(d2), _mf_desc(psi), nn, ch2, damp;
+    d2_d = _mf_desc(d2)
+    _gpu_eval_rpsi_kernel!(cuda_backend(), _choose_wg(mx, my, mz))(
+        desc, _mf_desc(d1), d2_d, d2_d, _mf_desc(psi), nn, ch2, damp, Val(2);
         ndrange = (mx, my, mz * desc.n_fabs),
     )
     return nothing
@@ -783,8 +758,8 @@ function _gpu_eval_rpsi_3d!(rPsi, d1, d2, d3, psi, nn::Int, ch2::Float64, damp::
     desc = _mf_desc(rPsi)
     desc.n_fabs == 0 && return nothing
     mx, my, mz = _mf_max_fab_dims(rPsi)
-    _gpu_eval_rpsi_3d_kernel!(cuda_backend(), _choose_wg(mx, my, mz))(
-        desc, _mf_desc(d1), _mf_desc(d2), _mf_desc(d3), _mf_desc(psi), nn, ch2, damp;
+    _gpu_eval_rpsi_kernel!(cuda_backend(), _choose_wg(mx, my, mz))(
+        desc, _mf_desc(d1), _mf_desc(d2), _mf_desc(d3), _mf_desc(psi), nn, ch2, damp, Val(3);
         ndrange = (mx, my, mz * desc.n_fabs),
     )
     return nothing
@@ -1266,7 +1241,7 @@ end
 function _gpu_advect_axis!(
         rhs_A, A, ue_mf, d_tmp, basis, geom, per, nn::Int, vnd::Val{ND}, vax::Val{AX},
     ) where {ND, AX}
-    spatial_derivative_mf!(d_tmp, A, basis, geom, vnd, vax; is_periodic = per, fill_ghosts = false)
+    _gpu_spatial_derivative_mf!(d_tmp, A, basis, geom, vnd, vax; is_periodic = per, fill_ghosts = false)
     desc = _mf_desc(rhs_A); desc.n_fabs == 0 && return nothing
     mx, my, mz = _mf_max_fab_dims(rhs_A)
     _gpu_advect_accum_kernel!(cuda_backend(), _choose_wg(mx, my, mz))(
@@ -1348,14 +1323,14 @@ function _gpu_advance_electron_pressure_pe!(
 
         AMReX.set_val!(div_ue, 0.0)
         d_tmp = fields.d1[L]
-        spatial_derivative_mf!(d_tmp, uex, basis, geom, Val(ND), Val(1); is_periodic = per)
+        _gpu_spatial_derivative_mf!(d_tmp, uex, basis, geom, Val(ND), Val(1); is_periodic = per)
         AMReX.saxpy!(div_ue, 1.0, d_tmp, 0, 0, nn, 0)
         if ND >= 2
-            spatial_derivative_mf!(d_tmp, uey, basis, geom, Val(ND), Val(2); is_periodic = per)
+            _gpu_spatial_derivative_mf!(d_tmp, uey, basis, geom, Val(ND), Val(2); is_periodic = per)
             AMReX.saxpy!(div_ue, 1.0, d_tmp, 0, 0, nn, 0)
         end
         if ND >= 3
-            spatial_derivative_mf!(d_tmp, uez, basis, geom, Val(ND), Val(3); is_periodic = per)
+            _gpu_spatial_derivative_mf!(d_tmp, uez, basis, geom, Val(ND), Val(3); is_periodic = per)
             AMReX.saxpy!(div_ue, 1.0, d_tmp, 0, 0, nn, 0)
         end
 
@@ -1633,18 +1608,18 @@ function _gpu_cgl_pressure_divergence!(
         _mf_desc(fields.Pe_par[L]), _mf_desc(fields.Pe_perp[L]), has_B0, nn;
         ndrange = (mx, my, mz * pxx_d.n_fabs),
     )
-    spatial_derivative_mf!(divPx, Pxx, basis, geom, Val(ND), Val(1); is_periodic = per)
-    spatial_derivative_mf!(divPy, Pxy, basis, geom, Val(ND), Val(1); is_periodic = per)
-    spatial_derivative_mf!(divPz, Pxz, basis, geom, Val(ND), Val(1); is_periodic = per)
+    _gpu_spatial_derivative_mf!(divPx, Pxx, basis, geom, Val(ND), Val(1); is_periodic = per)
+    _gpu_spatial_derivative_mf!(divPy, Pxy, basis, geom, Val(ND), Val(1); is_periodic = per)
+    _gpu_spatial_derivative_mf!(divPz, Pxz, basis, geom, Val(ND), Val(1); is_periodic = per)
     if ND >= 2
-        spatial_derivative_mf!(tmp, Pxy, basis, geom, Val(ND), Val(2); is_periodic = per); AMReX.saxpy!(divPx, 1.0, tmp, 0, 0, nn, 0)
-        spatial_derivative_mf!(tmp, Pyy, basis, geom, Val(ND), Val(2); is_periodic = per); AMReX.saxpy!(divPy, 1.0, tmp, 0, 0, nn, 0)
-        spatial_derivative_mf!(tmp, Pyz, basis, geom, Val(ND), Val(2); is_periodic = per); AMReX.saxpy!(divPz, 1.0, tmp, 0, 0, nn, 0)
+        _gpu_spatial_derivative_mf!(tmp, Pxy, basis, geom, Val(ND), Val(2); is_periodic = per); AMReX.saxpy!(divPx, 1.0, tmp, 0, 0, nn, 0)
+        _gpu_spatial_derivative_mf!(tmp, Pyy, basis, geom, Val(ND), Val(2); is_periodic = per); AMReX.saxpy!(divPy, 1.0, tmp, 0, 0, nn, 0)
+        _gpu_spatial_derivative_mf!(tmp, Pyz, basis, geom, Val(ND), Val(2); is_periodic = per); AMReX.saxpy!(divPz, 1.0, tmp, 0, 0, nn, 0)
     end
     if ND >= 3
-        spatial_derivative_mf!(tmp, Pxz, basis, geom, Val(ND), Val(3); is_periodic = per); AMReX.saxpy!(divPx, 1.0, tmp, 0, 0, nn, 0)
-        spatial_derivative_mf!(tmp, Pyz, basis, geom, Val(ND), Val(3); is_periodic = per); AMReX.saxpy!(divPy, 1.0, tmp, 0, 0, nn, 0)
-        spatial_derivative_mf!(tmp, Pzz, basis, geom, Val(ND), Val(3); is_periodic = per); AMReX.saxpy!(divPz, 1.0, tmp, 0, 0, nn, 0)
+        _gpu_spatial_derivative_mf!(tmp, Pxz, basis, geom, Val(ND), Val(3); is_periodic = per); AMReX.saxpy!(divPx, 1.0, tmp, 0, 0, nn, 0)
+        _gpu_spatial_derivative_mf!(tmp, Pyz, basis, geom, Val(ND), Val(3); is_periodic = per); AMReX.saxpy!(divPy, 1.0, tmp, 0, 0, nn, 0)
+        _gpu_spatial_derivative_mf!(tmp, Pzz, basis, geom, Val(ND), Val(3); is_periodic = per); AMReX.saxpy!(divPz, 1.0, tmp, 0, 0, nn, 0)
     end
     return nothing
 end
@@ -1890,18 +1865,18 @@ function _gpu_solve_inertial_helmholtz!(
         for dBc in (rBy, rBz)
             rhs_n2 = _gpu_w_dot_mf(dBc, dBc, nw)
             tol_sq = (rtol * rtol) * max(1.0, rhs_n2)
-            spatial_derivative_mf!(t1, dBc, basis, geom, Val(1), Val(1); is_periodic = per, fill_ghosts = true)
+            _gpu_spatial_derivative_mf!(t1, dBc, basis, geom, Val(1), Val(1); is_periodic = per, fill_ghosts = true)
             _gpu_mul_coef_1_kernel!(b, wg)(t1_d, coef_d, nn; ndrange = ndr)
-            spatial_derivative_mf!(t2, t1, basis, geom, Val(1), Val(1); is_periodic = per, fill_ghosts = true)
+            _gpu_spatial_derivative_mf!(t2, t1, basis, geom, Val(1), Val(1); is_periodic = per, fill_ghosts = true)
             AMReX.lincomb!(Ap, 1.0, dBc, 0, -1.0, t2, 0, 0, nn, 0)
             AMReX.lincomb!(r, 1.0, dBc, 0, -1.0, Ap, 0, 0, nn, 0)
             AMReX.copy!(p, r, 0, 0, nn, 0)
             rsold = _gpu_w_dot_mf(r, r, nw)
             for _ in 1:maxiter
                 rsold <= tol_sq && break
-                spatial_derivative_mf!(t1, p, basis, geom, Val(1), Val(1); is_periodic = per, fill_ghosts = true)
+                _gpu_spatial_derivative_mf!(t1, p, basis, geom, Val(1), Val(1); is_periodic = per, fill_ghosts = true)
                 _gpu_mul_coef_1_kernel!(b, wg)(t1_d, coef_d, nn; ndrange = ndr)
-                spatial_derivative_mf!(t2, t1, basis, geom, Val(1), Val(1); is_periodic = per, fill_ghosts = true)
+                _gpu_spatial_derivative_mf!(t2, t1, basis, geom, Val(1), Val(1); is_periodic = per, fill_ghosts = true)
                 AMReX.lincomb!(Ap, 1.0, p, 0, -1.0, t2, 0, 0, nn, 0)
                 pAp = _gpu_w_dot_mf(p, Ap, nw)
                 pAp <= 0.0 && break
@@ -1915,8 +1890,8 @@ function _gpu_solve_inertial_helmholtz!(
                 rsold = rsnew
             end
         end
-        spatial_derivative_mf!(t1, rBz, basis, geom, Val(1), Val(1); is_periodic = per, fill_ghosts = true)
-        spatial_derivative_mf!(t2, rBy, basis, geom, Val(1), Val(1); is_periodic = per, fill_ghosts = true)
+        _gpu_spatial_derivative_mf!(t1, rBz, basis, geom, Val(1), Val(1); is_periodic = per, fill_ghosts = true)
+        _gpu_spatial_derivative_mf!(t2, rBy, basis, geom, Val(1), Val(1); is_periodic = per, fill_ghosts = true)
         _gpu_add_inertial_E_1d_kernel!(b, wg)(_mf_desc(fields.Ey[L]), _mf_desc(fields.Ez[L]), coef_d, t1_d, _mf_desc(t2), nn; ndrange = ndr)
     else
         ws = _get_closure_scratch!(fields, grid, lev, 13)
@@ -1934,9 +1909,9 @@ function _gpu_solve_inertial_helmholtz!(
         tol_sq = (rtol * rtol) * max(1.0, rhs_n2)
 
         function _apply_nd!(ox, oy, oz, ux, uy, uz)
-            _curl_mf!(cx, cy, cz, ux, uy, uz, d1, d2, basis, geom, per, nn, Val(ND))
+            _curl_mf!(cx, cy, cz, ux, uy, uz, d1, d2, basis, geom, per, nn, Val(ND), Val(true))
             _gpu_mul_coef_3_kernel!(b, wg)(cx_d, cy_d, cz_d, coef_d, nn; ndrange = ndr)
-            _curl_mf!(ox, oy, oz, cx, cy, cz, d1, d2, basis, geom, per, nn, Val(ND))
+            _curl_mf!(ox, oy, oz, cx, cy, cz, d1, d2, basis, geom, per, nn, Val(ND), Val(true))
             AMReX.saxpy!(ox, 1.0, ux, 0, 0, nn, 0)
             AMReX.saxpy!(oy, 1.0, uy, 0, 0, nn, 0)
             return AMReX.saxpy!(oz, 1.0, uz, 0, 0, nn, 0)
@@ -1963,7 +1938,7 @@ function _gpu_solve_inertial_helmholtz!(
             AMReX.lincomb!(pz_mf, 1.0, rz_mf, 0, beta, pz_mf, 0, 0, nn, 0)
             rsold = rsnew
         end
-        _curl_mf!(cx, cy, cz, rBx, rBy, rBz, d1, d2, basis, geom, per, nn, Val(ND))
+        _curl_mf!(cx, cy, cz, rBx, rBy, rBz, d1, d2, basis, geom, per, nn, Val(ND), Val(true))
         _gpu_add_inertial_E_nd_kernel!(b, wg)(_mf_desc(fields.Ex[L]), _mf_desc(fields.Ey[L]), _mf_desc(fields.Ez[L]), coef_d, cx_d, cy_d, cz_d, nn; ndrange = ndr)
     end
     return nothing
@@ -2075,64 +2050,64 @@ end
                                 ((pass == 2) == (kcode == Int32(3))) || continue
                                 dom_edge = side == 1 ? dlo[ax] : dhi[ax]
                                 coord == dom_edge || continue
-                            face_a = side == 1 ? 1 : P
-                            inner_a = side == 1 ? 2 : P - 1
-                            bsw = bsws[face_idx]
-                            shield = shields[face_idx] && has_B0
-                            for s in 1:nf
-                                sp_f = if ND == 1
-                                    face_a
-                                elseif ND == 2
-                                    ax == 1 ? _vol_node_from_face(Val(2), Val(1), face_a, s, P) :
-                                        _vol_node_from_face(Val(2), Val(2), face_a, s, P)
-                                else
-                                    ax == 1 ? _vol_node_from_face(Val(3), Val(1), face_a, s, P) :
-                                        (
-                                            ax == 2 ? _vol_node_from_face(Val(3), Val(2), face_a, s, P) :
-                                            _vol_node_from_face(Val(3), Val(3), face_a, s, P)
-                                        )
-                                end
-                                sp_i = if ND == 1
-                                    inner_a
-                                elseif ND == 2
-                                    ax == 1 ? _vol_node_from_face(Val(2), Val(1), inner_a, s, P) :
-                                        _vol_node_from_face(Val(2), Val(2), inner_a, s, P)
-                                else
-                                    ax == 1 ? _vol_node_from_face(Val(3), Val(1), inner_a, s, P) :
-                                        (
-                                            ax == 2 ? _vol_node_from_face(Val(3), Val(2), inner_a, s, P) :
-                                            _vol_node_from_face(Val(3), Val(3), inner_a, s, P)
-                                        )
-                                end
-                                if kcode == Int32(3)
-                                    if ND >= 2
-                                        bx_a[i, j, k, sp_f] = bsw[1] - (shield ? b0x_a[i, j, k, sp_f] : 0.0)
-                                    end
-                                    by_a[i, j, k, sp_f] = bsw[2] - (shield ? b0y_a[i, j, k, sp_f] : 0.0)
-                                    bz_a[i, j, k, sp_f] = bsw[3] - (shield ? b0z_a[i, j, k, sp_f] : 0.0)
-                                    psi_a[i, j, k, sp_f] = 0.0
-                                elseif kcode == Int32(1) || kcode == Int32(2)
-                                    if ND >= 2
-                                        bx_a[i, j, k, sp_f] = bx_a[i, j, k, sp_i]
-                                    end
-                                    by_a[i, j, k, sp_f] = by_a[i, j, k, sp_i]; bz_a[i, j, k, sp_f] = bz_a[i, j, k, sp_i]
-                                    psi_a[i, j, k, sp_f] = psi_a[i, j, k, sp_i]
-                                elseif kcode == Int32(4)
-                                    if ND >= 2
-                                        bx_a[i, j, k, sp_f] = bx_a[i, j, k, sp_i]
-                                    end
-                                    by_a[i, j, k, sp_f] = by_a[i, j, k, sp_i]; bz_a[i, j, k, sp_f] = bz_a[i, j, k, sp_i]
-                                    if ax == 1
-                                        ey_a[i, j, k, sp_f] = 0.0; ez_a[i, j, k, sp_f] = 0.0
-                                    elseif ax == 2
-                                        ex_a[i, j, k, sp_f] = 0.0; ez_a[i, j, k, sp_f] = 0.0
+                                face_a = side == 1 ? 1 : P
+                                inner_a = side == 1 ? 2 : P - 1
+                                bsw = bsws[face_idx]
+                                shield = shields[face_idx] && has_B0
+                                for s in 1:nf
+                                    sp_f = if ND == 1
+                                        face_a
+                                    elseif ND == 2
+                                        ax == 1 ? _vol_node_from_face(Val(2), Val(1), face_a, s, P) :
+                                            _vol_node_from_face(Val(2), Val(2), face_a, s, P)
                                     else
-                                        ex_a[i, j, k, sp_f] = 0.0; ey_a[i, j, k, sp_f] = 0.0
+                                        ax == 1 ? _vol_node_from_face(Val(3), Val(1), face_a, s, P) :
+                                            (
+                                                ax == 2 ? _vol_node_from_face(Val(3), Val(2), face_a, s, P) :
+                                                _vol_node_from_face(Val(3), Val(3), face_a, s, P)
+                                            )
+                                    end
+                                    sp_i = if ND == 1
+                                        inner_a
+                                    elseif ND == 2
+                                        ax == 1 ? _vol_node_from_face(Val(2), Val(1), inner_a, s, P) :
+                                            _vol_node_from_face(Val(2), Val(2), inner_a, s, P)
+                                    else
+                                        ax == 1 ? _vol_node_from_face(Val(3), Val(1), inner_a, s, P) :
+                                            (
+                                                ax == 2 ? _vol_node_from_face(Val(3), Val(2), inner_a, s, P) :
+                                                _vol_node_from_face(Val(3), Val(3), inner_a, s, P)
+                                            )
+                                    end
+                                    if kcode == Int32(3)
+                                        if ND >= 2
+                                            bx_a[i, j, k, sp_f] = bsw[1] - (shield ? b0x_a[i, j, k, sp_f] : 0.0)
+                                        end
+                                        by_a[i, j, k, sp_f] = bsw[2] - (shield ? b0y_a[i, j, k, sp_f] : 0.0)
+                                        bz_a[i, j, k, sp_f] = bsw[3] - (shield ? b0z_a[i, j, k, sp_f] : 0.0)
+                                        psi_a[i, j, k, sp_f] = 0.0
+                                    elseif kcode == Int32(1) || kcode == Int32(2)
+                                        if ND >= 2
+                                            bx_a[i, j, k, sp_f] = bx_a[i, j, k, sp_i]
+                                        end
+                                        by_a[i, j, k, sp_f] = by_a[i, j, k, sp_i]; bz_a[i, j, k, sp_f] = bz_a[i, j, k, sp_i]
+                                        psi_a[i, j, k, sp_f] = psi_a[i, j, k, sp_i]
+                                    elseif kcode == Int32(4)
+                                        if ND >= 2
+                                            bx_a[i, j, k, sp_f] = bx_a[i, j, k, sp_i]
+                                        end
+                                        by_a[i, j, k, sp_f] = by_a[i, j, k, sp_i]; bz_a[i, j, k, sp_f] = bz_a[i, j, k, sp_i]
+                                        if ax == 1
+                                            ey_a[i, j, k, sp_f] = 0.0; ez_a[i, j, k, sp_f] = 0.0
+                                        elseif ax == 2
+                                            ex_a[i, j, k, sp_f] = 0.0; ez_a[i, j, k, sp_f] = 0.0
+                                        else
+                                            ex_a[i, j, k, sp_f] = 0.0; ey_a[i, j, k, sp_f] = 0.0
+                                        end
                                     end
                                 end
                             end
                         end
-                    end
                     end
                 end
             end
@@ -2583,21 +2558,7 @@ function _gpu_solve_poisson_amrex!(
                     subtract_mean = false, reltol = reltol,
                 )
                 _gpu_poisson_project_phi_kernel!(b, wg)(_mf_desc(fields.Phi[L]), _mf_desc(sol_cc), nn; ndrange = ndr)
-                fill_field_ghosts!(fields.Phi[L], geom, P, Val(ND); is_periodic = per)
-                spatial_derivative_mf!(fields.Ex[L], fields.Phi[L], basis, geom, Val(ND), Val(1); is_periodic = per, fill_ghosts = false)
-                AMReX.scale!(fields.Ex[L], -1.0)
-                if ND >= 2
-                    spatial_derivative_mf!(fields.Ey[L], fields.Phi[L], basis, geom, Val(ND), Val(2); is_periodic = per, fill_ghosts = false)
-                    AMReX.scale!(fields.Ey[L], -1.0)
-                else
-                    AMReX.set_val!(fields.Ey[L], 0.0)
-                end
-                if ND >= 3
-                    spatial_derivative_mf!(fields.Ez[L], fields.Phi[L], basis, geom, Val(ND), Val(3); is_periodic = per, fill_ghosts = false)
-                    AMReX.scale!(fields.Ez[L], -1.0)
-                else
-                    AMReX.set_val!(fields.Ez[L], 0.0)
-                end
+                _grad_phi_to_E!(fields, basis, grid, lev)
             end
         end
     end
@@ -2662,21 +2623,7 @@ function _gpu_solve_poisson_dg_krylov!(
         sol .-= sum(sol) / max(1, n_dof)
         _gpu_vec_to_mf!(fields.Phi[L], sol, nn, b)
 
-        fill_field_ghosts!(fields.Phi[L], geom, P, Val(ND); is_periodic = per)
-        spatial_derivative_mf!(fields.Ex[L], fields.Phi[L], basis, geom, Val(ND), Val(1); is_periodic = per, fill_ghosts = false)
-        AMReX.scale!(fields.Ex[L], -1.0)
-        if ND >= 2
-            spatial_derivative_mf!(fields.Ey[L], fields.Phi[L], basis, geom, Val(ND), Val(2); is_periodic = per, fill_ghosts = false)
-            AMReX.scale!(fields.Ey[L], -1.0)
-        else
-            AMReX.set_val!(fields.Ey[L], 0.0)
-        end
-        if ND >= 3
-            spatial_derivative_mf!(fields.Ez[L], fields.Phi[L], basis, geom, Val(ND), Val(3); is_periodic = per, fill_ghosts = false)
-            AMReX.scale!(fields.Ez[L], -1.0)
-        else
-            AMReX.set_val!(fields.Ez[L], 0.0)
-        end
+        _grad_phi_to_E!(fields, basis, grid, lev)
         AMReX.sync_julia_stream!()
     end
     return nothing
@@ -2805,10 +2752,10 @@ function _gpu_solve_quasineutral!(
 
     GC.@preserve dnx dny dnz fx fy fz rhs_mf tmp phi_mf dpx dpy dpz begin
         AMReX.set_val!(dnx, 0.0); AMReX.set_val!(dny, 0.0); AMReX.set_val!(dnz, 0.0)
-        fill_field_ghosts!(fields.n[L], geom, P, Val(ND); is_periodic = per)
-        spatial_derivative_mf!(dnx, fields.n[L], basis, geom, Val(ND), Val(1); is_periodic = per, fill_ghosts = false)
-        ND >= 2 && spatial_derivative_mf!(dny, fields.n[L], basis, geom, Val(ND), Val(2); is_periodic = per, fill_ghosts = false)
-        ND >= 3 && spatial_derivative_mf!(dnz, fields.n[L], basis, geom, Val(ND), Val(3); is_periodic = per, fill_ghosts = false)
+        _gpu_fill_field_ghosts!(fields.n[L], geom, P, Val(ND); is_periodic = per)
+        _gpu_spatial_derivative_mf!(dnx, fields.n[L], basis, geom, Val(ND), Val(1); is_periodic = per, fill_ghosts = false)
+        ND >= 2 && _gpu_spatial_derivative_mf!(dny, fields.n[L], basis, geom, Val(ND), Val(2); is_periodic = per, fill_ghosts = false)
+        ND >= 3 && _gpu_spatial_derivative_mf!(dnz, fields.n[L], basis, geom, Val(ND), Val(3); is_periodic = per, fill_ghosts = false)
 
         fx_d = _mf_desc(fx); fy_d = _mf_desc(fy); fz_d = _mf_desc(fz)
         fx_d.n_fabs == 0 && return nothing
@@ -2827,13 +2774,13 @@ function _gpu_solve_quasineutral!(
             has_B0, nf, alpha_e, Te_f, e0, unv, nn; ndrange = ndr,
         )
 
-        spatial_derivative_mf!(rhs_mf, fx, basis, geom, Val(ND), Val(1); is_periodic = per)
+        _gpu_spatial_derivative_mf!(rhs_mf, fx, basis, geom, Val(ND), Val(1); is_periodic = per)
         if ND >= 2
-            spatial_derivative_mf!(tmp, fy, basis, geom, Val(ND), Val(2); is_periodic = per)
+            _gpu_spatial_derivative_mf!(tmp, fy, basis, geom, Val(ND), Val(2); is_periodic = per)
             AMReX.saxpy!(rhs_mf, 1.0, tmp, 0, 0, nn, 0)
         end
         if ND >= 3
-            spatial_derivative_mf!(tmp, fz, basis, geom, Val(ND), Val(3); is_periodic = per)
+            _gpu_spatial_derivative_mf!(tmp, fz, basis, geom, Val(ND), Val(3); is_periodic = per)
             AMReX.saxpy!(rhs_mf, 1.0, tmp, 0, 0, nn, 0)
         end
 
@@ -2846,15 +2793,15 @@ function _gpu_solve_quasineutral!(
         dpx_d = _mf_desc(dpx); dpy_d = _mf_desc(dpy); dpz_d = _mf_desc(dpz)
         function matvec!(y, x)
             _gpu_vec_to_mf!(phi_mf, x, nn, b)
-            fill_field_ghosts!(phi_mf, geom, P, Val(ND); is_periodic = per)
-            spatial_derivative_mf!(dpx, phi_mf, basis, geom, Val(ND), Val(1); is_periodic = per, fill_ghosts = false)
+            _gpu_fill_field_ghosts!(phi_mf, geom, P, Val(ND); is_periodic = per)
+            _gpu_spatial_derivative_mf!(dpx, phi_mf, basis, geom, Val(ND), Val(1); is_periodic = per, fill_ghosts = false)
             if ND >= 2
-                spatial_derivative_mf!(dpy, phi_mf, basis, geom, Val(ND), Val(2); is_periodic = per, fill_ghosts = false)
+                _gpu_spatial_derivative_mf!(dpy, phi_mf, basis, geom, Val(ND), Val(2); is_periodic = per, fill_ghosts = false)
             else
                 AMReX.set_val!(dpy, 0.0)
             end
             if ND >= 3
-                spatial_derivative_mf!(dpz, phi_mf, basis, geom, Val(ND), Val(3); is_periodic = per, fill_ghosts = false)
+                _gpu_spatial_derivative_mf!(dpz, phi_mf, basis, geom, Val(ND), Val(3); is_periodic = per, fill_ghosts = false)
             else
                 AMReX.set_val!(dpz, 0.0)
             end
@@ -2862,13 +2809,13 @@ function _gpu_solve_quasineutral!(
                 fx_d, fy_d, fz_d, n_d, bx_d, by_d, bz_d, b0x_d, b0y_d, b0z_d,
                 dpx_d, dpy_d, dpz_d, has_B0, nf, alpha_e, nn; ndrange = ndr,
             )
-            spatial_derivative_mf!(rhs_mf, fx, basis, geom, Val(ND), Val(1); is_periodic = per)
+            _gpu_spatial_derivative_mf!(rhs_mf, fx, basis, geom, Val(ND), Val(1); is_periodic = per)
             if ND >= 2
-                spatial_derivative_mf!(tmp, fy, basis, geom, Val(ND), Val(2); is_periodic = per)
+                _gpu_spatial_derivative_mf!(tmp, fy, basis, geom, Val(ND), Val(2); is_periodic = per)
                 AMReX.saxpy!(rhs_mf, 1.0, tmp, 0, 0, nn, 0)
             end
             if ND >= 3
-                spatial_derivative_mf!(tmp, fz, basis, geom, Val(ND), Val(3); is_periodic = per)
+                _gpu_spatial_derivative_mf!(tmp, fz, basis, geom, Val(ND), Val(3); is_periodic = per)
                 AMReX.saxpy!(rhs_mf, 1.0, tmp, 0, 0, nn, 0)
             end
             _gpu_mf_to_vec!(y, rhs_mf, nn, b)
@@ -2882,21 +2829,7 @@ function _gpu_solve_quasineutral!(
         sol .-= sum(sol) / max(1, n_dof)
         _gpu_vec_to_mf!(fields.Phi[L], sol, nn, b)
 
-        fill_field_ghosts!(fields.Phi[L], geom, P, Val(ND); is_periodic = per)
-        spatial_derivative_mf!(fields.Ex[L], fields.Phi[L], basis, geom, Val(ND), Val(1); is_periodic = per, fill_ghosts = false)
-        AMReX.scale!(fields.Ex[L], -1.0); AMReX.plus_val!(fields.Ex[L], e0[1], Int32(0), Int32(nn), Int32(0))
-        if ND >= 2
-            spatial_derivative_mf!(fields.Ey[L], fields.Phi[L], basis, geom, Val(ND), Val(2); is_periodic = per, fill_ghosts = false)
-            AMReX.scale!(fields.Ey[L], -1.0); AMReX.plus_val!(fields.Ey[L], e0[2], Int32(0), Int32(nn), Int32(0))
-        else
-            AMReX.set_val!(fields.Ey[L], e0[2])
-        end
-        if ND >= 3
-            spatial_derivative_mf!(fields.Ez[L], fields.Phi[L], basis, geom, Val(ND), Val(3); is_periodic = per, fill_ghosts = false)
-            AMReX.scale!(fields.Ez[L], -1.0); AMReX.plus_val!(fields.Ez[L], e0[3], Int32(0), Int32(nn), Int32(0))
-        else
-            AMReX.set_val!(fields.Ez[L], e0[3])
-        end
+        _grad_phi_to_E!(fields, basis, grid, lev; E0 = e0)
         AMReX.sync_julia_stream!()
     end
     return nothing

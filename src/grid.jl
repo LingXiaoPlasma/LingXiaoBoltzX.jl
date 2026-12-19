@@ -16,7 +16,7 @@ In AMReX (compiled with `SPACEDIM = 3`):
 Each AMReX cell `(i, j, k)` represents one DG spectral element containing `P^ND`
 spatial GLL nodes.
 """
-struct DGGrid{ND} <: AbstractAMReXGrid{ND}
+struct DGGrid{ND, GPU} <: AbstractAMReXGrid{ND}
     amr::AMReX.JlAmrCoreAllocated
     geoms::Vector{AMReX.JlGeometryAllocated}
     P::Int
@@ -39,6 +39,32 @@ struct DGGrid{ND} <: AbstractAMReXGrid{ND}
     cp::Float64      # Dedner GLM parabolic damping parameter
     di_scale::Float64
     is_gpu::Bool
+end
+
+@inline function Base.getproperty(g::DGGrid{ND, GPU}, s::Symbol) where {ND, GPU}
+    s === :is_gpu && return GPU::Bool
+    return getfield(g, s)
+end
+
+function _construct_dggrid(
+        ::Val{ND}, amr, geoms, P, Pv, n_cells, plo, phi, per3, max_level, mgs,
+        Nv, vmin, vmax, dv, dv_inv, periodic_v, qm, Bx0, ch, cp, di_scale,
+    ) where {ND}
+    if AMReX.is_gpu_build()
+        return DGGrid{ND, true}(
+            amr, geoms, P, Pv, n_cells, plo, phi, per3, max_level, mgs,
+            Nv, vmin, vmax, dv, dv_inv, periodic_v,
+            Float64(qm), Float64(Bx0), Float64(ch), Float64(cp), Float64(di_scale),
+            true,
+        )
+    else
+        return DGGrid{ND, false}(
+            amr, geoms, P, Pv, n_cells, plo, phi, per3, max_level, mgs,
+            Nv, vmin, vmax, dv, dv_inv, periodic_v,
+            Float64(qm), Float64(Bx0), Float64(ch), Float64(cp), Float64(di_scale),
+            false,
+        )
+    end
 end
 
 function DGGrid{ND}(
@@ -123,11 +149,9 @@ function DGGrid{ND}(
     dv_inv = inv.(dv)
 
     geoms = cache_level_geometries(amr)
-    return DGGrid{ND}(
-        amr, geoms, P, Pv, n_cells, plo, phi, per3, max_level, mgs,
-        Nv, vmin, vmax, dv, dv_inv, periodic_v,
-        Float64(qm), Float64(Bx0), Float64(ch), Float64(cp), Float64(di_scale),
-        AMReX.is_gpu_build(),
+    return _construct_dggrid(
+        Val(ND), amr, geoms, P, Pv, n_cells, plo, phi, per3, max_level, mgs,
+        Nv, vmin, vmax, dv, dv_inv, periodic_v, qm, Bx0, ch, cp, di_scale,
     )
 end
 
@@ -180,11 +204,9 @@ function DGGrid{ND}(
     )
     dv_inv = inv.(dv)
 
-    return DGGrid{ND}(
-        amr, geoms, P, Pv, n_cells, plo, phi, per3, max_level, mgs,
-        Nv, vmin, vmax, dv, dv_inv, periodic_v,
-        Float64(qm), Float64(Bx0), Float64(ch), Float64(cp), Float64(di_scale),
-        AMReX.is_gpu_build(),
+    return _construct_dggrid(
+        Val(ND), amr, geoms, P, Pv, n_cells, plo, phi, per3, max_level, mgs,
+        Nv, vmin, vmax, dv, dv_inv, periodic_v, qm, Bx0, ch, cp, di_scale,
     )
 end
 

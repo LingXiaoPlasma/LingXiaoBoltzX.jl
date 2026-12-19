@@ -2,6 +2,58 @@
 # Strong-Form SBP-SAT DG Field Operators on AMReX MultiFabs
 # ==============================================================================
 
+function _cpu_spatial_derivative_mf!(
+        dU_mf::AMReX.JlMultiFab,
+        U_mf::AMReX.JlMultiFab,
+        basis::GLLBasis{P, Float64},
+        geom::AMReX.JlGeometry,
+        ::Val{ND},
+        ::Val{AX};
+        is_periodic::NTuple{3, Bool} = (true, true, true),
+        bc_type::Symbol = :outflow,
+        fill_ghosts::Bool = true,
+    ) where {ND, AX, P}
+    if fill_ghosts
+        _cpu_fill_field_ghosts!(U_mf, geom, P, Val(ND); is_periodic = is_periodic, bc_type = bc_type)
+    end
+    inv_h = Float64(AMReX.inv_cell_size(geom, Int32(AX - 1)))
+    factor = 2.0 * inv_h
+    D = basis.D
+    winv1 = basis.w_inv[1]
+    winvP = basis.w_inv[P]
+
+    AMReX.each_fab(dU_mf) do mfi, vbx, d_arr
+        u_arr = AMReX.array4(U_mf, mfi)
+        rx, ry, rz = AMReX.bounds(vbx)
+        _sbp_fab_loop!(d_arr, u_arr, rx, ry, rz, D, winv1, winvP, factor, Val(ND), Val(AX), Val(P))
+    end
+    return nothing
+end
+
+@inline function _spatial_derivative_mf!(
+        dU_mf::AMReX.JlMultiFab,
+        U_mf::AMReX.JlMultiFab,
+        basis::GLLBasis{P, Float64},
+        geom::AMReX.JlGeometry,
+        ::Val{ND},
+        ::Val{AX},
+        ::Val{GPU};
+        is_periodic::NTuple{3, Bool} = (true, true, true),
+        bc_type::Symbol = :outflow,
+        fill_ghosts::Bool = true,
+    ) where {ND, AX, P, GPU}
+    if GPU
+        return _gpu_spatial_derivative_mf!(
+            dU_mf, U_mf, basis, geom, Val(ND), Val(AX);
+            is_periodic = is_periodic, bc_type = bc_type, fill_ghosts = fill_ghosts,
+        )
+    end
+    return _cpu_spatial_derivative_mf!(
+        dU_mf, U_mf, basis, geom, Val(ND), Val(AX);
+        is_periodic = is_periodic, bc_type = bc_type, fill_ghosts = fill_ghosts,
+    )
+end
+
 """
     spatial_derivative_mf!(dU_mf, U_mf, basis, geom, ::Val{ND}, ::Val{AX};
                            is_periodic=(true,true,true), bc_type=:outflow, fill_ghosts=true)
@@ -27,19 +79,24 @@ function spatial_derivative_mf!(
             is_periodic = is_periodic, bc_type = bc_type, fill_ghosts = fill_ghosts,
         )
     end
-    if fill_ghosts
-        fill_field_ghosts!(U_mf, geom, P, Val(ND); is_periodic = is_periodic, bc_type = bc_type)
-    end
-    inv_h = Float64(AMReX.inv_cell_size(geom, Int32(AX - 1)))
-    factor = 2.0 * inv_h
-    D = basis.D
-    winv1 = basis.w_inv[1]
-    winvP = basis.w_inv[P]
+    return _cpu_spatial_derivative_mf!(
+        dU_mf, U_mf, basis, geom, Val(ND), Val(AX);
+        is_periodic = is_periodic, bc_type = bc_type, fill_ghosts = fill_ghosts,
+    )
+end
 
-    AMReX.each_fab(dU_mf) do mfi, vbx, d_arr
-        u_arr = AMReX.array4(U_mf, mfi)
-        rx, ry, rz = AMReX.bounds(vbx)
-        _sbp_fab_loop!(d_arr, u_arr, rx, ry, rz, D, winv1, winvP, factor, Val(ND), Val(AX), Val(P))
+@muladd @inline function _sbp_line_apply!(
+        d_arr, u_arr, i::Int, j::Int, k::Int, u_L_ext::Float64, u_R_ext::Float64,
+        D::SMatrix{P, P, Float64}, winv1::Float64, winvP::Float64, factor::Float64,
+        idx_fn::F, ::Val{P},
+    ) where {P, F}
+    u = SVector{P, Float64}(ntuple(m -> @inbounds(u_arr[i, j, k, idx_fn(m)]), Val(P)))
+    du = D * u
+    sat1 = -0.5 * (u_L_ext - u[1]) * winv1
+    satP = 0.5 * (u_R_ext - u[P]) * winvP
+    @inbounds for a in 1:P
+        sat = a == 1 ? sat1 : (a == P ? satP : 0.0)
+        d_arr[i, j, k, idx_fn(a)] = factor * (du[a] + sat)
     end
     return nothing
 end
@@ -50,20 +107,11 @@ end
         ::Val{1}, ::Val{1}, ::Val{P},
     ) where {P}
     @inbounds for k in rz, j in ry, i in rx
-        u1 = u_arr[i, j, k, 1]
-        uP = u_arr[i, j, k, P]
-        u_L_ext = u_arr[i - 1, j, k, P]
-        u_R_ext = u_arr[i + 1, j, k, 1]
-        sat1 = -0.5 * (u_L_ext - u1) * winv1
-        satP = 0.5 * (u_R_ext - uP) * winvP
-        for a in 1:P
-            vol = 0.0
-            for m in 1:P
-                vol += D[a, m] * u_arr[i, j, k, m]
-            end
-            sat = a == 1 ? sat1 : (a == P ? satP : 0.0)
-            d_arr[i, j, k, a] = factor * (vol + sat)
-        end
+        _sbp_line_apply!(
+            d_arr, u_arr, i, j, k,
+            u_arr[i - 1, j, k, P], u_arr[i + 1, j, k, 1],
+            D, winv1, winvP, factor, identity, Val(P),
+        )
     end
     return nothing
 end
@@ -76,18 +124,11 @@ end
     @inbounds for k in rz, j in ry, i in rx
         for ay in 1:P
             base = P * (ay - 1)
-            u1 = u_arr[i, j, k, 1 + base]
-            uP = u_arr[i, j, k, P + base]
-            sat1 = -0.5 * (u_arr[i - 1, j, k, P + base] - u1) * winv1
-            satP = 0.5 * (u_arr[i + 1, j, k, 1 + base] - uP) * winvP
-            for ax in 1:P
-                vol = 0.0
-                for m in 1:P
-                    vol += D[ax, m] * u_arr[i, j, k, m + base]
-                end
-                sat = ax == 1 ? sat1 : (ax == P ? satP : 0.0)
-                d_arr[i, j, k, ax + base] = factor * (vol + sat)
-            end
+            _sbp_line_apply!(
+                d_arr, u_arr, i, j, k,
+                u_arr[i - 1, j, k, P + base], u_arr[i + 1, j, k, 1 + base],
+                D, winv1, winvP, factor, a -> a + base, Val(P),
+            )
         end
     end
     return nothing
@@ -100,18 +141,12 @@ end
     ) where {P}
     @inbounds for k in rz, j in ry, i in rx
         for ax in 1:P
-            u1 = u_arr[i, j, k, node_index_2d(ax, 1, P)]
-            uP = u_arr[i, j, k, node_index_2d(ax, P, P)]
-            sat1 = -0.5 * (u_arr[i, j - 1, k, node_index_2d(ax, P, P)] - u1) * winv1
-            satP = 0.5 * (u_arr[i, j + 1, k, node_index_2d(ax, 1, P)] - uP) * winvP
-            for ay in 1:P
-                vol = 0.0
-                for m in 1:P
-                    vol += D[ay, m] * u_arr[i, j, k, node_index_2d(ax, m, P)]
-                end
-                sat = ay == 1 ? sat1 : (ay == P ? satP : 0.0)
-                d_arr[i, j, k, node_index_2d(ax, ay, P)] = factor * (vol + sat)
-            end
+            _sbp_line_apply!(
+                d_arr, u_arr, i, j, k,
+                u_arr[i, j - 1, k, node_index_2d(ax, P, P)],
+                u_arr[i, j + 1, k, node_index_2d(ax, 1, P)],
+                D, winv1, winvP, factor, a -> node_index_2d(ax, a, P), Val(P),
+            )
         end
     end
     return nothing
@@ -124,18 +159,12 @@ end
     ) where {P}
     @inbounds for k in rz, j in ry, i in rx
         for az in 1:P, ay in 1:P
-            u1 = u_arr[i, j, k, node_index_3d(1, ay, az, P)]
-            uP = u_arr[i, j, k, node_index_3d(P, ay, az, P)]
-            sat1 = -0.5 * (u_arr[i - 1, j, k, node_index_3d(P, ay, az, P)] - u1) * winv1
-            satP = 0.5 * (u_arr[i + 1, j, k, node_index_3d(1, ay, az, P)] - uP) * winvP
-            for ax in 1:P
-                vol = 0.0
-                for m in 1:P
-                    vol += D[ax, m] * u_arr[i, j, k, node_index_3d(m, ay, az, P)]
-                end
-                sat = ax == 1 ? sat1 : (ax == P ? satP : 0.0)
-                d_arr[i, j, k, node_index_3d(ax, ay, az, P)] = factor * (vol + sat)
-            end
+            _sbp_line_apply!(
+                d_arr, u_arr, i, j, k,
+                u_arr[i - 1, j, k, node_index_3d(P, ay, az, P)],
+                u_arr[i + 1, j, k, node_index_3d(1, ay, az, P)],
+                D, winv1, winvP, factor, a -> node_index_3d(a, ay, az, P), Val(P),
+            )
         end
     end
     return nothing
@@ -148,18 +177,12 @@ end
     ) where {P}
     @inbounds for k in rz, j in ry, i in rx
         for az in 1:P, ax in 1:P
-            u1 = u_arr[i, j, k, node_index_3d(ax, 1, az, P)]
-            uP = u_arr[i, j, k, node_index_3d(ax, P, az, P)]
-            sat1 = -0.5 * (u_arr[i, j - 1, k, node_index_3d(ax, P, az, P)] - u1) * winv1
-            satP = 0.5 * (u_arr[i, j + 1, k, node_index_3d(ax, 1, az, P)] - uP) * winvP
-            for ay in 1:P
-                vol = 0.0
-                for m in 1:P
-                    vol += D[ay, m] * u_arr[i, j, k, node_index_3d(ax, m, az, P)]
-                end
-                sat = ay == 1 ? sat1 : (ay == P ? satP : 0.0)
-                d_arr[i, j, k, node_index_3d(ax, ay, az, P)] = factor * (vol + sat)
-            end
+            _sbp_line_apply!(
+                d_arr, u_arr, i, j, k,
+                u_arr[i, j - 1, k, node_index_3d(ax, P, az, P)],
+                u_arr[i, j + 1, k, node_index_3d(ax, 1, az, P)],
+                D, winv1, winvP, factor, a -> node_index_3d(ax, a, az, P), Val(P),
+            )
         end
     end
     return nothing
@@ -172,18 +195,12 @@ end
     ) where {P}
     @inbounds for k in rz, j in ry, i in rx
         for ay in 1:P, ax in 1:P
-            u1 = u_arr[i, j, k, node_index_3d(ax, ay, 1, P)]
-            uP = u_arr[i, j, k, node_index_3d(ax, ay, P, P)]
-            sat1 = -0.5 * (u_arr[i, j, k - 1, node_index_3d(ax, ay, P, P)] - u1) * winv1
-            satP = 0.5 * (u_arr[i, j, k + 1, node_index_3d(ax, ay, 1, P)] - uP) * winvP
-            for az in 1:P
-                vol = 0.0
-                for m in 1:P
-                    vol += D[az, m] * u_arr[i, j, k, node_index_3d(ax, ay, m, P)]
-                end
-                sat = az == 1 ? sat1 : (az == P ? satP : 0.0)
-                d_arr[i, j, k, node_index_3d(ax, ay, az, P)] = factor * (vol + sat)
-            end
+            _sbp_line_apply!(
+                d_arr, u_arr, i, j, k,
+                u_arr[i, j, k - 1, node_index_3d(ax, ay, P, P)],
+                u_arr[i, j, k + 1, node_index_3d(ax, ay, 1, P)],
+                D, winv1, winvP, factor, a -> node_index_3d(ax, ay, a, P), Val(P),
+            )
         end
     end
     return nothing
@@ -197,9 +214,9 @@ end
 function compute_current_density!(
         fields::DGHybridFields{ND},
         basis::GLLBasis{P, Float64},
-        grid::DGGrid{ND},
+        grid::DGGrid{ND, GPU},
         lev::Int = 0,
-    ) where {ND, P}
+    ) where {ND, P, GPU}
     L = lev + 1
     geom = AMReX.geometry(grid, lev)
     per = grid.is_periodic
@@ -207,37 +224,38 @@ function compute_current_density!(
     Bx, By, Bz = fields.Bx[L], fields.By[L], fields.Bz[L]
     d1, d2 = fields.d1[L], fields.d2[L]
     nn = fields.n_nodes
+    vg = Val(GPU)
 
     if ND == 1
         AMReX.set_val!(Jx, 0.0)
-        spatial_derivative_mf!(Jy, Bz, basis, geom, Val(1), Val(1); is_periodic = per)
+        _spatial_derivative_mf!(Jy, Bz, basis, geom, Val(1), Val(1), vg; is_periodic = per)
         AMReX.scale!(Jy, -1.0)
-        spatial_derivative_mf!(Jz, By, basis, geom, Val(1), Val(1); is_periodic = per)
+        _spatial_derivative_mf!(Jz, By, basis, geom, Val(1), Val(1), vg; is_periodic = per)
     elseif ND == 2
-        fill_field_ghosts!(Bx, geom, P, Val(2); is_periodic = per)
-        fill_field_ghosts!(By, geom, P, Val(2); is_periodic = per)
-        fill_field_ghosts!(Bz, geom, P, Val(2); is_periodic = per)
-        spatial_derivative_mf!(Jx, Bz, basis, geom, Val(2), Val(2); is_periodic = per, fill_ghosts = false)
-        spatial_derivative_mf!(Jy, Bz, basis, geom, Val(2), Val(1); is_periodic = per, fill_ghosts = false)
+        _fill_field_ghosts!(Bx, geom, P, Val(2), vg; is_periodic = per)
+        _fill_field_ghosts!(By, geom, P, Val(2), vg; is_periodic = per)
+        _fill_field_ghosts!(Bz, geom, P, Val(2), vg; is_periodic = per)
+        _spatial_derivative_mf!(Jx, Bz, basis, geom, Val(2), Val(2), vg; is_periodic = per, fill_ghosts = false)
+        _spatial_derivative_mf!(Jy, Bz, basis, geom, Val(2), Val(1), vg; is_periodic = per, fill_ghosts = false)
         AMReX.scale!(Jy, -1.0)
-        spatial_derivative_mf!(d1, By, basis, geom, Val(2), Val(1); is_periodic = per, fill_ghosts = false)
-        spatial_derivative_mf!(d2, Bx, basis, geom, Val(2), Val(2); is_periodic = per, fill_ghosts = false)
+        _spatial_derivative_mf!(d1, By, basis, geom, Val(2), Val(1), vg; is_periodic = per, fill_ghosts = false)
+        _spatial_derivative_mf!(d2, Bx, basis, geom, Val(2), Val(2), vg; is_periodic = per, fill_ghosts = false)
         AMReX.lincomb!(Jz, 1.0, d1, 0, -1.0, d2, 0, 0, nn, 0)
     else # ND == 3
-        fill_field_ghosts!(Bx, geom, P, Val(3); is_periodic = per)
-        fill_field_ghosts!(By, geom, P, Val(3); is_periodic = per)
-        fill_field_ghosts!(Bz, geom, P, Val(3); is_periodic = per)
+        _fill_field_ghosts!(Bx, geom, P, Val(3), vg; is_periodic = per)
+        _fill_field_ghosts!(By, geom, P, Val(3), vg; is_periodic = per)
+        _fill_field_ghosts!(Bz, geom, P, Val(3), vg; is_periodic = per)
         # Jx = ∂Bz/∂y - ∂By/∂z
-        spatial_derivative_mf!(d1, Bz, basis, geom, Val(3), Val(2); is_periodic = per, fill_ghosts = false)
-        spatial_derivative_mf!(d2, By, basis, geom, Val(3), Val(3); is_periodic = per, fill_ghosts = false)
+        _spatial_derivative_mf!(d1, Bz, basis, geom, Val(3), Val(2), vg; is_periodic = per, fill_ghosts = false)
+        _spatial_derivative_mf!(d2, By, basis, geom, Val(3), Val(3), vg; is_periodic = per, fill_ghosts = false)
         AMReX.lincomb!(Jx, 1.0, d1, 0, -1.0, d2, 0, 0, nn, 0)
         # Jy = ∂Bx/∂z - ∂Bz/∂x
-        spatial_derivative_mf!(d1, Bx, basis, geom, Val(3), Val(3); is_periodic = per, fill_ghosts = false)
-        spatial_derivative_mf!(d2, Bz, basis, geom, Val(3), Val(1); is_periodic = per, fill_ghosts = false)
+        _spatial_derivative_mf!(d1, Bx, basis, geom, Val(3), Val(3), vg; is_periodic = per, fill_ghosts = false)
+        _spatial_derivative_mf!(d2, Bz, basis, geom, Val(3), Val(1), vg; is_periodic = per, fill_ghosts = false)
         AMReX.lincomb!(Jy, 1.0, d1, 0, -1.0, d2, 0, 0, nn, 0)
         # Jz = ∂By/∂x - ∂Bx/∂y
-        spatial_derivative_mf!(d1, By, basis, geom, Val(3), Val(1); is_periodic = per, fill_ghosts = false)
-        spatial_derivative_mf!(d2, Bx, basis, geom, Val(3), Val(2); is_periodic = per, fill_ghosts = false)
+        _spatial_derivative_mf!(d1, By, basis, geom, Val(3), Val(1), vg; is_periodic = per, fill_ghosts = false)
+        _spatial_derivative_mf!(d2, Bx, basis, geom, Val(3), Val(2), vg; is_periodic = per, fill_ghosts = false)
         AMReX.lincomb!(Jz, 1.0, d1, 0, -1.0, d2, 0, 0, nn, 0)
     end
     return nothing
@@ -284,31 +302,30 @@ end
     return nothing
 end
 
-"""
-    compute_ohm_electric_field!(fields, basis, grid, lev; Te=0.0, gamma_e=5/3, electron_model=:isothermal, ...)
+@inline function _validate_electron_model(::Val{EM}) where {EM}
+    (EM === :isothermal || EM === :adiabatic || EM === :pe || EM === :cgl || EM === :inertial) && return nothing
+    throw(ArgumentError("Unsupported electron_model :$EM"))
+end
 
-Evaluate Generalized Ohm's Law `E = -u × B + (J × B - ∇Pe) / n + η J - η_h ∇²J`
-(with optional electron-neutral drag and `:inertial` electron screening) on AMR level `lev`.
-"""
-function compute_ohm_electric_field!(
+function _compute_ohm_electric_field!(
         fields::DGHybridFields{ND},
         basis::GLLBasis{P, Float64},
-        grid::DGGrid{ND},
-        lev::Int = 0;
-        Te::Real = 0.0,
-        gamma_e::Real = 5 / 3,
-        electron_model::Symbol = :isothermal,
-        electron_mass::Real = 0.0,
-        nu_en::Real = 0.0,
-        un::NTuple{3, Real} = (0.0, 0.0, 0.0),
-        eta::Real = 0.0,
-        n_floor::Real = 1.0e-4,
-    ) where {ND, P}
-    if grid.is_gpu
+        grid::DGGrid{ND, GPU},
+        lev::Int,
+        ::Val{EM},
+        Te_f::Float64,
+        ge_f::Float64,
+        me_f::Float64,
+        nu_en_f::Float64,
+        un::NTuple{3, Float64},
+        eta_f::Float64,
+        nf_f::Float64,
+    ) where {ND, P, GPU, EM}
+    _validate_electron_model(Val(EM))
+    if GPU
         return _gpu_compute_ohm_electric_field!(
-            fields, basis, grid, lev;
-            Te = Te, gamma_e = gamma_e, electron_model = electron_model,
-            electron_mass = electron_mass, nu_en = nu_en, un = un, eta = eta, n_floor = n_floor,
+            fields, basis, grid, lev, Val(EM),
+            Te_f, ge_f, me_f, nu_en_f, un, eta_f, nf_f,
         )
     end
     L = lev + 1
@@ -319,19 +336,15 @@ function compute_ohm_electric_field!(
 
     compute_current_density!(fields, basis, grid, lev)
 
-    Te_f = Float64(Te)
-    ge_f = Float64(gamma_e)
-    nf_f = Float64(n_floor)
-    eta_f = Float64(eta)
-    alpha_e = Float64(electron_mass) * Float64(nu_en)
-    unx, uny, unz = Float64(un[1]), Float64(un[2]), Float64(un[3])
+    alpha_e = me_f * nu_en_f
+    unx, uny, unz = un[1], un[2], un[3]
 
-    has_grad_pe = (electron_model === :cgl) || (electron_model === :pe) || (Te_f > 0.0)
-    if electron_model === :cgl
+    has_grad_pe = (EM === :cgl) || (EM === :pe) || (Te_f > 0.0)
+    if EM === :cgl
         cgl_pressure_divergence!(fields.d1[L], fields.d2[L], fields.d3[L], fields, basis, grid, lev)
     elseif has_grad_pe
-        if electron_model !== :pe
-            is_adi = electron_model === :adiabatic
+        if EM !== :pe
+            is_adi = EM === :adiabatic
             AMReX.each_fab(fields.Pe[L]) do mfi, vbx, pe_arr
                 n_arr = AMReX.array4(fields.n[L], mfi)
                 rx, ry, rz = AMReX.bounds(vbx)
@@ -341,15 +354,15 @@ function compute_ohm_electric_field!(
                 end
             end
         end
-        fill_field_ghosts!(fields.Pe[L], geom, P, Val(ND); is_periodic = per)
-        spatial_derivative_mf!(fields.d1[L], fields.Pe[L], basis, geom, Val(ND), Val(1); is_periodic = per, fill_ghosts = false)
+        _cpu_fill_field_ghosts!(fields.Pe[L], geom, P, Val(ND); is_periodic = per)
+        _cpu_spatial_derivative_mf!(fields.d1[L], fields.Pe[L], basis, geom, Val(ND), Val(1); is_periodic = per, fill_ghosts = false)
         if ND >= 2
-            spatial_derivative_mf!(fields.d2[L], fields.Pe[L], basis, geom, Val(ND), Val(2); is_periodic = per, fill_ghosts = false)
+            _cpu_spatial_derivative_mf!(fields.d2[L], fields.Pe[L], basis, geom, Val(ND), Val(2); is_periodic = per, fill_ghosts = false)
         else
             AMReX.set_val!(fields.d2[L], 0.0)
         end
         if ND >= 3
-            spatial_derivative_mf!(fields.d3[L], fields.Pe[L], basis, geom, Val(ND), Val(3); is_periodic = per, fill_ghosts = false)
+            _cpu_spatial_derivative_mf!(fields.d3[L], fields.Pe[L], basis, geom, Val(ND), Val(3); is_periodic = per, fill_ghosts = false)
         else
             AMReX.set_val!(fields.d3[L], 0.0)
         end
@@ -386,12 +399,60 @@ function compute_ohm_electric_field!(
     end
 
     # Electron inertia Helmholtz screening: (1 - (m_e / n) ∇²) E = E_rhs
-    if electron_model === :inertial && electron_mass > 0.0
-        apply_inertial_screening!(fields.Ex[L], fields.n[L], basis, grid, lev, electron_mass; n_floor = n_floor)
-        apply_inertial_screening!(fields.Ey[L], fields.n[L], basis, grid, lev, electron_mass; n_floor = n_floor)
-        apply_inertial_screening!(fields.Ez[L], fields.n[L], basis, grid, lev, electron_mass; n_floor = n_floor)
+    if EM === :inertial && me_f > 0.0
+        apply_inertial_screening!(fields.Ex[L], fields.n[L], basis, grid, lev, me_f; n_floor = nf_f)
+        apply_inertial_screening!(fields.Ey[L], fields.n[L], basis, grid, lev, me_f; n_floor = nf_f)
+        apply_inertial_screening!(fields.Ez[L], fields.n[L], basis, grid, lev, me_f; n_floor = nf_f)
     end
     return nothing
+end
+
+@inline function _dispatch_ohm_em!(
+        fields::DGHybridFields{ND}, basis::GLLBasis{P, Float64}, grid::DGGrid{ND, GPU}, lev::Int,
+        em::Symbol, Te_f::Float64, ge_f::Float64, me_f::Float64, nu_en_f::Float64,
+        un_f::NTuple{3, Float64}, eta_f::Float64, nf_f::Float64,
+    ) where {ND, P, GPU}
+    em === :isothermal && return _compute_ohm_electric_field!(fields, basis, grid, lev, Val(:isothermal), Te_f, ge_f, me_f, nu_en_f, un_f, eta_f, nf_f)
+    em === :adiabatic && return _compute_ohm_electric_field!(fields, basis, grid, lev, Val(:adiabatic), Te_f, ge_f, me_f, nu_en_f, un_f, eta_f, nf_f)
+    em === :pe && return _compute_ohm_electric_field!(fields, basis, grid, lev, Val(:pe), Te_f, ge_f, me_f, nu_en_f, un_f, eta_f, nf_f)
+    em === :cgl && return _compute_ohm_electric_field!(fields, basis, grid, lev, Val(:cgl), Te_f, ge_f, me_f, nu_en_f, un_f, eta_f, nf_f)
+    em === :inertial && return _compute_ohm_electric_field!(fields, basis, grid, lev, Val(:inertial), Te_f, ge_f, me_f, nu_en_f, un_f, eta_f, nf_f)
+    throw(ArgumentError("Unsupported electron_model :$em"))
+end
+
+"""
+    compute_ohm_electric_field!(fields, basis, grid, lev; Te=0.0, gamma_e=5/3, electron_model=:isothermal, ...)
+
+Evaluate Generalized Ohm's Law `E = -u × B + (J × B - ∇Pe) / n + η J - η_h ∇²J`
+(with optional electron-neutral drag and `:inertial` electron screening) on AMR level `lev`.
+"""
+function compute_ohm_electric_field!(
+        fields::DGHybridFields{ND},
+        basis::GLLBasis{P, Float64},
+        grid::DGGrid{ND},
+        lev::Int = 0;
+        Te::Real = 0.0,
+        gamma_e::Real = 5 / 3,
+        electron_model::Union{Symbol, Val} = :isothermal,
+        electron_mass::Real = 0.0,
+        nu_en::Real = 0.0,
+        un::NTuple{3, Real} = (0.0, 0.0, 0.0),
+        eta::Real = 0.0,
+        n_floor::Real = 1.0e-4,
+    ) where {ND, P}
+    un_f = (Float64(un[1]), Float64(un[2]), Float64(un[3]))
+    if electron_model isa Val
+        return _compute_ohm_electric_field!(
+            fields, basis, grid, lev, electron_model,
+            Float64(Te), Float64(gamma_e), Float64(electron_mass),
+            Float64(nu_en), un_f, Float64(eta), Float64(n_floor),
+        )
+    end
+    return _dispatch_ohm_em!(
+        fields, basis, grid, lev, electron_model,
+        Float64(Te), Float64(gamma_e), Float64(electron_mass),
+        Float64(nu_en), un_f, Float64(eta), Float64(n_floor),
+    )
 end
 
 # ==============================================================================
@@ -406,12 +467,19 @@ function _add_upwind_dissipation_mf!(
         ::Val{ND},
         alpha_wave::Float64,
         is_periodic::NTuple{3, Bool},
-    ) where {ND, P}
+        ::Val{GPU} = Val(false);
+        fill_ghosts::Bool = true,
+    ) where {ND, P, GPU}
     alpha_wave <= 0.0 && return nothing
-    if _is_gpu_mf(rB)
-        return _gpu_add_upwind_dissipation_mf!(rB, B, basis, geom, Val(ND), alpha_wave, is_periodic)
+    if GPU
+        return _gpu_add_upwind_dissipation_mf!(
+            rB, B, basis, geom, Val(ND), alpha_wave, is_periodic;
+            fill_ghosts = fill_ghosts,
+        )
     end
-    fill_field_ghosts!(B, geom, P, Val(ND); is_periodic = is_periodic)
+    if fill_ghosts
+        _cpu_fill_field_ghosts!(B, geom, P, Val(ND); is_periodic = is_periodic)
+    end
     winv1 = basis.w_inv[1]
     winvP = basis.w_inv[P]
     inv_dx = AMReX.inv_cell_sizes(geom)
@@ -474,8 +542,8 @@ end
     return nothing
 end
 
-function _eval_rpsi_2d!(rPsi, d1, d2, psi, nn::Int, ch2::Float64, damp::Float64)
-    if _is_gpu_mf(rPsi)
+function _eval_rpsi_2d!(rPsi, d1, d2, psi, nn::Int, ch2::Float64, damp::Float64, ::Val{GPU} = Val(false)) where {GPU}
+    if GPU
         return _gpu_eval_rpsi_2d!(rPsi, d1, d2, psi, nn, ch2, damp)
     end
     AMReX.each_fab(rPsi) do mfi, vbx, rp_arr
@@ -488,8 +556,8 @@ function _eval_rpsi_2d!(rPsi, d1, d2, psi, nn::Int, ch2::Float64, damp::Float64)
     return nothing
 end
 
-function _eval_rpsi_3d!(rPsi, d1, d2, d3, psi, nn::Int, ch2::Float64, damp::Float64)
-    if _is_gpu_mf(rPsi)
+function _eval_rpsi_3d!(rPsi, d1, d2, d3, psi, nn::Int, ch2::Float64, damp::Float64, ::Val{GPU} = Val(false)) where {GPU}
+    if GPU
         return _gpu_eval_rpsi_3d!(rPsi, d1, d2, d3, psi, nn, ch2, damp)
     end
     AMReX.each_fab(rPsi) do mfi, vbx, rp_arr
@@ -507,16 +575,18 @@ end
 function faraday_glm_rhs!(
         fields::DGHybridFields{ND},
         basis::GLLBasis{P, Float64},
-        grid::DGGrid{ND},
+        grid::DGGrid{ND, GPU},
         lev::Int = 0;
         eta_h::Real = 0.0,
         upwind_fields::Bool = false,
         upwind_alpha::Real = 0.5,
-    ) where {ND, P}
+        fill_B_ghosts::Bool = true,
+    ) where {ND, P, GPU}
     L = lev + 1
     geom = AMReX.geometry(grid, lev)
     per = grid.is_periodic
     nn = fields.n_nodes
+    vg = Val(GPU)
 
     Ex, Ey, Ez = fields.Ex[L], fields.Ey[L], fields.Ez[L]
     Bx, By, Bz, psi = fields.Bx[L], fields.By[L], fields.Bz[L], fields.psi[L]
@@ -526,85 +596,86 @@ function faraday_glm_rhs!(
     if ND == 1
         AMReX.set_val!(rBx, 0.0)
         AMReX.set_val!(rPsi, 0.0)
-        spatial_derivative_mf!(rBy, Ez, basis, geom, Val(1), Val(1); is_periodic = per)
-        spatial_derivative_mf!(rBz, Ey, basis, geom, Val(1), Val(1); is_periodic = per)
+        _spatial_derivative_mf!(rBy, Ez, basis, geom, Val(1), Val(1), vg; is_periodic = per)
+        _spatial_derivative_mf!(rBz, Ey, basis, geom, Val(1), Val(1), vg; is_periodic = per)
         AMReX.scale!(rBz, -1.0)
     elseif ND == 2
-        fill_field_ghosts!(Ex, geom, P, Val(2); is_periodic = per)
-        fill_field_ghosts!(Ey, geom, P, Val(2); is_periodic = per)
-        fill_field_ghosts!(Ez, geom, P, Val(2); is_periodic = per)
-        spatial_derivative_mf!(rBx, Ez, basis, geom, Val(2), Val(2); is_periodic = per, fill_ghosts = false)
+        _fill_field_ghosts!(Ex, geom, P, Val(2), vg; is_periodic = per)
+        _fill_field_ghosts!(Ey, geom, P, Val(2), vg; is_periodic = per)
+        _fill_field_ghosts!(Ez, geom, P, Val(2), vg; is_periodic = per)
+        _spatial_derivative_mf!(rBx, Ez, basis, geom, Val(2), Val(2), vg; is_periodic = per, fill_ghosts = false)
         AMReX.scale!(rBx, -1.0)
-        spatial_derivative_mf!(rBy, Ez, basis, geom, Val(2), Val(1); is_periodic = per, fill_ghosts = false)
-        spatial_derivative_mf!(d1, Ey, basis, geom, Val(2), Val(1); is_periodic = per, fill_ghosts = false)
-        spatial_derivative_mf!(d2, Ex, basis, geom, Val(2), Val(2); is_periodic = per, fill_ghosts = false)
+        _spatial_derivative_mf!(rBy, Ez, basis, geom, Val(2), Val(1), vg; is_periodic = per, fill_ghosts = false)
+        _spatial_derivative_mf!(d1, Ey, basis, geom, Val(2), Val(1), vg; is_periodic = per, fill_ghosts = false)
+        _spatial_derivative_mf!(d2, Ex, basis, geom, Val(2), Val(2), vg; is_periodic = per, fill_ghosts = false)
         AMReX.lincomb!(rBz, -1.0, d1, 0, 1.0, d2, 0, 0, nn, 0)
 
         if grid.ch > 0.0
-            fill_field_ghosts!(psi, geom, P, Val(2); is_periodic = per)
-            fill_field_ghosts!(Bx, geom, P, Val(2); is_periodic = per)
-            fill_field_ghosts!(By, geom, P, Val(2); is_periodic = per)
-            spatial_derivative_mf!(d1, psi, basis, geom, Val(2), Val(1); is_periodic = per, fill_ghosts = false)
-            spatial_derivative_mf!(d2, psi, basis, geom, Val(2), Val(2); is_periodic = per, fill_ghosts = false)
+            _fill_field_ghosts!(psi, geom, P, Val(2), vg; is_periodic = per)
+            if fill_B_ghosts
+                _fill_field_ghosts!(Bx, geom, P, Val(2), vg; is_periodic = per)
+                _fill_field_ghosts!(By, geom, P, Val(2), vg; is_periodic = per)
+            end
+            _spatial_derivative_mf!(d1, psi, basis, geom, Val(2), Val(1), vg; is_periodic = per, fill_ghosts = false)
+            _spatial_derivative_mf!(d2, psi, basis, geom, Val(2), Val(2), vg; is_periodic = per, fill_ghosts = false)
             AMReX.saxpy!(rBx, -1.0, d1, 0, 0, nn, 0)
             AMReX.saxpy!(rBy, -1.0, d2, 0, 0, nn, 0)
-            spatial_derivative_mf!(d1, Bx, basis, geom, Val(2), Val(1); is_periodic = per, fill_ghosts = false)
-            spatial_derivative_mf!(d2, By, basis, geom, Val(2), Val(2); is_periodic = per, fill_ghosts = false)
+            _spatial_derivative_mf!(d1, Bx, basis, geom, Val(2), Val(1), vg; is_periodic = per, fill_ghosts = false)
+            _spatial_derivative_mf!(d2, By, basis, geom, Val(2), Val(2), vg; is_periodic = per, fill_ghosts = false)
             ch2 = grid.ch^2
             damp = grid.cp > 0.0 ? (ch2 / grid.cp^2) : 0.0
-            _eval_rpsi_2d!(rPsi, d1, d2, psi, nn, ch2, damp)
+            _eval_rpsi_2d!(rPsi, d1, d2, psi, nn, ch2, damp, vg)
         else
             AMReX.set_val!(rPsi, 0.0)
         end
     else
-        fill_field_ghosts!(Ex, geom, P, Val(3); is_periodic = per)
-        fill_field_ghosts!(Ey, geom, P, Val(3); is_periodic = per)
-        fill_field_ghosts!(Ez, geom, P, Val(3); is_periodic = per)
-        spatial_derivative_mf!(d1, Ez, basis, geom, Val(3), Val(2); is_periodic = per, fill_ghosts = false)
-        spatial_derivative_mf!(d2, Ey, basis, geom, Val(3), Val(3); is_periodic = per, fill_ghosts = false)
+        _fill_field_ghosts!(Ex, geom, P, Val(3), vg; is_periodic = per)
+        _fill_field_ghosts!(Ey, geom, P, Val(3), vg; is_periodic = per)
+        _fill_field_ghosts!(Ez, geom, P, Val(3), vg; is_periodic = per)
+        _spatial_derivative_mf!(d1, Ez, basis, geom, Val(3), Val(2), vg; is_periodic = per, fill_ghosts = false)
+        _spatial_derivative_mf!(d2, Ey, basis, geom, Val(3), Val(3), vg; is_periodic = per, fill_ghosts = false)
         AMReX.lincomb!(rBx, -1.0, d1, 0, 1.0, d2, 0, 0, nn, 0)
-        spatial_derivative_mf!(d1, Ex, basis, geom, Val(3), Val(3); is_periodic = per, fill_ghosts = false)
-        spatial_derivative_mf!(d2, Ez, basis, geom, Val(3), Val(1); is_periodic = per, fill_ghosts = false)
+        _spatial_derivative_mf!(d1, Ex, basis, geom, Val(3), Val(3), vg; is_periodic = per, fill_ghosts = false)
+        _spatial_derivative_mf!(d2, Ez, basis, geom, Val(3), Val(1), vg; is_periodic = per, fill_ghosts = false)
         AMReX.lincomb!(rBy, -1.0, d1, 0, 1.0, d2, 0, 0, nn, 0)
-        spatial_derivative_mf!(d1, Ey, basis, geom, Val(3), Val(1); is_periodic = per, fill_ghosts = false)
-        spatial_derivative_mf!(d2, Ex, basis, geom, Val(3), Val(2); is_periodic = per, fill_ghosts = false)
+        _spatial_derivative_mf!(d1, Ey, basis, geom, Val(3), Val(1), vg; is_periodic = per, fill_ghosts = false)
+        _spatial_derivative_mf!(d2, Ex, basis, geom, Val(3), Val(2), vg; is_periodic = per, fill_ghosts = false)
         AMReX.lincomb!(rBz, -1.0, d1, 0, 1.0, d2, 0, 0, nn, 0)
 
         if grid.ch > 0.0
-            fill_field_ghosts!(psi, geom, P, Val(3); is_periodic = per)
-            fill_field_ghosts!(Bx, geom, P, Val(3); is_periodic = per)
-            fill_field_ghosts!(By, geom, P, Val(3); is_periodic = per)
-            fill_field_ghosts!(Bz, geom, P, Val(3); is_periodic = per)
-            spatial_derivative_mf!(d1, psi, basis, geom, Val(3), Val(1); is_periodic = per, fill_ghosts = false)
-            spatial_derivative_mf!(d2, psi, basis, geom, Val(3), Val(2); is_periodic = per, fill_ghosts = false)
-            spatial_derivative_mf!(d3, psi, basis, geom, Val(3), Val(3); is_periodic = per, fill_ghosts = false)
+            _fill_field_ghosts!(psi, geom, P, Val(3), vg; is_periodic = per)
+            if fill_B_ghosts
+                _fill_field_ghosts!(Bx, geom, P, Val(3), vg; is_periodic = per)
+                _fill_field_ghosts!(By, geom, P, Val(3), vg; is_periodic = per)
+                _fill_field_ghosts!(Bz, geom, P, Val(3), vg; is_periodic = per)
+            end
+            _spatial_derivative_mf!(d1, psi, basis, geom, Val(3), Val(1), vg; is_periodic = per, fill_ghosts = false)
+            _spatial_derivative_mf!(d2, psi, basis, geom, Val(3), Val(2), vg; is_periodic = per, fill_ghosts = false)
+            _spatial_derivative_mf!(d3, psi, basis, geom, Val(3), Val(3), vg; is_periodic = per, fill_ghosts = false)
             AMReX.saxpy!(rBx, -1.0, d1, 0, 0, nn, 0)
             AMReX.saxpy!(rBy, -1.0, d2, 0, 0, nn, 0)
             AMReX.saxpy!(rBz, -1.0, d3, 0, 0, nn, 0)
-            spatial_derivative_mf!(d1, Bx, basis, geom, Val(3), Val(1); is_periodic = per, fill_ghosts = false)
-            spatial_derivative_mf!(d2, By, basis, geom, Val(3), Val(2); is_periodic = per, fill_ghosts = false)
-            spatial_derivative_mf!(d3, Bz, basis, geom, Val(3), Val(3); is_periodic = per, fill_ghosts = false)
+            _spatial_derivative_mf!(d1, Bx, basis, geom, Val(3), Val(1), vg; is_periodic = per, fill_ghosts = false)
+            _spatial_derivative_mf!(d2, By, basis, geom, Val(3), Val(2), vg; is_periodic = per, fill_ghosts = false)
+            _spatial_derivative_mf!(d3, Bz, basis, geom, Val(3), Val(3), vg; is_periodic = per, fill_ghosts = false)
             ch2 = grid.ch^2
             damp = grid.cp > 0.0 ? (ch2 / grid.cp^2) : 0.0
-            _eval_rpsi_3d!(rPsi, d1, d2, d3, psi, nn, ch2, damp)
+            _eval_rpsi_3d!(rPsi, d1, d2, d3, psi, nn, ch2, damp, vg)
         else
             AMReX.set_val!(rPsi, 0.0)
         end
     end
 
-    # Optional hyper-resistivity: ∂B/∂t += -η_h ∇⁴B
+    # Optional hyper-resistivity: ∂B/∂t += -η_h ∇⁴B (reuses persistent closure_ws scratch)
     eh = Float64(eta_h)
     if eh > 0.0
-        lap1 = allocate_field_mf(grid, lev, nn, 1)
-        lap2 = allocate_field_mf(grid, lev, nn, 1)
-        GC.@preserve lap1 lap2 begin
-            pairs = ND == 1 ? ((By, rBy), (Bz, rBz)) : ((Bx, rBx), (By, rBy), (Bz, rBz))
-            for (Bmf, rBmf) in pairs
-                _sbp_laplacian_mf!(lap1, Bmf, d1, d2, basis, grid, lev)
-                _sbp_laplacian_mf!(lap2, lap1, d1, d2, basis, grid, lev)
-                AMReX.saxpy!(rBmf, -eh, lap2, 0, 0, nn, 0)
-            end
-            grid.is_gpu && AMReX.sync_julia_stream!()
+        ws = _get_closure_scratch!(fields, grid, lev, 2)
+        lap1, lap2 = ws[1], ws[2]
+        pairs = ND == 1 ? ((By, rBy), (Bz, rBz)) : ((Bx, rBx), (By, rBy), (Bz, rBz))
+        for (Bmf, rBmf) in pairs
+            _sbp_laplacian_mf!(lap1, Bmf, d1, d2, basis, grid, lev)
+            _sbp_laplacian_mf!(lap2, lap1, d1, d2, basis, grid, lev)
+            AMReX.saxpy!(rBmf, -eh, lap2, 0, 0, nn, 0)
         end
     end
 
@@ -612,10 +683,10 @@ function faraday_glm_rhs!(
     if upwind_fields && upwind_alpha > 0.0
         aw = Float64(upwind_alpha)
         if ND >= 2
-            _add_upwind_dissipation_mf!(rBx, Bx, basis, geom, Val(ND), aw, per)
+            _add_upwind_dissipation_mf!(rBx, Bx, basis, geom, Val(ND), aw, per, vg; fill_ghosts = fill_B_ghosts)
         end
-        _add_upwind_dissipation_mf!(rBy, By, basis, geom, Val(ND), aw, per)
-        _add_upwind_dissipation_mf!(rBz, Bz, basis, geom, Val(ND), aw, per)
+        _add_upwind_dissipation_mf!(rBy, By, basis, geom, Val(ND), aw, per, vg; fill_ghosts = fill_B_ghosts)
+        _add_upwind_dissipation_mf!(rBz, Bz, basis, geom, Val(ND), aw, per, vg; fill_ghosts = fill_B_ghosts)
     end
     return nothing
 end
@@ -699,9 +770,9 @@ end
 
 @muladd function _fused_field_rk_update!(
         Bx, By, Bz, psi, Bx0, By0, Bz0, psi0, rBx, rBy, rBz, rPsi,
-        nn::Int, ::Val{ND}, stage::Int, dt_sub::Float64,
-    ) where {ND}
-    if _is_gpu_mf(By)
+        nn::Int, ::Val{ND}, stage::Int, dt_sub::Float64, ::Val{GPU} = Val(false),
+    ) where {ND, GPU}
+    if GPU
         return _gpu_fused_field_rk_update!(Bx, By, Bz, psi, Bx0, By0, Bz0, psi0, rBx, rBy, rBz, rPsi, nn, Val(ND), stage, dt_sub)
     end
     AMReX.each_fab(By) do mfi, vbx, by_a
@@ -771,13 +842,13 @@ end
 function solve_fields_subcycled!(
         fields::DGHybridFields{ND},
         basis::GLLBasis{P, Float64},
-        grid::DGGrid{ND},
+        grid::DGGrid{ND, GPU},
         dt::Real,
         lev::Int = 0;
         n_sub::Int = 4,
         Te::Real = 0.0,
         gamma_e::Real = 5 / 3,
-        electron_model::Symbol = :isothermal,
+        electron_model::Union{Symbol, Val} = :isothermal,
         electron_mass::Real = 0.0,
         nu_en::Real = 0.0,
         un::NTuple{3, Real} = (0.0, 0.0, 0.0),
@@ -788,102 +859,150 @@ function solve_fields_subcycled!(
         pre_ohm_fn = nothing,
         post_ohm_fn = nothing,
         stage_flux_fn = nothing,
-    ) where {ND, P}
-    if grid.is_gpu
-        return AMReX.with_julia_stream(; sync_on_exit = false) do
+    ) where {ND, P, GPU}
+    un_f = (Float64(un[1]), Float64(un[2]), Float64(un[3]))
+    return _with_gpu_stream(grid; sync_on_exit = false) do
+        if electron_model isa Val
             _solve_fields_subcycled_impl!(
-                fields, basis, grid, dt, lev,
-                n_sub, Te, gamma_e, electron_model, electron_mass, nu_en, un,
-                eta, eta_h, upwind_fields, n_floor, pre_ohm_fn, post_ohm_fn, stage_flux_fn,
+                fields, basis, grid, Float64(dt), lev, n_sub,
+                Float64(Te), Float64(gamma_e), electron_model, Float64(electron_mass),
+                Float64(nu_en), un_f, Float64(eta), Float64(eta_h), upwind_fields, Float64(n_floor),
+                pre_ohm_fn, post_ohm_fn, stage_flux_fn,
             )
+        elseif electron_model === :isothermal
+            _solve_fields_subcycled_impl!(
+                fields, basis, grid, Float64(dt), lev, n_sub,
+                Float64(Te), Float64(gamma_e), Val(:isothermal), Float64(electron_mass),
+                Float64(nu_en), un_f, Float64(eta), Float64(eta_h), upwind_fields, Float64(n_floor),
+                pre_ohm_fn, post_ohm_fn, stage_flux_fn,
+            )
+        elseif electron_model === :adiabatic
+            _solve_fields_subcycled_impl!(
+                fields, basis, grid, Float64(dt), lev, n_sub,
+                Float64(Te), Float64(gamma_e), Val(:adiabatic), Float64(electron_mass),
+                Float64(nu_en), un_f, Float64(eta), Float64(eta_h), upwind_fields, Float64(n_floor),
+                pre_ohm_fn, post_ohm_fn, stage_flux_fn,
+            )
+        elseif electron_model === :pe
+            _solve_fields_subcycled_impl!(
+                fields, basis, grid, Float64(dt), lev, n_sub,
+                Float64(Te), Float64(gamma_e), Val(:pe), Float64(electron_mass),
+                Float64(nu_en), un_f, Float64(eta), Float64(eta_h), upwind_fields, Float64(n_floor),
+                pre_ohm_fn, post_ohm_fn, stage_flux_fn,
+            )
+        elseif electron_model === :cgl
+            _solve_fields_subcycled_impl!(
+                fields, basis, grid, Float64(dt), lev, n_sub,
+                Float64(Te), Float64(gamma_e), Val(:cgl), Float64(electron_mass),
+                Float64(nu_en), un_f, Float64(eta), Float64(eta_h), upwind_fields, Float64(n_floor),
+                pre_ohm_fn, post_ohm_fn, stage_flux_fn,
+            )
+        elseif electron_model === :inertial
+            _solve_fields_subcycled_impl!(
+                fields, basis, grid, Float64(dt), lev, n_sub,
+                Float64(Te), Float64(gamma_e), Val(:inertial), Float64(electron_mass),
+                Float64(nu_en), un_f, Float64(eta), Float64(eta_h), upwind_fields, Float64(n_floor),
+                pre_ohm_fn, post_ohm_fn, stage_flux_fn,
+            )
+        else
+            throw(ArgumentError("Unsupported electron_model :$electron_model"))
         end
     end
-    return _solve_fields_subcycled_impl!(
-        fields, basis, grid, dt, lev,
-        n_sub, Te, gamma_e, electron_model, electron_mass, nu_en, un,
-        eta, eta_h, upwind_fields, n_floor, pre_ohm_fn, post_ohm_fn, stage_flux_fn,
+end
+
+@inline function _field_subcycle_stage!(
+        fields::DGHybridFields{ND}, basis::GLLBasis{P, Float64}, grid::DGGrid{ND, GPU},
+        lev::Int, stage::Int, dt_sub::Float64, flux_weight::Float64,
+        Te::Float64, gamma_e::Float64, ::Val{EM}, ::Val{OHM_EM},
+        electron_mass::Float64, nu_en::Float64, un::NTuple{3, Float64},
+        eta::Float64, eta_h::Float64, upwind_fields::Bool, n_floor::Float64,
+        pre_ohm_fn, post_ohm_fn, stage_flux_fn,
+        Bx, By, Bz, psi, Bx0, By0, Bz0, psi0, rBx, rBy, rBz, rPsi, nn::Int,
+    ) where {ND, P, GPU, EM, OHM_EM}
+    pre_ohm_fn !== nothing && pre_ohm_fn(lev)
+    _compute_ohm_electric_field!(
+        fields, basis, grid, lev, Val(OHM_EM),
+        Te, gamma_e, electron_mass, nu_en, un, eta, n_floor,
     )
+    post_ohm_fn !== nothing && post_ohm_fn(lev)
+    faraday_glm_rhs!(
+        fields, basis, grid, lev;
+        eta_h = eta_h, upwind_fields = upwind_fields,
+        fill_B_ghosts = (post_ohm_fn !== nothing),
+    )
+    if EM === :inertial && electron_mass > 0.0
+        _solve_inertial_helmholtz!(fields, basis, grid, lev, electron_mass; n_floor = n_floor)
+    end
+    stage_flux_fn !== nothing && stage_flux_fn(lev, flux_weight * dt_sub)
+    _fused_field_rk_update!(
+        Bx, By, Bz, psi, Bx0, By0, Bz0, psi0, rBx, rBy, rBz, rPsi,
+        nn, Val(ND), stage, dt_sub, Val(GPU),
+    )
+    return nothing
 end
 
 function _solve_fields_subcycled_impl!(
         fields::DGHybridFields{ND},
         basis::GLLBasis{P, Float64},
-        grid::DGGrid{ND},
-        dt::Real,
+        grid::DGGrid{ND, GPU},
+        dt::Float64,
         lev::Int,
         n_sub::Int,
-        Te::Real,
-        gamma_e::Real,
-        electron_model::Symbol,
-        electron_mass::Real,
-        nu_en::Real,
-        un::NTuple{3, Real},
-        eta::Real,
-        eta_h::Real,
+        Te::Float64,
+        gamma_e::Float64,
+        ::Val{EM},
+        electron_mass::Float64,
+        nu_en::Float64,
+        un::NTuple{3, Float64},
+        eta::Float64,
+        eta_h::Float64,
         upwind_fields::Bool,
-        n_floor::Real,
+        n_floor::Float64,
         pre_ohm_fn,
         post_ohm_fn,
         stage_flux_fn,
-    ) where {ND, P}
+    ) where {ND, P, GPU, EM}
+    _validate_electron_model(Val(EM))
     L = lev + 1
     nn = fields.n_nodes
-    dt_sub = Float64(dt) / n_sub
+    dt_sub = dt / n_sub
     Bx, By, Bz, psi = fields.Bx[L], fields.By[L], fields.Bz[L], fields.psi[L]
     Bx0, By0, Bz0, psi0 = fields.Bx0[L], fields.By0[L], fields.Bz0[L], fields.psi0[L]
     rBx, rBy, rBz, rPsi = fields.rhs_Bx[L], fields.rhs_By[L], fields.rhs_Bz[L], fields.rhs_psi[L]
-    inertial = electron_model === :inertial && Float64(electron_mass) > 0.0
-    ohm_model = inertial ? :isothermal : electron_model
+    ohm_em = EM === :inertial ? Val(:isothermal) : Val(EM)
 
     for _ in 1:n_sub
-        # Stage 1: save B0 and advance B <- B0 + dt_sub * L(B0)
-        pre_ohm_fn !== nothing && pre_ohm_fn(lev)
-        compute_ohm_electric_field!(
-            fields, basis, grid, lev;
-            Te = Te, gamma_e = gamma_e, electron_model = ohm_model,
-            electron_mass = electron_mass, nu_en = nu_en, un = un, eta = eta, n_floor = n_floor
+        _field_subcycle_stage!(
+            fields, basis, grid, lev, 1, dt_sub, 1.0 / 6.0,
+            Te, gamma_e, Val(EM), ohm_em, electron_mass, nu_en, un,
+            eta, eta_h, upwind_fields, n_floor, pre_ohm_fn, post_ohm_fn, stage_flux_fn,
+            Bx, By, Bz, psi, Bx0, By0, Bz0, psi0, rBx, rBy, rBz, rPsi, nn,
         )
-        post_ohm_fn !== nothing && post_ohm_fn(lev)
-        faraday_glm_rhs!(fields, basis, grid, lev; eta_h = eta_h, upwind_fields = upwind_fields)
-        inertial && _solve_inertial_helmholtz!(fields, basis, grid, lev, electron_mass; n_floor = n_floor)
-        stage_flux_fn !== nothing && stage_flux_fn(lev, dt_sub / 6.0)
-        _fused_field_rk_update!(Bx, By, Bz, psi, Bx0, By0, Bz0, psi0, rBx, rBy, rBz, rPsi, nn, Val(ND), 1, dt_sub)
-
-        # Stage 2: B <- 3/4 B0 + 1/4 B + 1/4 dt_sub L(B)
-        pre_ohm_fn !== nothing && pre_ohm_fn(lev)
-        compute_ohm_electric_field!(
-            fields, basis, grid, lev;
-            Te = Te, gamma_e = gamma_e, electron_model = ohm_model,
-            electron_mass = electron_mass, nu_en = nu_en, un = un, eta = eta, n_floor = n_floor
+        _field_subcycle_stage!(
+            fields, basis, grid, lev, 2, dt_sub, 1.0 / 6.0,
+            Te, gamma_e, Val(EM), ohm_em, electron_mass, nu_en, un,
+            eta, eta_h, upwind_fields, n_floor, pre_ohm_fn, post_ohm_fn, stage_flux_fn,
+            Bx, By, Bz, psi, Bx0, By0, Bz0, psi0, rBx, rBy, rBz, rPsi, nn,
         )
-        post_ohm_fn !== nothing && post_ohm_fn(lev)
-        faraday_glm_rhs!(fields, basis, grid, lev; eta_h = eta_h, upwind_fields = upwind_fields)
-        inertial && _solve_inertial_helmholtz!(fields, basis, grid, lev, electron_mass; n_floor = n_floor)
-        stage_flux_fn !== nothing && stage_flux_fn(lev, dt_sub / 6.0)
-        _fused_field_rk_update!(Bx, By, Bz, psi, Bx0, By0, Bz0, psi0, rBx, rBy, rBz, rPsi, nn, Val(ND), 2, dt_sub)
-
-        # Stage 3: B <- 1/3 B0 + 2/3 B + 2/3 dt_sub L(B)
-        pre_ohm_fn !== nothing && pre_ohm_fn(lev)
-        compute_ohm_electric_field!(
-            fields, basis, grid, lev;
-            Te = Te, gamma_e = gamma_e, electron_model = ohm_model,
-            electron_mass = electron_mass, nu_en = nu_en, un = un, eta = eta, n_floor = n_floor
+        _field_subcycle_stage!(
+            fields, basis, grid, lev, 3, dt_sub, 2.0 / 3.0,
+            Te, gamma_e, Val(EM), ohm_em, electron_mass, nu_en, un,
+            eta, eta_h, upwind_fields, n_floor, pre_ohm_fn, post_ohm_fn, stage_flux_fn,
+            Bx, By, Bz, psi, Bx0, By0, Bz0, psi0, rBx, rBy, rBz, rPsi, nn,
         )
-        post_ohm_fn !== nothing && post_ohm_fn(lev)
-        faraday_glm_rhs!(fields, basis, grid, lev; eta_h = eta_h, upwind_fields = upwind_fields)
-        inertial && _solve_inertial_helmholtz!(fields, basis, grid, lev, electron_mass; n_floor = n_floor)
-        stage_flux_fn !== nothing && stage_flux_fn(lev, (2.0 / 3.0) * dt_sub)
-        _fused_field_rk_update!(Bx, By, Bz, psi, Bx0, By0, Bz0, psi0, rBx, rBy, rBz, rPsi, nn, Val(ND), 3, dt_sub)
     end
 
     pre_ohm_fn !== nothing && pre_ohm_fn(lev)
-    compute_ohm_electric_field!(
-        fields, basis, grid, lev;
-        Te = Te, gamma_e = gamma_e, electron_model = ohm_model,
-        electron_mass = electron_mass, nu_en = nu_en, un = un, eta = eta, n_floor = n_floor
+    _compute_ohm_electric_field!(
+        fields, basis, grid, lev, ohm_em,
+        Te, gamma_e, electron_mass, nu_en, un, eta, n_floor,
     )
-    if inertial
-        faraday_glm_rhs!(fields, basis, grid, lev; eta_h = eta_h, upwind_fields = upwind_fields)
+    if EM === :inertial && electron_mass > 0.0
+        faraday_glm_rhs!(
+            fields, basis, grid, lev;
+            eta_h = eta_h, upwind_fields = upwind_fields,
+            fill_B_ghosts = false,
+        )
         _solve_inertial_helmholtz!(fields, basis, grid, lev, electron_mass; n_floor = n_floor)
     end
     post_ohm_fn !== nothing && post_ohm_fn(lev)

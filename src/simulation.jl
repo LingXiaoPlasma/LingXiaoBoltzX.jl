@@ -2,6 +2,18 @@
 # High-Level Simulation Driver & Standard Initializers
 # ==============================================================================
 
+"Compile-time mode descriptor encoding `stepper`, `field_solver`, `electron_model`, `limiter_mode`, `amr_subcycle`, `has_amr` (`grid.max_level > 0`), and `sparse` so unused solvers are dead-code-eliminated."
+struct _SimMode{ST, FS, EM, LM, SUB, AMR, SPARSE} end
+
+@inline _mode_stepper(::_SimMode{ST}) where {ST} = ST
+@inline _mode_field_solver(::_SimMode{ST, FS}) where {ST, FS} = FS
+@inline _mode_electron_model(::_SimMode{ST, FS, EM}) where {ST, FS, EM} = EM
+@inline _mode_limiter_mode(::_SimMode{ST, FS, EM, LM}) where {ST, FS, EM, LM} = LM
+@inline _mode_amr_subcycle(::_SimMode{ST, FS, EM, LM, SUB}) where {ST, FS, EM, LM, SUB} = SUB
+@inline _mode_has_amr(::_SimMode{ST, FS, EM, LM, SUB, AMR}) where {ST, FS, EM, LM, SUB, AMR} = AMR
+@inline _mode_sparse(::_SimMode{ST, FS, EM, LM, SUB, AMR, SPARSE}) where {ST, FS, EM, LM, SUB, AMR, SPARSE} = SPARSE
+@inline _has_amr(s) = _mode_has_amr(getfield(s, :mode))
+
 """
     Simulation{ND, FT, P, Pv}
 
@@ -9,8 +21,8 @@ User-facing simulation container for `LingXiaoBoltzX`, bundling the AMReX-backed
 `DGGrid`, `GLLBasis`, `DGHybridFields`, per-level `PhaseSpaceLevel`s, time-stepping
 parameters, and `TimerOutput`.
 """
-mutable struct Simulation{ND, FT <: AbstractFloat, P, Pv, Mx, Mv, M64, U <: AbstractUnitSystem, BG, BCs, Obs, Coll, Src, Iono, MS, B <: KernelAbstractions.Backend, PS <: PhaseSpaceLevel{ND, FT}} <: AbstractPlasmaSimulation
-    const grid::DGGrid{ND}
+mutable struct Simulation{ND, FT <: AbstractFloat, P, Pv, Mx, Mv, M64, U <: AbstractUnitSystem, BG, BCs, Obs, Coll, Src, Iono, MS, B <: KernelAbstractions.Backend, PS <: PhaseSpaceLevel{ND, FT}, GPU, Mode <: _SimMode} <: AbstractPlasmaSimulation
+    const grid::DGGrid{ND, GPU}
     const basis_x::GLLBasis{P, FT, Mx}
     const basis_v::GLLBasis{Pv, FT, Mv}
     const basis_f64::GLLBasis{P, Float64, M64}
@@ -22,14 +34,11 @@ mutable struct Simulation{ND, FT <: AbstractFloat, P, Pv, Mx, Mv, M64, U <: Abst
     dt::Float64
     const cfl::Float64
     const n_subcycles::Int
-    const stepper::Symbol
-    const field_solver::Symbol
+    const mode::Mode
     const use_limiter::Bool
-    const limiter_mode::Symbol
     const r_core::Float64
     const Te::Float64
     const gamma_e::Float64
-    const electron_model::Symbol
     const electron_mass::Float64
     const nu_en::Float64
     const un::NTuple{3, Float64}
@@ -51,17 +60,36 @@ mutable struct Simulation{ND, FT <: AbstractFloat, P, Pv, Mx, Mv, M64, U <: Abst
     const ion_source::Src
     const ionosphere::Iono
     const multispecies::MS
-    const sparse::Bool
     const adapt_sparse::Bool
     const f_spawn::Float64
     const f_prune::Float64
     const chunk_v::Int
     const max_blocks_per_cell::Int
     const sparse_growth_factor::Float64
-    const amr_subcycle::Bool
     const amr_mortar_plans::Dict{Int, AMRMortarPlan}
     const backend::B
     const timer::TimerOutput
+end
+
+@inline function Base.getproperty(s::Simulation, name::Symbol)
+    if name === :stepper
+        return _mode_stepper(getfield(s, :mode))
+    elseif name === :field_solver
+        return _mode_field_solver(getfield(s, :mode))
+    elseif name === :electron_model
+        return _mode_electron_model(getfield(s, :mode))
+    elseif name === :limiter_mode
+        return _mode_limiter_mode(getfield(s, :mode))
+    elseif name === :amr_subcycle
+        return _mode_amr_subcycle(getfield(s, :mode))
+    elseif name === :sparse
+        return _mode_sparse(getfield(s, :mode))
+    end
+    return getfield(s, name)
+end
+
+function Base.propertynames(s::Simulation, private::Bool = false)
+    return (fieldnames(typeof(s))..., :stepper, :field_solver, :electron_model, :limiter_mode, :amr_subcycle, :sparse)
 end
 
 @inline LingXiaoBase.simulation_time(s::Simulation) = s.t
@@ -187,15 +215,80 @@ function Simulation(;
 
     Pg = grid.P
     Pvg = grid.Pv
+    mode = _SimMode{stepper, field_solver, electron_model, limiter_mode, amr_subcycle, grid.max_level > 0, sparse}()
+    ionosphere_eff = ionosphere isa IonosphereConfig ? IonosphereCoupler(ionosphere) : ionosphere
+    if ionosphere_eff !== nothing
+        dim == 3 || throw(ArgumentError("Ionosphere coupling requires dim = 3"))
+        obstacle === nothing || throw(ArgumentError("Cannot specify both `obstacle` and `ionosphere` simultaneously"))
+    end
+    be = backend === nothing ? (grid.is_gpu ? cuda_backend() : KernelAbstractions.CPU()) : backend
+
+    return _build_simulation(
+        grid, Val(Pg), Val(Pvg), FT, mode,
+        Float64(cfl), n_subcycles, use_limiter, Float64(r_core),
+        Float64(Te), Float64(gamma_e), Float64(electron_mass), Float64(nu_en),
+        (Float64(un[1]), Float64(un[2]), Float64(un[3])),
+        (Float64(E0[1]), Float64(E0[2]), Float64(E0[3])),
+        Float64(cgl_isotropization_rate), cgl_isotropization_mode,
+        Float64(eta), Float64(eta_h), upwind_fields, Float64(n_floor), Float64(n_bg),
+        poisson_method, background_field, bc_type, bcs, obstacle, collisions, ion_source,
+        ionosphere_eff, species, adapt_sparse, Float64(f_spawn), Float64(f_prune),
+        chunk_v, max_blocks_per_cell, gf, units, be,
+    )
+end
+
+function _build_simulation(
+        grid::DGGrid{ND, GPU},
+        ::Val{Pg},
+        ::Val{Pvg},
+        ::Type{FT},
+        mode::Mode,
+        cfl::Float64,
+        n_subcycles::Int,
+        use_limiter::Bool,
+        r_core::Float64,
+        Te::Float64,
+        gamma_e::Float64,
+        electron_mass::Float64,
+        nu_en::Float64,
+        un::NTuple{3, Float64},
+        E0::NTuple{3, Float64},
+        cgl_isotropization_rate::Float64,
+        cgl_isotropization_mode::Symbol,
+        eta::Float64,
+        eta_h::Float64,
+        upwind_fields::Bool,
+        n_floor::Float64,
+        n_bg::Float64,
+        poisson_method::Symbol,
+        background_field::BG,
+        bc_type::Symbol,
+        bcs::BCs,
+        obstacle::Obs,
+        collisions::Coll,
+        ion_source::Src,
+        ionosphere_eff::Iono,
+        species::Union{Nothing, Vector{IonSpecies}},
+        adapt_sparse::Bool,
+        f_spawn::Float64,
+        f_prune::Float64,
+        chunk_v::Int,
+        max_blocks_per_cell::Int,
+        gf::Float64,
+        units::U,
+        be::B,
+    ) where {ND, GPU, Pg, Pvg, FT <: AbstractFloat, Mode <: _SimMode, U <: AbstractUnitSystem, BG, BCs, Obs, Coll, Src, Iono, B <: KernelAbstractions.Backend}
     bx_ft = gll_basis(Val(Pg), FT)
     bv_ft = gll_basis(Val(Pvg), FT)
     bx_f64 = gll_basis(Val(Pg), Float64)
-    fields = DGHybridFields(grid; has_B0 = (background_field !== nothing), has_cgl = (electron_model === :cgl))
+    em = _mode_electron_model(mode)
+    stepper = _mode_stepper(mode)
+    sparse = _mode_sparse(mode)
+    fields = DGHybridFields(grid; has_B0 = (background_field !== nothing), has_cgl = (em === :cgl))
     if background_field !== nothing
         fill_background_field!(fields, background_field, bx_f64, grid)
     end
 
-    be = backend === nothing ? (grid.is_gpu ? cuda_backend() : KernelAbstractions.CPU()) : backend
     nlev = n_levels(grid)
     low_st = (stepper in (:lowstorage_rk2, :poisson_rk2, :quasineutral)) && collisions === nothing
     ms_state = species === nothing ? nothing : MultiSpeciesState(
@@ -212,28 +305,19 @@ function Simulation(;
             for lev in 0:(nlev - 1)
         ]
     obs_masks = obstacle === nothing ? nothing : build_obstacle_masks(obstacle, bx_f64, grid)
-    ionosphere_eff = ionosphere isa IonosphereConfig ? IonosphereCoupler(ionosphere) : ionosphere
-    if ionosphere_eff !== nothing
-        dim == 3 || throw(ArgumentError("Ionosphere coupling requires dim = 3"))
-        obstacle === nothing || throw(ArgumentError("Cannot specify both `obstacle` and `ionosphere` simultaneously"))
-    end
 
     return Simulation{
-        dim, FT, Pg, Pvg, typeof(bx_ft.D), typeof(bv_ft.D), typeof(bx_f64.D),
-        typeof(units), typeof(background_field), typeof(bcs), typeof(obstacle), typeof(collisions), typeof(ion_source),
-        typeof(ionosphere_eff), typeof(ms_state), typeof(be), eltype(phase),
+        ND, FT, Pg, Pvg, typeof(bx_ft.D), typeof(bv_ft.D), typeof(bx_f64.D),
+        U, BG, BCs, Obs, Coll, Src, Iono, typeof(ms_state), B, eltype(phase), GPU, Mode,
     }(
         grid, bx_ft, bv_ft, bx_f64, units, fields, phase,
-        0.0, 0, 0.0, Float64(cfl), n_subcycles, stepper, field_solver, use_limiter,
-        limiter_mode, Float64(r_core),
-        Float64(Te), Float64(gamma_e), electron_model, Float64(electron_mass),
-        Float64(nu_en), (Float64(un[1]), Float64(un[2]), Float64(un[3])),
-        (Float64(E0[1]), Float64(E0[2]), Float64(E0[3])), Float64(cgl_isotropization_rate),
-        cgl_isotropization_mode,
-        Float64(eta), Float64(eta_h), upwind_fields, Float64(n_floor), Float64(n_bg),
+        0.0, 0, 0.0, cfl, n_subcycles, mode, use_limiter, r_core,
+        Te, gamma_e, electron_mass, nu_en, un, E0,
+        cgl_isotropization_rate, cgl_isotropization_mode,
+        eta, eta_h, upwind_fields, n_floor, n_bg,
         poisson_method, background_field, bc_type, bcs, obstacle, obs_masks, collisions, ion_source,
-        ionosphere_eff, ms_state, sparse, adapt_sparse, Float64(f_spawn), Float64(f_prune),
-        chunk_v, max_blocks_per_cell, gf, amr_subcycle, Dict{Int, AMRMortarPlan}(), be, TimerOutput(),
+        ionosphere_eff, ms_state, adapt_sparse, f_spawn, f_prune,
+        chunk_v, max_blocks_per_cell, gf, Dict{Int, AMRMortarPlan}(), be, TimerOutput(),
     )
 end
 
@@ -251,7 +335,7 @@ function LingXiaoBase.step!(
         post_ohm_fn = nothing,
         pin_phase_fn = nothing,
     )
-    use_subcycle = sim.amr_subcycle && n_levels(sim.grid) > 1 && sim.stepper === :ssprk3
+    use_subcycle = _has_amr(sim) && sim.amr_subcycle && n_levels(sim.grid) > 1 && sim.stepper === :ssprk3
     dt_val = dt === nothing ? (use_subcycle ? compute_subcycle_dt(sim) : (sim.stepper === :boris_strang ? compute_boris_dt(sim) : compute_vlasov_dt(sim))) : Float64(dt)
     sim.dt = dt_val
 
@@ -521,6 +605,57 @@ end
     return (x, y, z)
 end
 
+function _fill_B_mf_from_fn!(
+        bx_mf, by_mf, bz_mf, B_fn::F, P::Int, nn::Int, ξx, plo, dx, ::Val{ND},
+    ) where {ND, F}
+    AMReX.each_fab(bx_mf) do mfi, vbx, bx_arr
+        by_arr = AMReX.array4(by_mf, mfi)
+        bz_arr = AMReX.array4(bz_mf, mfi)
+        rx, ry, rz = AMReX.bounds(vbx)
+        @inbounds for k in rz, j in ry, i in rx
+            for sp in 1:nn
+                x, y, z = _spatial_coords_of_node(i, j, k, sp, P, ξx, plo, dx, Val(ND))
+                bx, by, bz = B_fn(x, y, z)
+                bx_arr[i, j, k, sp] = bx
+                by_arr[i, j, k, sp] = by
+                bz_arr[i, j, k, sp] = bz
+            end
+        end
+    end
+    return nothing
+end
+
+@noinline function _post_init_moments_and_fields!(sim::Simulation{ND}) where {ND}
+    grid = sim.grid
+    for lev in 0:finest_level(grid)
+        L = lev + 1
+        compute_moments!(sim.fields, sim.phase[L], sim.basis_v, grid; n_floor = sim.n_floor)
+        if sim.Te > 0.0
+            initialize_electron_pressure!(
+                sim.fields, grid, sim.Te;
+                gamma_e = sim.gamma_e, electron_model = sim.electron_model, n_floor = sim.n_floor,
+            )
+        end
+        if sim.stepper === :poisson_rk2
+            solve_poisson!(sim.fields, sim.basis_f64, grid, lev; n_bg = sim.n_bg, method = sim.poisson_method)
+        elseif sim.stepper === :quasineutral
+            solve_quasineutral!(
+                sim.fields, sim.basis_f64, grid, lev;
+                Te = sim.Te, nu_en = sim.nu_en, electron_mass = sim.electron_mass,
+                E0 = sim.E0, un = sim.un, n_floor = sim.n_floor,
+            )
+        else
+            _compute_ohm_electric_field!(
+                sim.fields, sim.basis_f64, grid, lev, Val(sim.electron_model),
+                sim.Te, sim.gamma_e, sim.electron_mass, sim.nu_en, sim.un,
+                sim.eta, sim.n_floor,
+            )
+        end
+    end
+    _sync_amr_levels!(sim)
+    return nothing
+end
+
 """
     init_maxwellian!(sim; n_fn=(x,y,z)->1.0, u_fn=(x,y,z)->(0.0,0.0,0.0),
                      B_fn=(x,y,z)->(sim.grid.Bx0, 0.0, 0.0), vth=0.5, f_thresh=1e-7)
@@ -588,65 +723,37 @@ function init_maxwellian!(
                 bx_h = AMReX.pinned_multifab(sim.fields.Bx[L])
                 by_h = AMReX.pinned_multifab(sim.fields.By[L])
                 bz_h = AMReX.pinned_multifab(sim.fields.Bz[L])
-                AMReX.each_fab(bx_h) do mfi, vbx, bx_arr
-                    by_arr = AMReX.array4(by_h, mfi)
-                    bz_arr = AMReX.array4(bz_h, mfi)
-                    rx, ry, rz = AMReX.bounds(vbx)
-                    @inbounds for k in rz, j in ry, i in rx
-                        for sp in 1:nn
-                            x, y, z = _spatial_coords_of_node(i, j, k, sp, P, ξx, plo, dx, Val(ND))
-                            bx, by, bz = B_fn(x, y, z)
-                            bx_arr[i, j, k, sp] = bx
-                            by_arr[i, j, k, sp] = by
-                            bz_arr[i, j, k, sp] = bz
-                        end
-                    end
-                end
+                _fill_B_mf_from_fn!(bx_h, by_h, bz_h, B_fn, P, nn, ξx, plo, dx, Val(ND))
                 AMReX.copy_mf_to_device!(sim.fields.Bx[L], bx_h; nghost = Int32(0))
                 AMReX.copy_mf_to_device!(sim.fields.By[L], by_h; nghost = Int32(0))
                 AMReX.copy_mf_to_device!(sim.fields.Bz[L], bz_h; nghost = Int32(0))
             else
-                AMReX.each_fab(sim.fields.Bx[L]) do mfi, vbx, bx_arr
-                    by_arr = AMReX.array4(sim.fields.By[L], mfi)
-                    bz_arr = AMReX.array4(sim.fields.Bz[L], mfi)
-                    rx, ry, rz = AMReX.bounds(vbx)
-                    @inbounds for k in rz, j in ry, i in rx
-                        for sp in 1:nn
-                            x, y, z = _spatial_coords_of_node(i, j, k, sp, P, ξx, plo, dx, Val(ND))
-                            bx, by, bz = B_fn(x, y, z)
-                            bx_arr[i, j, k, sp] = bx
-                            by_arr[i, j, k, sp] = by
-                            bz_arr[i, j, k, sp] = bz
-                        end
-                    end
-                end
+                _fill_B_mf_from_fn!(sim.fields.Bx[L], sim.fields.By[L], sim.fields.Bz[L], B_fn, P, nn, ξx, plo, dx, Val(ND))
             end
             AMReX.set_val!(sim.fields.psi[L], 0.0)
 
             for patch in values(sim.phase[L].patches)
                 _seed_patch_from_fn!(patch, f_fn, sim.basis_x, sim.basis_v, grid, geom; f_thresh = f_thresh)
             end
-
-            compute_moments!(sim.fields, sim.phase[L], sim.basis_v, grid; n_floor = sim.n_floor)
-            if sim.Te > 0.0
-                initialize_electron_pressure!(sim.fields, grid, sim.Te; gamma_e = sim.gamma_e, electron_model = sim.electron_model, n_floor = sim.n_floor)
-            end
-            if sim.stepper === :poisson_rk2
-                solve_poisson!(sim.fields, sim.basis_f64, grid, lev; n_bg = sim.n_bg, method = sim.poisson_method)
-            elseif sim.stepper === :quasineutral
-                solve_quasineutral!(sim.fields, sim.basis_f64, grid, lev; Te = sim.Te, nu_en = sim.nu_en, electron_mass = sim.electron_mass, E0 = sim.E0, un = sim.un, n_floor = sim.n_floor)
-            else
-                compute_ohm_electric_field!(
-                    sim.fields, sim.basis_f64, grid, lev;
-                    Te = sim.Te, gamma_e = sim.gamma_e, electron_model = sim.electron_model,
-                    electron_mass = sim.electron_mass, nu_en = sim.nu_en, un = sim.un,
-                    eta = sim.eta, n_floor = sim.n_floor,
-                )
-            end
         end
-        _sync_amr_levels!(sim)
+        _post_init_moments_and_fields!(sim)
     end
     return sim
+end
+
+function _init_alfven_wave!(sim::Simulation, dB::Real, vth::Real, Bx0::Real, k, f_thresh::Real)
+    Lx = sim.grid.prob_hi[1] - sim.grid.prob_lo[1]
+    kw = k === nothing ? (2π / Lx) : Float64(k)
+    dBf = Float64(dB)
+    Bx0f = Float64(Bx0)
+    return init_maxwellian!(
+        sim;
+        n_fn = (x, y, z) -> 1.0,
+        u_fn = (x, y, z) -> (0.0, -dBf * cos(kw * x), -dBf * sin(kw * x)),
+        B_fn = (x, y, z) -> (Bx0f, dBf * cos(kw * x), dBf * sin(kw * x)),
+        vth = vth,
+        f_thresh = f_thresh,
+    )
 end
 
 """
@@ -655,57 +762,21 @@ end
 Initialize a forward-propagating circularly polarized Alfvén wave in 1D3V:
 `By = dB cos(kx)`, `Bz = dB sin(kx)`, `uy = -dB cos(kx)`, `uz = -dB sin(kx)`.
 """
-function init_alfven_wave_1d!(sim::Simulation{1}; dB::Real = 0.1, vth::Real = 0.5, k = nothing, f_thresh::Real = 1.0e-7)
-    Lx = sim.grid.prob_hi[1] - sim.grid.prob_lo[1]
-    kw = k === nothing ? (2π / Lx) : Float64(k)
-    dBf = Float64(dB)
-    Bx0 = sim.grid.Bx0
-    return init_maxwellian!(
-        sim;
-        n_fn = (x, y, z) -> 1.0,
-        u_fn = (x, y, z) -> (0.0, -dBf * cos(kw * x), -dBf * sin(kw * x)),
-        B_fn = (x, y, z) -> (Bx0, dBf * cos(kw * x), dBf * sin(kw * x)),
-        vth = vth,
-        f_thresh = f_thresh,
-    )
-end
+init_alfven_wave_1d!(sim::Simulation{1}; dB::Real = 0.1, vth::Real = 0.5, k = nothing, f_thresh::Real = 1.0e-7) =
+    _init_alfven_wave!(sim, dB, vth, sim.grid.Bx0, k, f_thresh)
 
 """
     init_alfven_wave_2d!(sim; dB=0.1, vth=0.5, Bx0=1.0, k=nothing, f_thresh=1e-7)
 
 Initialize a 2D3V circularly polarized Alfvén wave propagating along `x` with guide field `Bx0`.
 """
-function init_alfven_wave_2d!(sim::Simulation{2}; dB::Real = 0.1, vth::Real = 0.5, Bx0::Real = 1.0, k = nothing, f_thresh::Real = 1.0e-7)
-    Lx = sim.grid.prob_hi[1] - sim.grid.prob_lo[1]
-    kw = k === nothing ? (2π / Lx) : Float64(k)
-    dBf = Float64(dB)
-    Bx0f = Float64(Bx0)
-    return init_maxwellian!(
-        sim;
-        n_fn = (x, y, z) -> 1.0,
-        u_fn = (x, y, z) -> (0.0, -dBf * cos(kw * x), -dBf * sin(kw * x)),
-        B_fn = (x, y, z) -> (Bx0f, dBf * cos(kw * x), dBf * sin(kw * x)),
-        vth = vth,
-        f_thresh = f_thresh,
-    )
-end
+init_alfven_wave_2d!(sim::Simulation{2}; dB::Real = 0.1, vth::Real = 0.5, Bx0::Real = 1.0, k = nothing, f_thresh::Real = 1.0e-7) =
+    _init_alfven_wave!(sim, dB, vth, Bx0, k, f_thresh)
 
 """
     init_alfven_wave_3d!(sim; dB=0.1, vth=0.5, Bx0=1.0, k=nothing, f_thresh=1e-7)
 
 Initialize a 3D3V circularly polarized Alfvén wave propagating along `x` with guide field `Bx0`.
 """
-function init_alfven_wave_3d!(sim::Simulation{3}; dB::Real = 0.1, vth::Real = 0.5, Bx0::Real = 1.0, k = nothing, f_thresh::Real = 1.0e-7)
-    Lx = sim.grid.prob_hi[1] - sim.grid.prob_lo[1]
-    kw = k === nothing ? (2π / Lx) : Float64(k)
-    dBf = Float64(dB)
-    Bx0f = Float64(Bx0)
-    return init_maxwellian!(
-        sim;
-        n_fn = (x, y, z) -> 1.0,
-        u_fn = (x, y, z) -> (0.0, -dBf * cos(kw * x), -dBf * sin(kw * x)),
-        B_fn = (x, y, z) -> (Bx0f, dBf * cos(kw * x), dBf * sin(kw * x)),
-        vth = vth,
-        f_thresh = f_thresh,
-    )
-end
+init_alfven_wave_3d!(sim::Simulation{3}; dB::Real = 0.1, vth::Real = 0.5, Bx0::Real = 1.0, k = nothing, f_thresh::Real = 1.0e-7) =
+    _init_alfven_wave!(sim, dB, vth, Bx0, k, f_thresh)

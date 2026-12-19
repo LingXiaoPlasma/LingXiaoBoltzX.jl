@@ -4297,8 +4297,8 @@ function _gpu_fill_coarse_fine_mortar_fields!(
     nn = P^ND
     geom_f = AMReX.geometry(grid, lev_fine)
     geom_c = AMReX.geometry(grid, lev_fine - 1)
-    fill_field_ghosts!(mf_coarse, geom_c, P, Val(ND); is_periodic = grid.is_periodic)
-    fill_field_ghosts!(mf_fine, geom_f, P, Val(ND); is_periodic = grid.is_periodic)
+    _gpu_fill_field_ghosts!(mf_coarse, geom_c, P, Val(ND); is_periodic = grid.is_periodic)
+    _gpu_fill_field_ghosts!(mf_fine, geom_f, P, Val(ND); is_periodic = grid.is_periodic)
 
     ng_c = (1, ND >= 2 ? 1 : 0, ND >= 3 ? 1 : 0)
     mf_stage = AMReX.coarsened_multifab(grid.amr, lev_fine, nn, ng_c)
@@ -5784,15 +5784,15 @@ function _gpu_tag_by_density_gradient!(sim, lev::Int, tags; threshold::Real, rel
     grid = sim.grid; ND = ndim_spatial(grid); L = lev + 1; nn = sim.fields.n_nodes
     geom = AMReX.geometry(grid, lev); per = grid.is_periodic
     n_mf = sim.fields.n[L]; d1, d2, d3 = sim.fields.d1[L], sim.fields.d2[L], sim.fields.d3[L]
-    fill_field_ghosts!(n_mf, geom, grid.P, Val(ND); is_periodic = per)
-    spatial_derivative_mf!(d1, n_mf, sim.basis_f64, geom, Val(ND), Val(1); is_periodic = per, fill_ghosts = false)
+    _gpu_fill_field_ghosts!(n_mf, geom, grid.P, Val(ND); is_periodic = per)
+    _gpu_spatial_derivative_mf!(d1, n_mf, sim.basis_f64, geom, Val(ND), Val(1); is_periodic = per, fill_ghosts = false)
     if ND >= 2
-        spatial_derivative_mf!(d2, n_mf, sim.basis_f64, geom, Val(ND), Val(2); is_periodic = per, fill_ghosts = false)
+        _gpu_spatial_derivative_mf!(d2, n_mf, sim.basis_f64, geom, Val(ND), Val(2); is_periodic = per, fill_ghosts = false)
     else
         AMReX.set_val!(d2, 0.0)
     end
     if ND >= 3
-        spatial_derivative_mf!(d3, n_mf, sim.basis_f64, geom, Val(ND), Val(3); is_periodic = per, fill_ghosts = false)
+        _gpu_spatial_derivative_mf!(d3, n_mf, sim.basis_f64, geom, Val(ND), Val(3); is_periodic = per, fill_ghosts = false)
     else
         AMReX.set_val!(d3, 0.0)
     end
@@ -5827,9 +5827,8 @@ function _gpu_tag_by_modal_sensor!(sim, lev::Int, tags; field::Symbol = :n, thre
     grid = sim.grid; ND = ndim_spatial(grid); P = grid.P; L = lev + 1
     mf = getfield(sim.fields, field)[L]
     basis = sim.basis_f64; w = basis.w
-    phi_hi_v = _highest_legendre_mode(basis.ξ)
-    norm_hi = sum(w[a] * phi_hi_v[a]^2 for a in 1:P)
-    inv_norm_hi = 1.0 / max(norm_hi, 1.0e-30)
+    phi_hi = basis.modal_hi
+    inv_norm_hi = 1.0 / max(sum(w[a] * phi_hi[a]^2 for a in 1:P), 1.0e-30)
     d = _mf_desc(mf); d.n_fabs == 0 && return nothing
     backend = _gpu_backend_from_grid(grid)
     dev_offs, tot = _gpu_mf_flat_offsets(mf, backend)
@@ -5837,7 +5836,7 @@ function _gpu_tag_by_modal_sensor!(sim, lev::Int, tags; field::Symbol = :n, thre
     mx, my, mz = _mf_max_fab_dims(mf)
     _with_gpu_stream(grid; sync_on_exit = false) do
         _gpu_cell_modal_sensor_kernel!(backend, _choose_wg(mx, my, mz))(
-            scores_d, dev_offs, d, w, SVector{P, Float64}(phi_hi_v), inv_norm_hi, Val(ND);
+            scores_d, dev_offs, d, w, phi_hi, inv_norm_hi, Val(ND);
             ndrange = (mx, my, mz * d.n_fabs),
         )
     end
