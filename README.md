@@ -1,6 +1,8 @@
+<img align="right" src="docs/src/assets/logo.svg" alt="LingXiaoPlasma logo" width="110">
+
 # LingXiaoBoltzX.jl
 
-AMReX-backed **1D3V / 2D3V / 3D3V** nodal Gauss–Lobatto–Legendre (GLL) Discontinuous Galerkin (DG) hybrid-Vlasov solver built on [`AMReX.jl`](https://github.com/henry2004y/AMReX.jl).
+AMReX-backed **1D3V / 2D3V / 3D3V** nodal Gauss–Lobatto–Legendre (GLL) Discontinuous Galerkin (DG) hybrid-Vlasov solver (**灵鸮 / 凌霄**, *Língxiāo*) built on [`AMReX.jl`](https://github.com/henry2004y/AMReX.jl).
 
 ## Key Features
 

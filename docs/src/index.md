@@ -6,6 +6,9 @@ hero:
   name: "LingXiaoBoltzX.jl"
   text: "AMReX-Backed High-Order DG Hybrid Vlasov Solver"
   tagline: "Noise-free nodal Gauss-Lobatto-Legendre Discontinuous Galerkin kinetic-ion / fluid-electron plasma simulations with multi-level spatial AMR and MPI via AMReX.jl."
+  image:
+    src: /logo.svg
+    alt: LingXiaoPlasma logo
   actions:
     - theme: brand
       text: Getting Started
