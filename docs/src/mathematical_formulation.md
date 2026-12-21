@@ -70,3 +70,23 @@ DGGrid{ND} (wraps AMReX.AmrCore, SPACEDIM = 3)
 
 - **Fields**: `fill_field_ghosts!` calls `AMReX.fill_boundary!(mf, geom)` (handling intra-rank multi-patch, periodic, and MPI halo exchange in one call), followed by physical domain BC filling for non-periodic faces.
 - **Vlasov Face Traces**: `exchange_vlasov_ghosts!` uses **direct intra-rank memory copy** between co-located patches on the same MPI rank and falls back to the velocity-chunked AMReX `trace_mf` + `AMReX.fill_boundary!` for cross-rank MPI faces.
+
+---
+
+## 4. Exact $L^2$-Projected Strang-Split SLDG (`stepper = :sldg`)
+
+When `stepper = :sldg` is selected, spatial advection and residual electric-field acceleration ($\mathbf{E}_{\text{rem}} = \mathbf{E} + \mathbf{v}_E \times \mathbf{B}_{\text{tot}}$) use palindromic 2nd-order Strang splitting:
+
+$$\mathcal{B}(\Delta t/2) \circ \mathcal{X}_{x\to y\to z}(\Delta t/2) \circ \mathcal{V}_E(\Delta t/2) \circ \mathcal{R}_B(\Delta t) \circ \mathcal{V}_E(\Delta t/2) \circ \mathcal{X}_{z\to y\to x}(\Delta t/2) \circ \mathcal{B}(\Delta t/2)$$
+
+Each 1D constant-speed shift $\partial_t u + a \partial_s u = 0$ with signed Courant number $\nu = a \Delta t / \Delta s = m + \alpha$ ($m = \lfloor \nu \rfloor$, $\alpha \in [0, 1)$) projects the upstream piecewise polynomial orthogonally in $L^2([-1, 1])$ onto the $P$-node GLL basis using the **exact** (non-lumped) mass matrix $M$:
+
+$$u_j^{n+1} = S_L(\alpha)\, u_{j - m - 1}^n + S_R(\alpha)\, u_{j - m}^n, \qquad S_{L,R}(\alpha) = M^{-1} B_{L,R}(\alpha)$$
+
+Overlap integrals $B_{L,R}(\alpha)$ are evaluated exactly by $P$-point Gauss–Legendre quadrature, ensuring exact GLL mass conservation ($\mathbf{w}^T(S_L + S_R) = \mathbf{w}^T$), exact polynomial reproduction up to degree $P-1$, and unconditional $L^2$-contraction. Magnetic gyro-rotation $\mathcal{R}_B(\Delta t)$ uses the exact $\mathbf{E}\times\mathbf{B}$-frame Rodrigues rotation (`boris_rotation_step!`).
+
+Per-axis 1-element upstream polynomial halos (`SLDGLevelWorkspace`) are allocated lazily only for `:sldg` and exchanged across patches, MPI ranks, physical BCs, and AMR coarse–fine interfaces (with exact swept-slab coarse–fine refluxing). Spatial sub-stepping activates automatically whenever $v_{\max,d} (\Delta t/2) / \Delta x_d > 1$, so the default time step is
+
+$$\Delta t_{\text{sldg}} = \frac{2 C_{\text{cfl}}}{\max_{d=1..N_D} (v_{\max,d} / \Delta x_d)}$$
+
+free of the explicit DG $(2p+1)$ stability penalty and velocity CFL restriction.

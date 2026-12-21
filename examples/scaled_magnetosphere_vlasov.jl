@@ -277,7 +277,7 @@ function run_magnetosphere_vlasov()
             parse(Int, get(ENV, "NVZ", string(default_nv[3]))),
         )
     end
-    v_bounds = ((-5.25, 7.00), (-5.25, 5.25), (-5.25, 5.25))
+    v_bounds = ((-5.25, 7.0), (-5.25, 5.25), (-5.25, 5.25))
     ft_str = uppercase(strip(get(ENV, "FT", "Float32")))
     FT = ft_str == "FLOAT64" ? Float64 : Float32
     FT === Float32 && _enable_ftz_all_threads!()
@@ -466,7 +466,8 @@ function run_magnetosphere_vlasov()
     flush(stdout)
 
     while sim.t < t_end - 1.0e-12 && (max_steps <= 0 || sim.step < max_steps)
-        dt_auto = stepper === :boris_strang ? compute_boris_dt(sim) : compute_vlasov_dt(sim)
+        dt_auto = stepper === :sldg ? compute_sldg_dt(sim) :
+            (stepper === :boris_strang ? compute_boris_dt(sim) : compute_vlasov_dt(sim))
         dt_step = min(dt_auto, t_end - sim.t)
         t0 = time()
         step!(sim; dt = dt_step)

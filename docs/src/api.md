@@ -119,6 +119,13 @@ boris_rotation_step!
 boris_strang_hybrid_step!
 lts_hybrid_step!
 imex_ark2_hybrid_step!
+SLDGBasis
+sldg_basis
+sldg_shift_matrices
+sldg_spatial_sweep_axis!
+sldg_velocity_E_sweep!
+sldg_hybrid_step!
+compute_sldg_dt
 ```
 
 ## Boundaries, Background Fields & Obstacles

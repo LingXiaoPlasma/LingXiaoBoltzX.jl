@@ -213,6 +213,74 @@ try
         end
         @test AMReX.parallel_reduce_max_real(loc_err) < 1.0e-9
 
+        # 2-Rank :sldg 1D3V, 2D3V & 2-Level AMR (Phase 1 CPU+MPI+AMR)
+        if !AMReX.is_gpu_build()
+            sim_sldg1 = Simulation(;
+                dim = 1, N_cells = (8,), x_bounds = ((0.0, 10.0),),
+                Nv = (4, 6, 6), v_bounds = ((-2.0, 2.0), (-3.0, 3.0), (-3.0, 3.0)),
+                P = 3, Pv = 3, FT = Float64, max_grid_size = 4, Bx0 = 1.0,
+                stepper = :sldg, cfl = 0.4, n_subcycles = 0, use_limiter = false,
+            )
+            init_alfven_wave_1d!(sim_sldg1; dB = 0.05, vth = 0.5)
+            ds1_0 = compute_diagnostics(sim_sldg1)
+            for _ in 1:4
+                step!(sim_sldg1)
+            end
+            ds1_1 = compute_diagnostics(sim_sldg1)
+            @test isfinite(ds1_1.mass) && isfinite(ds1_1.magnetic_energy)
+            @test abs(ds1_1.mass - ds1_0.mass) / ds1_0.mass < 5.0e-3
+
+            sim_sldg2 = Simulation(;
+                dim = 2, N_cells = (8, 4), x_bounds = ((0.0, 10.0), (0.0, 10.0)),
+                Nv = (4, 4, 4), v_bounds = ((-2.5, 2.5), (-2.5, 2.5), (-2.5, 2.5)),
+                P = 3, Pv = 2, FT = Float64, max_grid_size = (4, 2, 1),
+                stepper = :sldg, cfl = 0.4, n_subcycles = 0, use_limiter = false,
+            )
+            init_alfven_wave_2d!(sim_sldg2; dB = 0.05, vth = 0.6, Bx0 = 1.0)
+            ds2_0 = compute_diagnostics(sim_sldg2)
+            for _ in 1:3
+                step!(sim_sldg2)
+            end
+            ds2_1 = compute_diagnostics(sim_sldg2)
+            @test isfinite(ds2_1.mass) && isfinite(ds2_1.magnetic_energy)
+            @test abs(ds2_1.mass - ds2_0.mass) / ds2_0.mass < 5.0e-2
+
+            sim_sldg_amr = Simulation(;
+                dim = 1, N_cells = (8,), x_bounds = ((0.0, 8.0),),
+                Nv = (4, 2, 2), v_bounds = ((-2.0, 2.0), (-1.0, 1.0), (-1.0, 1.0)),
+                P = 3, Pv = 2, max_grid_size = 4, max_level = 1, periodic_v = true,
+                stepper = :sldg, cfl = 0.4, n_subcycles = 0, use_limiter = false,
+                refine_boxes = [(2.0, 0.0, 0.0, 6.0, 1.0, 1.0)],
+            )
+            init_maxwellian!(
+                sim_sldg_amr;
+                n_fn = (x, y, z) -> 1.5 + 0.5 * sin(2π * x / 8.0),
+                u_fn = (x, y, z) -> (0.2, 0.0, 0.0),
+                vth = 0.6,
+            )
+            ms0_sldg = compute_diagnostics(sim_sldg_amr; lev = 0).mass
+            sl_bx_m = sldg_basis(Val(3), Float64)
+            for _ in 1:3
+                LingXiaoBoltzX._sldg_spatial_half_step!(sim_sldg_amr, sim_sldg_amr.phase, sl_bx_m, 0.2, (1,))
+            end
+            ms1_sldg = compute_diagnostics(sim_sldg_amr; lev = 0).mass
+            @test abs(ms1_sldg - ms0_sldg) / ms0_sldg < 1.0e-11
+
+            regrid_simulation!(
+                sim_sldg_amr, (lev, tags, time) -> begin
+                    AMReX.each_fab(tags) do _, vbx, tarr
+                        rx, ry, rz = AMReX.bounds(vbx)
+                        for k in rz, j in ry, i in rx
+                            tarr[i, j, k, 1] = (i <= 3) ? Int8(AMReX.TagSet) : Int8(AMReX.TagClear)
+                        end
+                    end
+                end
+            )
+            @test isempty(sim_sldg_amr.sldg_ws)
+            step!(sim_sldg_amr)
+            @test isfinite(compute_diagnostics(sim_sldg_amr; lev = 0).mass)
+        end
+
         if myproc == 0
             println("MPI_1D3V_RESULT ", d1.mass, " ", d1.kinetic_energy, " ", d1.magnetic_energy)
             println("MPI_2D3V_RESULT ", d2_1.mass, " ", d2_1.kinetic_energy, " ", d2_1.magnetic_energy)

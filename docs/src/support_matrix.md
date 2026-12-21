@@ -57,6 +57,7 @@ Cell markers:
 | IMEX ARK2 | `stepper = :imex_ark2` | 1D3V / 2D3V / 3D3V | Implicit velocity gyro-rotation + explicit advection |
 | Velocity-Shell Local Time Stepping | `stepper = :lts` | 1D3V / 2D3V / 3D3V | Core/tail velocity-shell partitioning (`r_core`) |
 | Strang-Split Boris Rotation | `stepper = :boris_strang` | 1D3V / 2D3V / 3D3V | Exact semi-Lagrangian Rodrigues rotation |
+| Strang-Split SLDG | `stepper = :sldg` | 1D3V / 2D3V / 3D3V | Exact $L^2$-projected 1D SLDG spatial & $\mathbf{E}_{\text{rem}}$ sweeps + Rodrigues gyro-rotation (CPU + MPI + AMR; GPU follow-up) |
 
 ---
 

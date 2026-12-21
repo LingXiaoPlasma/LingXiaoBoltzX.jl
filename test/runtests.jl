@@ -30,6 +30,7 @@ try
         include("test_closures_and_fields.jl")
         include("test_additional_physics.jl")
         include("test_limiters_and_cfl.jl")
+        include("test_sldg.jl")
         include("test_checkpoint_and_vdf.jl")
         include("test_physics_decks.jl")
         include("test_1d3v_hybrid.jl")

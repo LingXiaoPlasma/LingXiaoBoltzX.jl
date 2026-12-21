@@ -824,6 +824,259 @@ function _boris_strang_hybrid_step_impl!(sim, dt_f::Float64, pre_ohm_fn, post_oh
     return nothing
 end
 
+# ------------------------------------------------------------------------------
+# 4. Full Palindromic Strang-Split SLDG Hybrid Stepper (:sldg)
+# ------------------------------------------------------------------------------
+
+"""
+    compute_sldg_dt(sim; c_cfl=sim.cfl) -> Float64
+
+Compute the global MPI-consistent time step for `stepper = :sldg` using only the
+finest-level per-axis spatial advection speed (no `(2p + 1)` DG factor, no dimensional
+sum penalty, and no velocity CFL restriction):
+
+    dt = (2 * c_cfl) / max_{d=1..ND}(v_abs_max_d / dx_d)
+
+With `c_cfl = 0.8`, each spatial half-step runs at `CFL_x^{half} = 0.8` (`CFL_x^{full} = 1.6`)
+in a single 1-element ghost sweep per axis.
+"""
+function compute_sldg_dt(sim; c_cfl::Real = sim.cfl)::Float64
+    grid = sim.grid
+    ND = ndim_spatial(grid)
+    lev_max = finest_level(grid)
+    inv_dx = AMReX.inv_cell_sizes(grid, lev_max)
+    rate_x = 0.0
+    for d in 1:ND
+        v_abs_max_d = max(abs(grid.vmin[d]), abs(grid.vmax[d]))
+        rate_x = max(rate_x, v_abs_max_d * inv_dx[d])
+    end
+    denom = max(rate_x, 1.0e-12)
+    return (2.0 * Float64(c_cfl)) / denom
+end
+
+function _get_sldg_workspace!(sim, lev::Int, ps::PhaseSpaceLevel{ND, FT}) where {ND, FT}
+    return get!(sim.sldg_ws, lev) do
+        create_sldg_level_workspace(ps, sim.grid)
+    end
+end
+
+function _sldg_spatial_half_step!(
+        sim, pl, sl_bx::SLDGBasis{P, FT}, dt_half::Float64, axes_order,
+    ) where {P, FT}
+    grid = sim.grid
+    nlev = n_levels(grid)
+    Pv = grid.Pv
+    ws_levs = [_get_sldg_workspace!(sim, lev, pl[lev + 1]) for lev in 0:(nlev - 1)]
+
+    if nlev == 1
+        ps = pl[1]
+        ws = ws_levs[1]
+        geom = AMReX.geometry(grid, 0)
+        ct_imf = _obstacle_mask_for_level(sim, 0)
+        for ax in axes_order
+            sldg_spatial_sweep_axis!(
+                ps, ws, sl_bx, sim.basis_v, grid, ax, dt_half;
+                geom = geom, bc_type = sim.bc_type, bcs = sim.bcs, cell_type_imf = ct_imf,
+            )
+        end
+        return nothing
+    end
+
+    plans = [
+        lev == 0 ? nothing : get!(sim.amr_mortar_plans, lev) do
+                build_amr_mortar_plan(grid, lev)
+        end for lev in 0:(nlev - 1)
+    ]
+    geoms = [AMReX.geometry(grid, lev) for lev in 0:(nlev - 1)]
+    ct_imfs = [_obstacle_mask_for_level(sim, lev) for lev in 0:(nlev - 1)]
+
+    for ax in axes_order
+        vax = ax == 1 ? Val(1) : (ax == 2 ? Val(2) : Val(3))
+        v_abs_max_ax = max(abs(grid.vmin[ax]), abs(grid.vmax[ax]))
+        inv_dx_finest = AMReX.inv_cell_sizes(grid, nlev - 1)[ax]
+        n_sub = max(1, ceil(Int, v_abs_max_ax * abs(dt_half) * inv_dx_finest))
+        dt_s = dt_half / n_sub
+        tbls = [
+            _build_sldg_spatial_table(
+                sl_bx, sim.basis_v, grid.vmin[ax], grid.dv[ax], grid.Nv[ax],
+                dt_s, AMReX.inv_cell_sizes(grid, lev)[ax],
+            ) for lev in 0:(nlev - 1)
+        ]
+
+        for _ in 1:n_sub
+            for lev in 0:(nlev - 1)
+                exchange_sldg_axis_ghosts!(
+                    pl[lev + 1], ws_levs[lev + 1], geoms[lev + 1], grid, ax;
+                    bc_type = sim.bc_type,
+                )
+                if sim.bcs !== nothing
+                    apply_sldg_domain_bcs_axis!(
+                        pl[lev + 1], ws_levs[lev + 1], geoms[lev + 1],
+                        sim.basis_v, grid, sim.bcs, ax,
+                    )
+                end
+            end
+            for lev in 1:(nlev - 1)
+                fill_sldg_coarse_fine_ghosts_axis!(
+                    pl[lev + 1], pl[lev], ws_levs[lev + 1], sim.basis_x, grid, ax;
+                    plan = plans[lev + 1],
+                )
+            end
+            for lev in 0:(nlev - 1)
+                _sldg_spatial_apply_tbl!(
+                    pl[lev + 1], ws_levs[lev + 1], tbls[lev + 1], vax,
+                    Val(P), Val(Pv), ct_imfs[lev + 1],
+                )
+            end
+            for lev in (nlev - 1):-1:1
+                dx_c = AMReX.cell_sizes(grid, lev - 1)[ax]
+                dx_f = AMReX.cell_sizes(grid, lev)[ax]
+                _apply_sldg_reflux_axis!(
+                    pl[lev], pl[lev + 1], ws_levs[lev], ws_levs[lev + 1],
+                    tbls[lev], tbls[lev + 1], sl_bx, sim.basis_x, grid, ax,
+                    dx_c, dx_f, plans[lev + 1],
+                )
+            end
+            for lev in 0:(nlev - 1)
+                _swap_patch_f_rhs!(pl[lev + 1])
+            end
+            for lev in (nlev - 1):-1:1
+                average_down_dg_vlasov!(pl[lev], pl[lev + 1], sim.basis_x, grid)
+            end
+        end
+    end
+    return nothing
+end
+
+"""
+    sldg_hybrid_step!(sim, dt; pre_ohm_fn=nothing, post_ohm_fn=nothing, pin_phase_fn=nothing)
+
+Full palindromic 2nd-order Strang-split Semi-Lagrangian Discontinuous Galerkin (SLDG)
+hybrid-Vlasov step:
+
+`B(dt/2)` -> `X_fwd(dt/2)` -> `V_E(dt/2)` -> `BorisRot(dt)` -> `V_E(dt/2)` -> `X_rev(dt/2)` -> `Hooks` -> `B(dt/2)`.
+
+Spatial translation and residual `E_rem = E + vE × B` velocity shifts use exact
+`L²`-projected 1D SLDG sweeps, while magnetic gyro-rotation uses exact E×B-frame
+Rodrigues rotation (`boris_rotation_step!`). Currently CPU + MPI + AMR.
+"""
+function sldg_hybrid_step!(
+        sim, dt::Real;
+        pre_ohm_fn = nothing,
+        post_ohm_fn = nothing,
+        pin_phase_fn = nothing,
+    )
+    sim.grid.is_gpu && throw(
+        ArgumentError(
+            "stepper = :sldg is not yet implemented for GPU backends; use CPU or stepper = :boris_strang",
+        ),
+    )
+    return _sldg_hybrid_step_impl!(sim, Float64(dt), pre_ohm_fn, post_ohm_fn, pin_phase_fn)
+end
+
+function _sldg_hybrid_step_impl!(sim, dt_f::Float64, pre_ohm_fn, post_ohm_fn, pin_phase_fn)
+    grid = sim.grid
+    ND = ndim_spatial(grid)
+    FT = eltype(sim.basis_x.ξ)
+    nlev = n_levels(grid)
+    n_sub = sim.n_subcycles > 0 ? sim.n_subcycles : compute_faraday_nsub(sim, dt_f)
+    n_half = max(1, cld(n_sub, 2))
+    ms = sim.multispecies
+    n_sp = ms === nothing ? 1 : length(ms.species)
+    v_abs_max = max(
+        abs(grid.vmin[1]), abs(grid.vmax[1]),
+        abs(grid.vmin[2]), abs(grid.vmax[2]),
+        abs(grid.vmin[3]), abs(grid.vmax[3]),
+    )
+    vE_cap = 0.75 * v_abs_max
+    sl_bx = sldg_basis(Val(grid.P), FT)
+    sl_bv = sldg_basis(Val(grid.Pv), FT)
+    axes_fwd = ntuple(identity, Val(ND))
+    axes_rev = ntuple(d -> ND + 1 - d, Val(ND))
+    lim_val = Val(sim.limiter_mode)
+
+    # 1. Half-step Faraday + GLM
+    _advance_fields_half!(sim, 0.5 * dt_f, n_half; pre_ohm_fn = pre_ohm_fn, post_ohm_fn = post_ohm_fn)
+    _sync_amr_levels!(sim)
+
+    # 2. First spatial half-step X_fwd(dt/2): x -> y -> z
+    pin_phase_fn !== nothing && pin_phase_fn(sim.t)
+    for s in 1:n_sp
+        pl = ms === nothing ? sim.phase : ms.phases[s]
+        _sldg_spatial_half_step!(sim, pl, sl_bx, 0.5 * dt_f, axes_fwd)
+        if sim.use_limiter
+            for lev in 0:(nlev - 1)
+                _apply_limiter!(pl[lev + 1], sim.basis_x, sim.basis_v, grid, lim_val)
+            end
+        end
+    end
+
+    # 3. Center moments and Ohm E at t + dt/2
+    _recompute_all_moments!(sim)
+    _refresh_ohm!(sim; pre_ohm_fn = pre_ohm_fn, post_ohm_fn = post_ohm_fn)
+    nlev > 1 && _sync_amr_em_fields!(sim)
+
+    # 4. Centered velocity block: V_E(dt/2) -> BorisRot(dt) -> V_E(dt/2)
+    for s in 1:n_sp
+        pl = ms === nothing ? sim.phase : ms.phases[s]
+        qm_s = ms === nothing ? nothing : ms.species[s].qm
+        for lev in 0:(nlev - 1)
+            ps = pl[lev + 1]
+            ws = _get_sldg_workspace!(sim, lev, ps)
+            ct_imf = _obstacle_mask_for_level(sim, lev)
+            sldg_velocity_E_sweep!(
+                ps, ws, sim.fields, sl_bv, grid, 0.5 * dt_f;
+                qm_override = qm_s, use_exb = true, vE_cap = vE_cap,
+                cell_type_imf = ct_imf, adapt_sparse = sim.adapt_sparse,
+                f_spawn = sim.f_spawn, reverse_order = false,
+            )
+            boris_rotation_step!(
+                ps, sim.fields, sim.basis_v, grid, dt_f;
+                qm_override = qm_s, use_exb = true, vE_cap = vE_cap, conserve_mass = true,
+            )
+            sldg_velocity_E_sweep!(
+                ps, ws, sim.fields, sl_bv, grid, 0.5 * dt_f;
+                qm_override = qm_s, use_exb = true, vE_cap = vE_cap,
+                cell_type_imf = ct_imf, adapt_sparse = sim.adapt_sparse,
+                f_spawn = sim.f_spawn, reverse_order = true,
+            )
+            sim.use_limiter && _apply_limiter!(ps, sim.basis_x, sim.basis_v, grid, lim_val)
+        end
+    end
+
+    # 5. Refresh moments and Ohm E after velocity block
+    _recompute_all_moments!(sim)
+    _refresh_ohm!(sim; pre_ohm_fn = pre_ohm_fn, post_ohm_fn = post_ohm_fn)
+    nlev > 1 && _sync_amr_em_fields!(sim)
+
+    # 6. Second spatial half-step X_rev(dt/2): z -> y -> x
+    pin_phase_fn !== nothing && pin_phase_fn(sim.t + 0.5 * dt_f)
+    for s in 1:n_sp
+        pl = ms === nothing ? sim.phase : ms.phases[s]
+        _sldg_spatial_half_step!(sim, pl, sl_bx, 0.5 * dt_f, axes_rev)
+        if sim.use_limiter
+            for lev in 0:(nlev - 1)
+                _apply_limiter!(pl[lev + 1], sim.basis_x, sim.basis_v, grid, lim_val)
+            end
+        end
+    end
+
+    # 7. Collisions, sources, obstacles, ionosphere, domain BCs, and moments
+    _apply_collisions_and_sources!(sim, dt_f; include_bgk = true)
+    _apply_boundary_hooks_after_vlasov!(sim, dt_f)
+    _recompute_all_moments!(sim)
+
+    # 8. Second half-step Faraday + GLM
+    _advance_fields_half!(sim, 0.5 * dt_f, n_half; pre_ohm_fn = pre_ohm_fn, post_ohm_fn = post_ohm_fn)
+    if sim.bcs !== nothing
+        for lev in 0:(nlev - 1)
+            apply_domain_boundaries_fields!(sim.fields, grid, sim.bcs, lev)
+        end
+    end
+    _sync_amr_levels!(sim)
+    return nothing
+end
+
 function copy_mf(src::AMReX.JlMultiFab, grid::DGGrid{ND}, lev::Int) where {ND}
     nn = Int(AMReX.n_comp(src))
     dst = allocate_field_mf(grid, lev, nn, 1)

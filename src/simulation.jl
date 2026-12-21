@@ -67,6 +67,7 @@ mutable struct Simulation{ND, FT <: AbstractFloat, P, Pv, Mx, Mv, M64, U <: Abst
     const max_blocks_per_cell::Int
     const sparse_growth_factor::Float64
     const amr_mortar_plans::Dict{Int, AMRMortarPlan}
+    const sldg_ws::Dict{Int, SLDGLevelWorkspace{ND, FT, Array{FT, 6}}}
     const backend::B
     const timer::TimerOutput
 end
@@ -165,7 +166,7 @@ function Simulation(;
     P >= 2 || throw(ArgumentError("Spatial polynomial order P must be >= 2 (got $P)"))
     Pv >= 2 || throw(ArgumentError("Velocity polynomial order Pv must be >= 2 (got $Pv)"))
     cfl > 0 || throw(ArgumentError("CFL number must be positive (got $cfl)"))
-    stepper in (:ssprk3, :lowstorage_rk2, :poisson_rk2, :quasineutral, :imex_ark2, :lts, :boris_strang) ||
+    stepper in (:ssprk3, :lowstorage_rk2, :poisson_rk2, :quasineutral, :imex_ark2, :lts, :boris_strang, :sldg) ||
         throw(ArgumentError("Unsupported stepper :$stepper"))
     limiter_mode in (:zhang_shu, :subcell, :moment_preserving) ||
         throw(ArgumentError("Unsupported limiter_mode :$limiter_mode"))
@@ -210,6 +211,14 @@ function Simulation(;
             max_level = max_level, max_grid_size = max_grid_size,
             qm = qm, Bx0 = bx0_val, ch = ch_val, cp = cp,
             refine_boxes = refine_boxes,
+        )
+    end
+
+    if stepper === :sldg && grid.is_gpu
+        throw(
+            ArgumentError(
+                "stepper = :sldg is not yet implemented for GPU backends; use CPU or stepper = :boris_strang",
+            ),
         )
     end
 
@@ -317,16 +326,30 @@ function _build_simulation(
         eta, eta_h, upwind_fields, n_floor, n_bg,
         poisson_method, background_field, bc_type, bcs, obstacle, obs_masks, collisions, ion_source,
         ionosphere_eff, ms_state, adapt_sparse, f_spawn, f_prune,
-        chunk_v, max_blocks_per_cell, gf, Dict{Int, AMRMortarPlan}(), be, TimerOutput(),
+        chunk_v, max_blocks_per_cell, gf, Dict{Int, AMRMortarPlan}(),
+        Dict{Int, SLDGLevelWorkspace{ND, FT, Array{FT, 6}}}(), be, TimerOutput(),
     )
+end
+
+@inline function _compute_stepper_dt(sim::Simulation)::Float64
+    if _has_amr(sim) && sim.amr_subcycle && n_levels(sim.grid) > 1 && sim.stepper === :ssprk3
+        return compute_subcycle_dt(sim)
+    elseif sim.stepper === :sldg
+        return compute_sldg_dt(sim)
+    elseif sim.stepper === :boris_strang
+        return compute_boris_dt(sim)
+    else
+        return compute_vlasov_dt(sim)
+    end
 end
 
 """
     step!(sim::Simulation; dt=nothing)
 
 Advance `sim` by one time step (`dt` computed from `compute_vlasov_dt(sim)`,
-`compute_boris_dt(sim)` for `:boris_strang`, or `compute_subcycle_dt(sim)` when
-`sim.amr_subcycle` is enabled) using the configured `sim.stepper`, updating `sim.t` and `sim.step`.
+`compute_boris_dt(sim)` for `:boris_strang`, `compute_sldg_dt(sim)` for `:sldg`,
+or `compute_subcycle_dt(sim)` when `sim.amr_subcycle` is enabled) using the
+configured `sim.stepper`, updating `sim.t` and `sim.step`.
 """
 function LingXiaoBase.step!(
         sim::Simulation;
@@ -336,7 +359,7 @@ function LingXiaoBase.step!(
         pin_phase_fn = nothing,
     )
     use_subcycle = _has_amr(sim) && sim.amr_subcycle && n_levels(sim.grid) > 1 && sim.stepper === :ssprk3
-    dt_val = dt === nothing ? (use_subcycle ? compute_subcycle_dt(sim) : (sim.stepper === :boris_strang ? compute_boris_dt(sim) : compute_vlasov_dt(sim))) : Float64(dt)
+    dt_val = dt === nothing ? _compute_stepper_dt(sim) : Float64(dt)
     sim.dt = dt_val
 
     if use_subcycle
@@ -364,6 +387,11 @@ function LingXiaoBase.step!(
         lts_hybrid_step!(sim, dt_val; r_core = sim.r_core)
     elseif sim.stepper === :boris_strang
         boris_strang_hybrid_step!(
+            sim, dt_val;
+            pre_ohm_fn = pre_ohm_fn, post_ohm_fn = post_ohm_fn, pin_phase_fn = pin_phase_fn,
+        )
+    elseif sim.stepper === :sldg
+        sldg_hybrid_step!(
             sim, dt_val;
             pre_ohm_fn = pre_ohm_fn, post_ohm_fn = post_ohm_fn, pin_phase_fn = pin_phase_fn,
         )
@@ -427,6 +455,7 @@ function LingXiaoBase.reallocate_fields!(sim::Simulation{ND, FT}) where {ND, FT}
         end
     end
     empty!(sim.amr_mortar_plans)
+    empty!(sim.sldg_ws)
     empty!(sim.fields.closure_ws.slots)
     empty!(sim.fields.closure_ws.obstacle_laplace)
     if ms !== nothing
@@ -463,8 +492,7 @@ function run_simulation!(
     t_target = Float64(t_end)
     n = 0
     while sim.t < t_target - 1.0e-12 && n < max_steps
-        use_subcycle = sim.amr_subcycle && n_levels(sim.grid) > 1 && sim.stepper === :ssprk3
-        dt_step = dt === nothing ? (use_subcycle ? compute_subcycle_dt(sim) : compute_vlasov_dt(sim)) : Float64(dt)
+        dt_step = dt === nothing ? _compute_stepper_dt(sim) : Float64(dt)
         dt_step = min(dt_step, t_target - sim.t)
         step!(sim; dt = dt_step)
         n += 1

@@ -52,6 +52,8 @@ include("multispecies.jl")
 include("ionosphere_coupling.jl")
 include("amr.jl")
 include("time_integration.jl")
+include("sldg.jl")
+include("sldg_ghosts.jl")
 include("cfl_alleviation.jl")
 include("io.jl")
 include("simulation.jl")
@@ -95,6 +97,8 @@ export vlasov_stage_update!, compute_moments!, zhang_shu_limiter!,
 export VelocityShells, classify_velocity_shells, rodrigues_rotate,
     boris_rotation_step!, boris_strang_hybrid_step!, compute_boris_dt, lts_hybrid_step!,
     ARKTableau, ars222, ars443, IMEXWorkspace, create_imex_workspace, imex_ark2_hybrid_step!
+export SLDGBasis, sldg_basis, sldg_shift_matrices,
+    sldg_spatial_sweep_axis!, sldg_velocity_E_sweep!, sldg_hybrid_step!, compute_sldg_dt
 export prolongate_dg_1d!, restrict_dg_1d!, prolongate_dg_2d!, restrict_dg_2d!,
     prolongate_dg_3d!, restrict_dg_3d!, prolongate_dg_child!,
     prolongate_dg_fields!, prolongate_vlasov_from_coarse!,

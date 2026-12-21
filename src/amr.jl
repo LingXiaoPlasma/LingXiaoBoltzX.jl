@@ -2048,6 +2048,7 @@ function regrid_simulation!(sim, tag_fn::Function)
     end
 
     empty!(sim.amr_mortar_plans)
+    empty!(sim.sldg_ws)
     empty!(sim.fields.closure_ws.slots)
     empty!(sim.fields.closure_ws.obstacle_laplace)
     if sim.fields.has_B0 && sim.background_field !== nothing

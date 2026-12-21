@@ -94,6 +94,8 @@ end
         # Basis lookup & normalization
         for P in (2, 3, 4, 5)
             _ = gll_basis(Val(P), Float64)
+            sl = sldg_basis(Val(P), Float64)
+            _ = sldg_shift_matrices(sl, 0.37)
         end
         u = HybridUnits()
         _ = to_normalized_velocity(to_si_velocity(1.0, u), u)
