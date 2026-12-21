@@ -1993,7 +1993,7 @@ function regrid_simulation!(sim, tag_fn::Function)
 
     FT = eltype(sim.basis_x.ξ)
     nn = sim.fields.n_nodes
-    low_st = (sim.stepper in (:lowstorage_rk2, :poisson_rk2, :quasineutral))
+    low_st = (sim.stepper in (:lowstorage_rk2, :poisson_rk2, :quasineutral)) && sim.collisions === nothing
 
     for lev in 1:(nlev - 1)
         L = lev + 1

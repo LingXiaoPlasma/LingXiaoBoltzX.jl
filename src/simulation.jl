@@ -383,11 +383,13 @@ function LingXiaoBase.step!(
 end
 
 """
-    reallocate_fields!(sim::Simulation; preserve=false, old_bas=..., old_dms=..., old_fields=..., old_phases=...)
+    reallocate_fields!(sim::Simulation)
 
 Rebuild `sim.grid.geoms` and all per-level field, moment, phase-space, multispecies,
 and obstacle-mask containers on `sim` to match the current `sim.grid.amr` hierarchy
-(e.g. after an external shared-`AmrCore` regrid).
+(e.g. after an external shared-`AmrCore` regrid). Existing state is cleared; callers
+preserving state across regrid should snapshot prior to regridding and restore overlaps
+afterward.
 """
 function LingXiaoBase.reallocate_fields!(sim::Simulation{ND, FT}) where {ND, FT}
     grid = sim.grid
