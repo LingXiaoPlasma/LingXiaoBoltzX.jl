@@ -710,6 +710,439 @@ function _gpu_add_upwind_dissipation_mf!(
     return nothing
 end
 
+@kernel function _gpu_upwind_sensor_kernel!(
+        @Const(rbx_d), @Const(rby_d), @Const(rbz_d),
+        @Const(bx_d), @Const(by_d), @Const(bz_d),
+        @Const(b0x_d), @Const(b0y_d), @Const(b0z_d),
+        @Const(n_d), @Const(ux_d), @Const(uy_d), @Const(uz_d),
+        @Const(jx_d), @Const(jy_d), @Const(jz_d),
+        @Const(pe_d),
+        w::SVector{P, Float64}, q::SVector{P, Float64},
+        winv1::Float64, winvP::Float64,
+        dlo::NTuple{3, Int}, dhi::NTuple{3, Int}, per::NTuple{3, Bool},
+        inv_dx::NTuple{3, Float64}, di_scale::Float64,
+        Te::Float64, gamma_e::Float64, is_pe::Bool,
+        n_floor::Float64, phi_floor::Float64, alpha_w::Float64, has_B0::Bool,
+        ::Val{P}, ::Val{ND},
+    ) where {P, ND}
+    i0, j0, k0_fab = @index(Global, NTuple)
+    @inbounds begin
+        n_fabs = rby_d.n_fabs
+        if n_fabs > 0
+            mnz = rby_d.mnz
+            fab = (k0_fab - 1) ÷ mnz + 1
+            k_loc = (k0_fab - 1) % mnz
+            if fab <= n_fabs
+                e = rby_d.entries[fab]
+                nx = Int(e.valid_dims[1]); ny = Int(e.valid_dims[2]); nz = Int(e.valid_dims[3])
+                if i0 <= nx && j0 <= ny && (k_loc + 1) <= nz
+                    i = Int(e.valid_lo[1]) + i0 - 1
+                    j = Int(e.valid_lo[2]) + j0 - 1
+                    k = Int(e.valid_lo[3]) + k_loc
+                    rbx_a = rbx_d.entries[fab].arr
+                    rby_a = e.arr
+                    rbz_a = rbz_d.entries[fab].arr
+                    bx_a = bx_d.entries[fab].arr
+                    by_a = by_d.entries[fab].arr
+                    bz_a = bz_d.entries[fab].arr
+                    b0x_a = b0x_d.entries[fab].arr
+                    b0y_a = b0y_d.entries[fab].arr
+                    b0z_a = b0z_d.entries[fab].arr
+                    n_a = n_d.entries[fab].arr
+                    ux_a = ux_d.entries[fab].arr
+                    uy_a = uy_d.entries[fab].arr
+                    uz_a = uz_d.entries[fab].arr
+                    jx_a = jx_d.entries[fab].arr
+                    jy_a = jy_d.entries[fab].arr
+                    jz_a = jz_d.entries[fab].arr
+                    pe_a = pe_d.entries[fab].arr
+
+                    px, py, pz = per
+                    a_mid = (P + 1) ÷ 2
+                    fx = 2.0 * inv_dx[1]
+                    invs1 = inv_dx[1]
+                    x_hm = px || i > dlo[1]
+                    x_hp = px || i < dhi[1]
+
+                    if ND == 1
+                        a_elem = _sensor_speed_1d_at(
+                            n_a, ux_a, bx_a, by_a, bz_a, b0x_a, b0y_a, b0z_a, pe_a,
+                            i, j, k, a_mid, n_floor, Te, gamma_e, di_scale, invs1, alpha_w, has_B0, is_pe,
+                        )
+                        cpy, phiy = _modal_hi_and_sensor_1d(by_a, i, j, k, w, q, phi_floor)
+                        cpz, phiz = _modal_hi_and_sensor_1d(bz_a, i, j, k, w, q, phi_floor)
+                        for a in 1:P
+                            dby = -(fx * a_elem * phiy) * (cpy * q[a])
+                            dbz = -(fx * a_elem * phiz) * (cpz * q[a])
+                            if a == 1 && x_hm
+                                a_loc = _sensor_speed_1d_at(
+                                    n_a, ux_a, bx_a, by_a, bz_a, b0x_a, b0y_a, b0z_a, pe_a,
+                                    i, j, k, 1, n_floor, Te, gamma_e, di_scale, invs1, alpha_w, has_B0, is_pe,
+                                )
+                                a_ext = _sensor_speed_1d_at(
+                                    n_a, ux_a, bx_a, by_a, bz_a, b0x_a, b0y_a, b0z_a, pe_a,
+                                    i - 1, j, k, P, n_floor, Te, gamma_e, di_scale, invs1, alpha_w, has_B0, is_pe,
+                                )
+                                a_face = max(a_loc, a_ext)
+                                _, phiy_ext = _modal_hi_and_sensor_1d(by_a, i - 1, j, k, w, q, phi_floor)
+                                _, phiz_ext = _modal_hi_and_sensor_1d(bz_a, i - 1, j, k, w, q, phi_floor)
+                                dby += fx * winv1 * 0.5 * a_face * max(phiy, phiy_ext) * (by_a[i - 1, j, k, P] - by_a[i, j, k, 1])
+                                dbz += fx * winv1 * 0.5 * a_face * max(phiz, phiz_ext) * (bz_a[i - 1, j, k, P] - bz_a[i, j, k, 1])
+                            elseif a == P && x_hp
+                                a_loc = _sensor_speed_1d_at(
+                                    n_a, ux_a, bx_a, by_a, bz_a, b0x_a, b0y_a, b0z_a, pe_a,
+                                    i, j, k, P, n_floor, Te, gamma_e, di_scale, invs1, alpha_w, has_B0, is_pe,
+                                )
+                                a_ext = _sensor_speed_1d_at(
+                                    n_a, ux_a, bx_a, by_a, bz_a, b0x_a, b0y_a, b0z_a, pe_a,
+                                    i + 1, j, k, 1, n_floor, Te, gamma_e, di_scale, invs1, alpha_w, has_B0, is_pe,
+                                )
+                                a_face = max(a_loc, a_ext)
+                                _, phiy_ext = _modal_hi_and_sensor_1d(by_a, i + 1, j, k, w, q, phi_floor)
+                                _, phiz_ext = _modal_hi_and_sensor_1d(bz_a, i + 1, j, k, w, q, phi_floor)
+                                dby += fx * winvP * 0.5 * a_face * max(phiy, phiy_ext) * (by_a[i + 1, j, k, 1] - by_a[i, j, k, P])
+                                dbz += fx * winvP * 0.5 * a_face * max(phiz, phiz_ext) * (bz_a[i + 1, j, k, 1] - bz_a[i, j, k, P])
+                            end
+                            rby_a[i, j, k, a] += dby
+                            rbz_a[i, j, k, a] += dbz
+                        end
+                    elseif ND == 2
+                        invs2 = inv_dx[2]
+                        fy = 2.0 * invs2
+                        y_hm = py || j > dlo[2]
+                        y_hp = py || j < dhi[2]
+
+                        for ay in 1:P
+                            cmid = node_index_2d(a_mid, ay, P)
+                            a_elem = _sensor_speed_nd_at(
+                                n_a, ux_a, jx_a, bx_a, by_a, bz_a, b0x_a, b0y_a, b0z_a, pe_a,
+                                i, j, k, cmid, n_floor, Te, gamma_e, di_scale, invs1, alpha_w, has_B0, is_pe,
+                            )
+                            cpy, phiy = _modal_hi_and_sensor_2d(by_a, i, j, k, w, q, phi_floor, ay, Val(1))
+                            cpz, phiz = _modal_hi_and_sensor_2d(bz_a, i, j, k, w, q, phi_floor, ay, Val(1))
+                            for ax in 1:P
+                                c = node_index_2d(ax, ay, P)
+                                dby = -(fx * a_elem * phiy) * (cpy * q[ax])
+                                dbz = -(fx * a_elem * phiz) * (cpz * q[ax])
+                                if ax == 1 && x_hm
+                                    cext = node_index_2d(P, ay, P)
+                                    a_loc = _sensor_speed_nd_at(
+                                        n_a, ux_a, jx_a, bx_a, by_a, bz_a, b0x_a, b0y_a, b0z_a, pe_a,
+                                        i, j, k, c, n_floor, Te, gamma_e, di_scale, invs1, alpha_w, has_B0, is_pe,
+                                    )
+                                    a_ext = _sensor_speed_nd_at(
+                                        n_a, ux_a, jx_a, bx_a, by_a, bz_a, b0x_a, b0y_a, b0z_a, pe_a,
+                                        i - 1, j, k, cext, n_floor, Te, gamma_e, di_scale, invs1, alpha_w, has_B0, is_pe,
+                                    )
+                                    a_face = max(a_loc, a_ext)
+                                    _, phiy_ext = _modal_hi_and_sensor_2d(by_a, i - 1, j, k, w, q, phi_floor, ay, Val(1))
+                                    _, phiz_ext = _modal_hi_and_sensor_2d(bz_a, i - 1, j, k, w, q, phi_floor, ay, Val(1))
+                                    dby += fx * winv1 * 0.5 * a_face * max(phiy, phiy_ext) * (by_a[i - 1, j, k, cext] - by_a[i, j, k, c])
+                                    dbz += fx * winv1 * 0.5 * a_face * max(phiz, phiz_ext) * (bz_a[i - 1, j, k, cext] - bz_a[i, j, k, c])
+                                elseif ax == P && x_hp
+                                    cext = node_index_2d(1, ay, P)
+                                    a_loc = _sensor_speed_nd_at(
+                                        n_a, ux_a, jx_a, bx_a, by_a, bz_a, b0x_a, b0y_a, b0z_a, pe_a,
+                                        i, j, k, c, n_floor, Te, gamma_e, di_scale, invs1, alpha_w, has_B0, is_pe,
+                                    )
+                                    a_ext = _sensor_speed_nd_at(
+                                        n_a, ux_a, jx_a, bx_a, by_a, bz_a, b0x_a, b0y_a, b0z_a, pe_a,
+                                        i + 1, j, k, cext, n_floor, Te, gamma_e, di_scale, invs1, alpha_w, has_B0, is_pe,
+                                    )
+                                    a_face = max(a_loc, a_ext)
+                                    _, phiy_ext = _modal_hi_and_sensor_2d(by_a, i + 1, j, k, w, q, phi_floor, ay, Val(1))
+                                    _, phiz_ext = _modal_hi_and_sensor_2d(bz_a, i + 1, j, k, w, q, phi_floor, ay, Val(1))
+                                    dby += fx * winvP * 0.5 * a_face * max(phiy, phiy_ext) * (by_a[i + 1, j, k, cext] - by_a[i, j, k, c])
+                                    dbz += fx * winvP * 0.5 * a_face * max(phiz, phiz_ext) * (bz_a[i + 1, j, k, cext] - bz_a[i, j, k, c])
+                                end
+                                rby_a[i, j, k, c] += dby
+                                rbz_a[i, j, k, c] += dbz
+                            end
+                        end
+
+                        for ax in 1:P
+                            cmid = node_index_2d(ax, a_mid, P)
+                            a_elem = _sensor_speed_nd_at(
+                                n_a, uy_a, jy_a, bx_a, by_a, bz_a, b0x_a, b0y_a, b0z_a, pe_a,
+                                i, j, k, cmid, n_floor, Te, gamma_e, di_scale, invs2, alpha_w, has_B0, is_pe,
+                            )
+                            cpx, phix = _modal_hi_and_sensor_2d(bx_a, i, j, k, w, q, phi_floor, ax, Val(2))
+                            cpz, phiz = _modal_hi_and_sensor_2d(bz_a, i, j, k, w, q, phi_floor, ax, Val(2))
+                            for ay in 1:P
+                                c = node_index_2d(ax, ay, P)
+                                dbx = -(fy * a_elem * phix) * (cpx * q[ay])
+                                dbz = -(fy * a_elem * phiz) * (cpz * q[ay])
+                                if ay == 1 && y_hm
+                                    cext = node_index_2d(ax, P, P)
+                                    a_loc = _sensor_speed_nd_at(
+                                        n_a, uy_a, jy_a, bx_a, by_a, bz_a, b0x_a, b0y_a, b0z_a, pe_a,
+                                        i, j, k, c, n_floor, Te, gamma_e, di_scale, invs2, alpha_w, has_B0, is_pe,
+                                    )
+                                    a_ext = _sensor_speed_nd_at(
+                                        n_a, uy_a, jy_a, bx_a, by_a, bz_a, b0x_a, b0y_a, b0z_a, pe_a,
+                                        i, j - 1, k, cext, n_floor, Te, gamma_e, di_scale, invs2, alpha_w, has_B0, is_pe,
+                                    )
+                                    a_face = max(a_loc, a_ext)
+                                    _, phix_ext = _modal_hi_and_sensor_2d(bx_a, i, j - 1, k, w, q, phi_floor, ax, Val(2))
+                                    _, phiz_ext = _modal_hi_and_sensor_2d(bz_a, i, j - 1, k, w, q, phi_floor, ax, Val(2))
+                                    dbx += fy * winv1 * 0.5 * a_face * max(phix, phix_ext) * (bx_a[i, j - 1, k, cext] - bx_a[i, j, k, c])
+                                    dbz += fy * winv1 * 0.5 * a_face * max(phiz, phiz_ext) * (bz_a[i, j - 1, k, cext] - bz_a[i, j, k, c])
+                                elseif ay == P && y_hp
+                                    cext = node_index_2d(ax, 1, P)
+                                    a_loc = _sensor_speed_nd_at(
+                                        n_a, uy_a, jy_a, bx_a, by_a, bz_a, b0x_a, b0y_a, b0z_a, pe_a,
+                                        i, j, k, c, n_floor, Te, gamma_e, di_scale, invs2, alpha_w, has_B0, is_pe,
+                                    )
+                                    a_ext = _sensor_speed_nd_at(
+                                        n_a, uy_a, jy_a, bx_a, by_a, bz_a, b0x_a, b0y_a, b0z_a, pe_a,
+                                        i, j + 1, k, cext, n_floor, Te, gamma_e, di_scale, invs2, alpha_w, has_B0, is_pe,
+                                    )
+                                    a_face = max(a_loc, a_ext)
+                                    _, phix_ext = _modal_hi_and_sensor_2d(bx_a, i, j + 1, k, w, q, phi_floor, ax, Val(2))
+                                    _, phiz_ext = _modal_hi_and_sensor_2d(bz_a, i, j + 1, k, w, q, phi_floor, ax, Val(2))
+                                    dbx += fy * winvP * 0.5 * a_face * max(phix, phix_ext) * (bx_a[i, j + 1, k, cext] - bx_a[i, j, k, c])
+                                    dbz += fy * winvP * 0.5 * a_face * max(phiz, phiz_ext) * (bz_a[i, j + 1, k, cext] - bz_a[i, j, k, c])
+                                end
+                                rbx_a[i, j, k, c] += dbx
+                                rbz_a[i, j, k, c] += dbz
+                            end
+                        end
+                    else
+                        invs2, invs3 = inv_dx[2], inv_dx[3]
+                        fy = 2.0 * invs2; fz = 2.0 * invs3
+                        y_hm = py || j > dlo[2]
+                        y_hp = py || j < dhi[2]
+                        z_hm = pz || k > dlo[3]
+                        z_hp = pz || k < dhi[3]
+
+                        for az in 1:P, ay in 1:P
+                            cmid = node_index_3d(a_mid, ay, az, P)
+                            a_elem = _sensor_speed_nd_at(
+                                n_a, ux_a, jx_a, bx_a, by_a, bz_a, b0x_a, b0y_a, b0z_a, pe_a,
+                                i, j, k, cmid, n_floor, Te, gamma_e, di_scale, invs1, alpha_w, has_B0, is_pe,
+                            )
+                            cpy, phiy = _modal_hi_and_sensor_3d(by_a, i, j, k, w, q, phi_floor, ay, az, Val(1))
+                            cpz, phiz = _modal_hi_and_sensor_3d(bz_a, i, j, k, w, q, phi_floor, ay, az, Val(1))
+                            for ax in 1:P
+                                c = node_index_3d(ax, ay, az, P)
+                                dby = -(fx * a_elem * phiy) * (cpy * q[ax])
+                                dbz = -(fx * a_elem * phiz) * (cpz * q[ax])
+                                if ax == 1 && x_hm
+                                    cext = node_index_3d(P, ay, az, P)
+                                    a_loc = _sensor_speed_nd_at(
+                                        n_a, ux_a, jx_a, bx_a, by_a, bz_a, b0x_a, b0y_a, b0z_a, pe_a,
+                                        i, j, k, c, n_floor, Te, gamma_e, di_scale, invs1, alpha_w, has_B0, is_pe,
+                                    )
+                                    a_ext = _sensor_speed_nd_at(
+                                        n_a, ux_a, jx_a, bx_a, by_a, bz_a, b0x_a, b0y_a, b0z_a, pe_a,
+                                        i - 1, j, k, cext, n_floor, Te, gamma_e, di_scale, invs1, alpha_w, has_B0, is_pe,
+                                    )
+                                    a_face = max(a_loc, a_ext)
+                                    _, phiy_ext = _modal_hi_and_sensor_3d(by_a, i - 1, j, k, w, q, phi_floor, ay, az, Val(1))
+                                    _, phiz_ext = _modal_hi_and_sensor_3d(bz_a, i - 1, j, k, w, q, phi_floor, ay, az, Val(1))
+                                    dby += fx * winv1 * 0.5 * a_face * max(phiy, phiy_ext) * (by_a[i - 1, j, k, cext] - by_a[i, j, k, c])
+                                    dbz += fx * winv1 * 0.5 * a_face * max(phiz, phiz_ext) * (bz_a[i - 1, j, k, cext] - bz_a[i, j, k, c])
+                                elseif ax == P && x_hp
+                                    cext = node_index_3d(1, ay, az, P)
+                                    a_loc = _sensor_speed_nd_at(
+                                        n_a, ux_a, jx_a, bx_a, by_a, bz_a, b0x_a, b0y_a, b0z_a, pe_a,
+                                        i, j, k, c, n_floor, Te, gamma_e, di_scale, invs1, alpha_w, has_B0, is_pe,
+                                    )
+                                    a_ext = _sensor_speed_nd_at(
+                                        n_a, ux_a, jx_a, bx_a, by_a, bz_a, b0x_a, b0y_a, b0z_a, pe_a,
+                                        i + 1, j, k, cext, n_floor, Te, gamma_e, di_scale, invs1, alpha_w, has_B0, is_pe,
+                                    )
+                                    a_face = max(a_loc, a_ext)
+                                    _, phiy_ext = _modal_hi_and_sensor_3d(by_a, i + 1, j, k, w, q, phi_floor, ay, az, Val(1))
+                                    _, phiz_ext = _modal_hi_and_sensor_3d(bz_a, i + 1, j, k, w, q, phi_floor, ay, az, Val(1))
+                                    dby += fx * winvP * 0.5 * a_face * max(phiy, phiy_ext) * (by_a[i + 1, j, k, cext] - by_a[i, j, k, c])
+                                    dbz += fx * winvP * 0.5 * a_face * max(phiz, phiz_ext) * (bz_a[i + 1, j, k, cext] - bz_a[i, j, k, c])
+                                end
+                                rby_a[i, j, k, c] += dby
+                                rbz_a[i, j, k, c] += dbz
+                            end
+                        end
+
+                        for az in 1:P, ax in 1:P
+                            cmid = node_index_3d(ax, a_mid, az, P)
+                            a_elem = _sensor_speed_nd_at(
+                                n_a, uy_a, jy_a, bx_a, by_a, bz_a, b0x_a, b0y_a, b0z_a, pe_a,
+                                i, j, k, cmid, n_floor, Te, gamma_e, di_scale, invs2, alpha_w, has_B0, is_pe,
+                            )
+                            cpx, phix = _modal_hi_and_sensor_3d(bx_a, i, j, k, w, q, phi_floor, ax, az, Val(2))
+                            cpz, phiz = _modal_hi_and_sensor_3d(bz_a, i, j, k, w, q, phi_floor, ax, az, Val(2))
+                            for ay in 1:P
+                                c = node_index_3d(ax, ay, az, P)
+                                dbx = -(fy * a_elem * phix) * (cpx * q[ay])
+                                dbz = -(fy * a_elem * phiz) * (cpz * q[ay])
+                                if ay == 1 && y_hm
+                                    cext = node_index_3d(ax, P, az, P)
+                                    a_loc = _sensor_speed_nd_at(
+                                        n_a, uy_a, jy_a, bx_a, by_a, bz_a, b0x_a, b0y_a, b0z_a, pe_a,
+                                        i, j, k, c, n_floor, Te, gamma_e, di_scale, invs2, alpha_w, has_B0, is_pe,
+                                    )
+                                    a_ext = _sensor_speed_nd_at(
+                                        n_a, uy_a, jy_a, bx_a, by_a, bz_a, b0x_a, b0y_a, b0z_a, pe_a,
+                                        i, j - 1, k, cext, n_floor, Te, gamma_e, di_scale, invs2, alpha_w, has_B0, is_pe,
+                                    )
+                                    a_face = max(a_loc, a_ext)
+                                    _, phix_ext = _modal_hi_and_sensor_3d(bx_a, i, j - 1, k, w, q, phi_floor, ax, az, Val(2))
+                                    _, phiz_ext = _modal_hi_and_sensor_3d(bz_a, i, j - 1, k, w, q, phi_floor, ax, az, Val(2))
+                                    dbx += fy * winv1 * 0.5 * a_face * max(phix, phix_ext) * (bx_a[i, j - 1, k, cext] - bx_a[i, j, k, c])
+                                    dbz += fy * winv1 * 0.5 * a_face * max(phiz, phiz_ext) * (bz_a[i, j - 1, k, cext] - bz_a[i, j, k, c])
+                                elseif ay == P && y_hp
+                                    cext = node_index_3d(ax, 1, az, P)
+                                    a_loc = _sensor_speed_nd_at(
+                                        n_a, uy_a, jy_a, bx_a, by_a, bz_a, b0x_a, b0y_a, b0z_a, pe_a,
+                                        i, j, k, c, n_floor, Te, gamma_e, di_scale, invs2, alpha_w, has_B0, is_pe,
+                                    )
+                                    a_ext = _sensor_speed_nd_at(
+                                        n_a, uy_a, jy_a, bx_a, by_a, bz_a, b0x_a, b0y_a, b0z_a, pe_a,
+                                        i, j + 1, k, cext, n_floor, Te, gamma_e, di_scale, invs2, alpha_w, has_B0, is_pe,
+                                    )
+                                    a_face = max(a_loc, a_ext)
+                                    _, phix_ext = _modal_hi_and_sensor_3d(bx_a, i, j + 1, k, w, q, phi_floor, ax, az, Val(2))
+                                    _, phiz_ext = _modal_hi_and_sensor_3d(bz_a, i, j + 1, k, w, q, phi_floor, ax, az, Val(2))
+                                    dbx += fy * winvP * 0.5 * a_face * max(phix, phix_ext) * (bx_a[i, j + 1, k, cext] - bx_a[i, j, k, c])
+                                    dbz += fy * winvP * 0.5 * a_face * max(phiz, phiz_ext) * (bz_a[i, j + 1, k, cext] - bz_a[i, j, k, c])
+                                end
+                                rbx_a[i, j, k, c] += dbx
+                                rbz_a[i, j, k, c] += dbz
+                            end
+                        end
+
+                        for ay in 1:P, ax in 1:P
+                            cmid = node_index_3d(ax, ay, a_mid, P)
+                            a_elem = _sensor_speed_nd_at(
+                                n_a, uz_a, jz_a, bx_a, by_a, bz_a, b0x_a, b0y_a, b0z_a, pe_a,
+                                i, j, k, cmid, n_floor, Te, gamma_e, di_scale, invs3, alpha_w, has_B0, is_pe,
+                            )
+                            cpx, phix = _modal_hi_and_sensor_3d(bx_a, i, j, k, w, q, phi_floor, ax, ay, Val(3))
+                            cpy, phiy = _modal_hi_and_sensor_3d(by_a, i, j, k, w, q, phi_floor, ax, ay, Val(3))
+                            for az in 1:P
+                                c = node_index_3d(ax, ay, az, P)
+                                dbx = -(fz * a_elem * phix) * (cpx * q[az])
+                                dby = -(fz * a_elem * phiy) * (cpy * q[az])
+                                if az == 1 && z_hm
+                                    cext = node_index_3d(ax, ay, P, P)
+                                    a_loc = _sensor_speed_nd_at(
+                                        n_a, uz_a, jz_a, bx_a, by_a, bz_a, b0x_a, b0y_a, b0z_a, pe_a,
+                                        i, j, k, c, n_floor, Te, gamma_e, di_scale, invs3, alpha_w, has_B0, is_pe,
+                                    )
+                                    a_ext = _sensor_speed_nd_at(
+                                        n_a, uz_a, jz_a, bx_a, by_a, bz_a, b0x_a, b0y_a, b0z_a, pe_a,
+                                        i, j, k - 1, cext, n_floor, Te, gamma_e, di_scale, invs3, alpha_w, has_B0, is_pe,
+                                    )
+                                    a_face = max(a_loc, a_ext)
+                                    _, phix_ext = _modal_hi_and_sensor_3d(bx_a, i, j, k - 1, w, q, phi_floor, ax, ay, Val(3))
+                                    _, phiy_ext = _modal_hi_and_sensor_3d(by_a, i, j, k - 1, w, q, phi_floor, ax, ay, Val(3))
+                                    dbx += fz * winv1 * 0.5 * a_face * max(phix, phix_ext) * (bx_a[i, j, k - 1, cext] - bx_a[i, j, k, c])
+                                    dby += fz * winv1 * 0.5 * a_face * max(phiy, phiy_ext) * (by_a[i, j, k - 1, cext] - by_a[i, j, k, c])
+                                elseif az == P && z_hp
+                                    cext = node_index_3d(ax, ay, 1, P)
+                                    a_loc = _sensor_speed_nd_at(
+                                        n_a, uz_a, jz_a, bx_a, by_a, bz_a, b0x_a, b0y_a, b0z_a, pe_a,
+                                        i, j, k, c, n_floor, Te, gamma_e, di_scale, invs3, alpha_w, has_B0, is_pe,
+                                    )
+                                    a_ext = _sensor_speed_nd_at(
+                                        n_a, uz_a, jz_a, bx_a, by_a, bz_a, b0x_a, b0y_a, b0z_a, pe_a,
+                                        i, j, k + 1, cext, n_floor, Te, gamma_e, di_scale, invs3, alpha_w, has_B0, is_pe,
+                                    )
+                                    a_face = max(a_loc, a_ext)
+                                    _, phix_ext = _modal_hi_and_sensor_3d(bx_a, i, j, k + 1, w, q, phi_floor, ax, ay, Val(3))
+                                    _, phiy_ext = _modal_hi_and_sensor_3d(by_a, i, j, k + 1, w, q, phi_floor, ax, ay, Val(3))
+                                    dbx += fz * winvP * 0.5 * a_face * max(phix, phix_ext) * (bx_a[i, j, k + 1, cext] - bx_a[i, j, k, c])
+                                    dby += fz * winvP * 0.5 * a_face * max(phiy, phiy_ext) * (by_a[i, j, k + 1, cext] - by_a[i, j, k, c])
+                                end
+                                rbx_a[i, j, k, c] += dbx
+                                rby_a[i, j, k, c] += dby
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+end
+
+function _gpu_add_upwind_sensor_mf!(
+        fields::DGHybridFields{ND},
+        basis::GLLBasis{P, Float64},
+        grid::DGGrid{ND},
+        lev::Int,
+        Te::Float64,
+        gamma_e::Float64,
+        is_pe::Bool,
+        n_floor::Float64,
+        phi_floor::Float64,
+        alpha_w::Float64;
+        fill_B_ghosts::Bool = true,
+        fill_static_ghosts::Bool = true,
+        compute_J::Bool = true,
+    ) where {ND, P}
+    L = lev + 1
+    geom = AMReX.geometry(grid, lev)
+    has_B0 = fields.has_B0
+
+    if ND >= 2 && compute_J
+        compute_current_density!(fields, basis, grid, lev)
+    elseif fill_B_ghosts
+        if ND >= 2
+            AMReX.fill_boundary!(fields.Bx[L], geom)
+        end
+        AMReX.fill_boundary!(fields.By[L], geom)
+        AMReX.fill_boundary!(fields.Bz[L], geom)
+    end
+    if ND >= 2
+        AMReX.fill_boundary!(fields.Jx[L], geom)
+        AMReX.fill_boundary!(fields.Jy[L], geom)
+        if ND == 3
+            AMReX.fill_boundary!(fields.Jz[L], geom)
+        end
+    end
+    if fill_static_ghosts
+        _fill_sensor_static_ghosts!(fields, geom, lev, Val(ND), is_pe)
+    end
+
+    rby_d = _mf_desc(fields.rhs_By[L])
+    rby_d.n_fabs == 0 && return nothing
+    rbx_d = _mf_desc(fields.rhs_Bx[L])
+    rbz_d = _mf_desc(fields.rhs_Bz[L])
+    bx_d = _mf_desc(fields.Bx[L])
+    by_d = _mf_desc(fields.By[L])
+    bz_d = _mf_desc(fields.Bz[L])
+    b0x_d = has_B0 ? _mf_desc(fields.B0x[L]) : bx_d
+    b0y_d = has_B0 ? _mf_desc(fields.B0y[L]) : by_d
+    b0z_d = has_B0 ? _mf_desc(fields.B0z[L]) : bz_d
+    n_d = _mf_desc(fields.n[L])
+    ux_d = _mf_desc(fields.ux[L])
+    uy_d = ND >= 2 ? _mf_desc(fields.uy[L]) : ux_d
+    uz_d = ND == 3 ? _mf_desc(fields.uz[L]) : ux_d
+    jx_d = ND >= 2 ? _mf_desc(fields.Jx[L]) : ux_d
+    jy_d = ND >= 2 ? _mf_desc(fields.Jy[L]) : ux_d
+    jz_d = ND == 3 ? _mf_desc(fields.Jz[L]) : ux_d
+    pe_d = is_pe ? _mf_desc(fields.Pe[L]) : n_d
+
+    dom = AMReX.domain(geom)
+    drx, dry, drz = AMReX.bounds(dom)
+    dlo = (first(drx), first(dry), first(drz))
+    dhi = (last(drx), last(dry), last(drz))
+    inv_dx_raw = AMReX.inv_cell_sizes(geom)
+    inv_dx = (Float64(inv_dx_raw[1]), ND >= 2 ? Float64(inv_dx_raw[2]) : 0.0, ND >= 3 ? Float64(inv_dx_raw[3]) : 0.0)
+    mx, my, mz = _mf_max_fab_dims(fields.rhs_By[L])
+    _gpu_upwind_sensor_kernel!(cuda_backend(), _choose_wg(mx, my, mz))(
+        rbx_d, rby_d, rbz_d,
+        bx_d, by_d, bz_d, b0x_d, b0y_d, b0z_d,
+        n_d, ux_d, uy_d, uz_d, jx_d, jy_d, jz_d, pe_d,
+        basis.w, basis.modal_hi, basis.w_inv[1], basis.w_inv[P],
+        dlo, dhi, grid.is_periodic, inv_dx, grid.di_scale,
+        Te, gamma_e, is_pe, n_floor, phi_floor, alpha_w, has_B0,
+        Val(P), Val(ND);
+        ndrange = (mx, my, mz * rby_d.n_fabs),
+    )
+    return nothing
+end
+
 @kernel function _gpu_eval_rpsi_kernel!(
         @Const(rp_d), @Const(d1_d), @Const(d2_d), @Const(d3_d), @Const(psi_d),
         nn::Int, ch2::Float64, damp::Float64, ::Val{ND},
@@ -1012,6 +1445,10 @@ function _gpu_solve_fields_implicit_midpoint!(
         eta::Real = 0.0,
         eta_h::Real = 0.0,
         upwind_fields::Bool = false,
+        upwind_alpha::Real = 0.5,
+        upwind_mode::Symbol = :isotropic,
+        upwind_floor::Real = 0.1,
+        upwind_alpha_w::Real = 0.0,
         n_floor::Real = 1.0e-4,
         rtol::Real = 1.0e-9,
         pre_ohm_fn = nothing,
@@ -1034,7 +1471,16 @@ function _gpu_solve_fields_implicit_midpoint!(
         Te = Te, gamma_e = gamma_e, electron_model = ohm_model,
         electron_mass = electron_mass, nu_en = nu_en, un = un, eta = eta, n_floor = n_floor,
     )
-    far_kw = (; eta_h = eta_h, upwind_fields = upwind_fields)
+    far_kw = (;
+        eta_h = eta_h, upwind_fields = upwind_fields, upwind_alpha = upwind_alpha,
+        upwind_mode = upwind_mode, upwind_floor = upwind_floor, upwind_alpha_w = upwind_alpha_w,
+        Te = Te, gamma_e = gamma_e, electron_model = ohm_model, n_floor = n_floor,
+        fill_static_ghosts = false, compute_J = false,
+    )
+    if upwind_fields && upwind_mode === :sensor
+        geom = AMReX.geometry(grid, lev)
+        _fill_sensor_static_ghosts!(fields, geom, lev, Val(ND), _is_pe_closure(ohm_model))
+    end
     state_mfs = ND == 1 ? (fields.By[L], fields.Bz[L]) : (fields.Bx[L], fields.By[L], fields.Bz[L], fields.psi[L])
     rhs_mfs = ND == 1 ? (fields.rhs_By[L], fields.rhs_Bz[L]) : (fields.rhs_Bx[L], fields.rhs_By[L], fields.rhs_Bz[L], fields.rhs_psi[L])
 
@@ -2093,17 +2539,25 @@ end
                                         by_a[i, j, k, sp_f] = by_a[i, j, k, sp_i]; bz_a[i, j, k, sp_f] = bz_a[i, j, k, sp_i]
                                         psi_a[i, j, k, sp_f] = psi_a[i, j, k, sp_i]
                                     elseif kcode == Int32(4)
-                                        if ND >= 2
-                                            bx_a[i, j, k, sp_f] = bx_a[i, j, k, sp_i]
-                                        end
-                                        by_a[i, j, k, sp_f] = by_a[i, j, k, sp_i]; bz_a[i, j, k, sp_f] = bz_a[i, j, k, sp_i]
                                         if ax == 1
+                                            if ND >= 2
+                                                bx_a[i, j, k, sp_f] = 0.0
+                                            end
+                                            by_a[i, j, k, sp_f] = by_a[i, j, k, sp_i]
+                                            bz_a[i, j, k, sp_f] = bz_a[i, j, k, sp_i]
                                             ey_a[i, j, k, sp_f] = 0.0; ez_a[i, j, k, sp_f] = 0.0
                                         elseif ax == 2
+                                            bx_a[i, j, k, sp_f] = bx_a[i, j, k, sp_i]
+                                            by_a[i, j, k, sp_f] = 0.0
+                                            bz_a[i, j, k, sp_f] = bz_a[i, j, k, sp_i]
                                             ex_a[i, j, k, sp_f] = 0.0; ez_a[i, j, k, sp_f] = 0.0
                                         else
+                                            bx_a[i, j, k, sp_f] = bx_a[i, j, k, sp_i]
+                                            by_a[i, j, k, sp_f] = by_a[i, j, k, sp_i]
+                                            bz_a[i, j, k, sp_f] = 0.0
                                             ex_a[i, j, k, sp_f] = 0.0; ey_a[i, j, k, sp_f] = 0.0
                                         end
+                                        psi_a[i, j, k, sp_f] = psi_a[i, j, k, sp_i]
                                     end
                                 end
                             end

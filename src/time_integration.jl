@@ -367,7 +367,8 @@ function _advance_fields_half_core!(
                     sim.fields, sim.basis_f64, grid, dt_sub, lev, 1,
                     sim.Te, sim.gamma_e, em_val, sim.electron_mass, sim.nu_en, sim.un,
                     sim.eta, sim.eta_h, sim.upwind_fields, sim.n_floor,
-                    pre_eff, post_ohm, nothing,
+                    pre_eff, post_ohm, nothing, sim.upwind_alpha,
+                    sim.upwind_mode, sim.upwind_floor, sim.upwind_alpha_w,
                 )
             end
             _sync_amr_em_fields!(sim)
@@ -381,6 +382,8 @@ function _advance_fields_half_core!(
                     Te = sim.Te, gamma_e = sim.gamma_e, electron_model = sim.electron_model,
                     electron_mass = sim.electron_mass, nu_en = sim.nu_en, un = sim.un,
                     eta = sim.eta, eta_h = sim.eta_h, upwind_fields = sim.upwind_fields,
+                    upwind_alpha = sim.upwind_alpha, upwind_mode = sim.upwind_mode,
+                    upwind_floor = sim.upwind_floor, upwind_alpha_w = sim.upwind_alpha_w,
                     n_floor = sim.n_floor,
                 )
                 post_ohm !== nothing && post_ohm(lev)
@@ -389,7 +392,8 @@ function _advance_fields_half_core!(
                     sim.fields, sim.basis_f64, grid, dt_half, lev, n_half,
                     sim.Te, sim.gamma_e, em_val, sim.electron_mass, sim.nu_en, sim.un,
                     sim.eta, sim.eta_h, sim.upwind_fields, sim.n_floor,
-                    pre_eff, post_ohm, nothing,
+                    pre_eff, post_ohm, nothing, sim.upwind_alpha,
+                    sim.upwind_mode, sim.upwind_floor, sim.upwind_alpha_w,
                 )
             end
         end

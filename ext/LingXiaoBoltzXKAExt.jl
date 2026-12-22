@@ -13,10 +13,13 @@ using LingXiaoBoltzX: LingXiaoBoltzX,
     _MatrixFreeOp, _bgk_gaussian_factors, _build_1d_mass_and_kdiag, _cg_coord,
     _cgl_marginal_targets, _chol_solve, _choose_wg, _choose_wg_1d, _dense_block_idx, _etd2rk_coefs,
     _eval_rate, _face_cell_for_axis, _face_cell_index_x, _face_cell_index_y,
-    _face_cell_index_z, _is_gpu_mf, _is_gpu_ps, _krylov_gmres, _krylov_gmres_oneshot_solve!,
-    _mp_normalize_dv2, _spatial_coords_of_node, _spatial_weight, _upwind_scalar, _v_linear,
+    _face_cell_index_z, _fill_sensor_static_ghosts!, _is_gpu_mf, _is_gpu_ps, _is_pe_closure,
+    _krylov_gmres, _krylov_gmres_oneshot_solve!, _modal_hi_and_sensor_1d,
+    _modal_hi_and_sensor_2d, _modal_hi_and_sensor_3d,
+    _mp_normalize_dv2, _sensor_speed_1d_at, _sensor_speed_nd_at,
+    _spatial_coords_of_node, _spatial_weight, _upwind_scalar, _v_linear,
     _vel_coord_axis, _vol_node_from_face, _with_gpu_stream, allocate_field_mf,
-    build_amr_mortar_plan, evaluate_background_field
+    build_amr_mortar_plan, compute_current_density!, evaluate_background_field
 using MuladdMacro: @muladd
 using StaticArrays: MMatrix, MVector, SMatrix, SVector
 
@@ -34,6 +37,7 @@ import LingXiaoBoltzX:
     _gpu_accumulate_subcycle_vlasov_flux!,
     _gpu_activate_halo_blocks!,
     _gpu_add_upwind_dissipation_mf!,
+    _gpu_add_upwind_sensor_mf!,
     _gpu_advance_electron_pressure_cgl!,
     _gpu_advance_electron_pressure_pe!,
     _gpu_advect_axis!,

@@ -118,7 +118,15 @@ function fill_background_field!(
     ) where {ND, P}
     if grid.is_gpu
         if Base.isbits(bg)
-            return _gpu_fill_background_field!(fields, basis, grid, bg)
+            _gpu_fill_background_field!(fields, basis, grid, bg)
+            for lev in 0:finest_level(grid)
+                L = lev + 1
+                geom = AMReX.geometry(grid, lev)
+                AMReX.fill_boundary!(fields.B0x[L], geom)
+                AMReX.fill_boundary!(fields.B0y[L], geom)
+                AMReX.fill_boundary!(fields.B0z[L], geom)
+            end
+            return fields
         end
         ξx = basis.ξ
         nn = fields.n_nodes
@@ -149,6 +157,13 @@ function fill_background_field!(
             AMReX.copy_mf_to_device!(fields.B0z[L], bz_h; nghost = 0, sync = true)
         end
         fields.has_B0 = true
+        for lev in 0:finest_level(grid)
+            L = lev + 1
+            geom = AMReX.geometry(grid, lev)
+            AMReX.fill_boundary!(fields.B0x[L], geom)
+            AMReX.fill_boundary!(fields.B0y[L], geom)
+            AMReX.fill_boundary!(fields.B0z[L], geom)
+        end
         return fields
     end
     nn = P^ND
@@ -174,5 +189,12 @@ function fill_background_field!(
         end
     end
     fields.has_B0 = true
+    for lev in 0:finest_level(grid)
+        L = lev + 1
+        geom = AMReX.geometry(grid, lev)
+        AMReX.fill_boundary!(fields.B0x[L], geom)
+        AMReX.fill_boundary!(fields.B0y[L], geom)
+        AMReX.fill_boundary!(fields.B0z[L], geom)
+    end
     return fields
 end

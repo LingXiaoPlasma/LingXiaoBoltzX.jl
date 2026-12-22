@@ -48,6 +48,10 @@ mutable struct Simulation{ND, FT <: AbstractFloat, P, Pv, Mx, Mv, M64, U <: Abst
     const eta::Float64
     const eta_h::Float64
     const upwind_fields::Bool
+    const upwind_alpha::Float64
+    const upwind_mode::Symbol
+    const upwind_floor::Float64
+    const upwind_alpha_w::Float64
     const n_floor::Float64
     const n_bg::Float64
     const poisson_method::Symbol
@@ -138,6 +142,10 @@ function Simulation(;
         eta::Real = 0.0,
         eta_h::Real = 0.0,
         upwind_fields::Bool = false,
+        upwind_alpha::Real = 0.5,
+        upwind_mode::Symbol = :isotropic,
+        upwind_floor::Real = 0.1,
+        upwind_alpha_w::Real = 0.0,
         n_floor::Real = 1.0e-4,
         n_bg::Real = 1.0,
         poisson_method::Symbol = :auto,
@@ -182,6 +190,15 @@ function Simulation(;
         throw(ArgumentError("max_blocks_per_cell must be >= 0 (got $max_blocks_per_cell)"))
     gf = Float64(sparse_growth_factor)
     gf > 1.0 || throw(ArgumentError("sparse_growth_factor must be > 1.0 (got $sparse_growth_factor)"))
+    ua = Float64(upwind_alpha)
+    ua >= 0.0 || throw(ArgumentError("upwind_alpha must be >= 0 (got $upwind_alpha)"))
+    upwind_mode in (:isotropic, :sensor) ||
+        throw(ArgumentError("Unsupported upwind_mode :$upwind_mode; expected :isotropic or :sensor"))
+    uf = Float64(upwind_floor)
+    (uf >= 0.0 && uf <= 1.0) ||
+        throw(ArgumentError("upwind_floor must be in [0, 1] (got $upwind_floor)"))
+    uaw = Float64(upwind_alpha_w)
+    uaw >= 0.0 || throw(ArgumentError("upwind_alpha_w must be >= 0 (got $upwind_alpha_w)"))
 
     grid = if grid_override !== nothing
         grid_override::DGGrid{dim}
@@ -239,7 +256,7 @@ function Simulation(;
         (Float64(un[1]), Float64(un[2]), Float64(un[3])),
         (Float64(E0[1]), Float64(E0[2]), Float64(E0[3])),
         Float64(cgl_isotropization_rate), cgl_isotropization_mode,
-        Float64(eta), Float64(eta_h), upwind_fields, Float64(n_floor), Float64(n_bg),
+        Float64(eta), Float64(eta_h), upwind_fields, ua, upwind_mode, uf, uaw, Float64(n_floor), Float64(n_bg),
         poisson_method, background_field, bc_type, bcs, obstacle, collisions, ion_source,
         ionosphere_eff, species, adapt_sparse, Float64(f_spawn), Float64(f_prune),
         chunk_v, max_blocks_per_cell, gf, units, be,
@@ -267,6 +284,10 @@ function _build_simulation(
         eta::Float64,
         eta_h::Float64,
         upwind_fields::Bool,
+        upwind_alpha::Float64,
+        upwind_mode::Symbol,
+        upwind_floor::Float64,
+        upwind_alpha_w::Float64,
         n_floor::Float64,
         n_bg::Float64,
         poisson_method::Symbol,
@@ -323,7 +344,7 @@ function _build_simulation(
         0.0, 0, 0.0, cfl, n_subcycles, mode, use_limiter, r_core,
         Te, gamma_e, electron_mass, nu_en, un, E0,
         cgl_isotropization_rate, cgl_isotropization_mode,
-        eta, eta_h, upwind_fields, n_floor, n_bg,
+        eta, eta_h, upwind_fields, upwind_alpha, upwind_mode, upwind_floor, upwind_alpha_w, n_floor, n_bg,
         poisson_method, background_field, bc_type, bcs, obstacle, obs_masks, collisions, ion_source,
         ionosphere_eff, ms_state, adapt_sparse, f_spawn, f_prune,
         chunk_v, max_blocks_per_cell, gf, Dict{Int, AMRMortarPlan}(),

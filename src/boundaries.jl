@@ -103,8 +103,9 @@ end
     apply_domain_boundaries_fields!(fields, grid, bcs::DomainBoundaries, lev=0)
 
 Enforce outer magnetic/GLM field boundary conditions (`:inflow` pinning to `B_sw` or
-`B_sw - B₀` when `shield_B0 = true`, `:conducting_wall` zero tangential `E` & zero-gradient `B`,
-`:outflow`/`:reflecting` zero-gradient `B` & `ψ`) on AMReX `MultiFab`s.
+`B_sw - B₀` when `shield_B0 = true`, `:conducting_wall` zero normal `B`, zero tangential `E`,
+and zero-gradient tangential `B` & `ψ`, `:outflow`/`:reflecting` zero-gradient `B` & `ψ`) on
+AMReX `MultiFab`s.
 """
 function apply_domain_boundaries_fields!(
         fields::DGHybridFields{ND},
@@ -173,18 +174,25 @@ function apply_domain_boundaries_fields!(
                             bz_a[i, j, k, sp_f] = bz_a[i, j, k, sp_i]
                             psi_a[i, j, k, sp_f] = psi_a[i, j, k, sp_i]
                         elseif fkind === :conducting_wall
-                            if ND >= 2
-                                bx_a[i, j, k, sp_f] = bx_a[i, j, k, sp_i]
-                            end
-                            by_a[i, j, k, sp_f] = by_a[i, j, k, sp_i]
-                            bz_a[i, j, k, sp_f] = bz_a[i, j, k, sp_i]
                             if ax == 1
+                                if ND >= 2
+                                    bx_a[i, j, k, sp_f] = 0.0
+                                end
+                                by_a[i, j, k, sp_f] = by_a[i, j, k, sp_i]
+                                bz_a[i, j, k, sp_f] = bz_a[i, j, k, sp_i]
                                 ey_a[i, j, k, sp_f] = 0.0; ez_a[i, j, k, sp_f] = 0.0
                             elseif ax == 2
+                                bx_a[i, j, k, sp_f] = bx_a[i, j, k, sp_i]
+                                by_a[i, j, k, sp_f] = 0.0
+                                bz_a[i, j, k, sp_f] = bz_a[i, j, k, sp_i]
                                 ex_a[i, j, k, sp_f] = 0.0; ez_a[i, j, k, sp_f] = 0.0
                             else
+                                bx_a[i, j, k, sp_f] = bx_a[i, j, k, sp_i]
+                                by_a[i, j, k, sp_f] = by_a[i, j, k, sp_i]
+                                bz_a[i, j, k, sp_f] = 0.0
                                 ex_a[i, j, k, sp_f] = 0.0; ey_a[i, j, k, sp_f] = 0.0
                             end
+                            psi_a[i, j, k, sp_f] = psi_a[i, j, k, sp_i]
                         end
                     end
                 end

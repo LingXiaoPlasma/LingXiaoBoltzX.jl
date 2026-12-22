@@ -2839,6 +2839,8 @@ end
             Te = sim.Te, gamma_e = sim.gamma_e, electron_model = sim.electron_model,
             electron_mass = sim.electron_mass, nu_en = sim.nu_en, un = sim.un,
             eta = sim.eta, eta_h = sim.eta_h, upwind_fields = sim.upwind_fields,
+            upwind_alpha = sim.upwind_alpha, upwind_mode = sim.upwind_mode,
+            upwind_floor = sim.upwind_floor, upwind_alpha_w = sim.upwind_alpha_w,
             n_floor = sim.n_floor,
         )
     else
@@ -2848,6 +2850,8 @@ end
             Te = sim.Te, gamma_e = sim.gamma_e, electron_model = Val(sim.electron_model),
             electron_mass = sim.electron_mass, nu_en = sim.nu_en, un = sim.un,
             eta = sim.eta, eta_h = sim.eta_h, upwind_fields = sim.upwind_fields,
+            upwind_alpha = sim.upwind_alpha, upwind_mode = sim.upwind_mode,
+            upwind_floor = sim.upwind_floor, upwind_alpha_w = sim.upwind_alpha_w,
             n_floor = sim.n_floor,
         )
     end
@@ -2896,14 +2900,16 @@ function _advance_single_level_hybrid!(
                     _accumulate_subcycle_field_flux!(
                         crse_field_reg, sim.fields, sim.basis_f64, grid, l + 1, w_f;
                         is_fine = false, plan = get_amr_mortar_plan(sim, l + 1),
-                        ch = grid.ch, upwind_fields = sim.upwind_fields, upwind_alpha = 0.5,
+                        ch = grid.ch, upwind_fields = (sim.upwind_fields && sim.upwind_mode === :isotropic),
+                        upwind_alpha = sim.upwind_alpha,
                     )
             end
                 if parent_field_reg !== nothing
                     _accumulate_subcycle_field_flux!(
                         parent_field_reg, sim.fields, sim.basis_f64, grid, l, w_f;
                         is_fine = true, plan = get_amr_mortar_plan(sim, l),
-                        ch = grid.ch, upwind_fields = sim.upwind_fields, upwind_alpha = 0.5,
+                        ch = grid.ch, upwind_fields = (sim.upwind_fields && sim.upwind_mode === :isotropic),
+                        upwind_alpha = sim.upwind_alpha,
                     )
             end
             end

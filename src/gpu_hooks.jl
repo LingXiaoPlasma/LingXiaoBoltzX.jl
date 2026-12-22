@@ -99,6 +99,7 @@ for _fn in (
     :_gpu_accumulate_subcycle_vlasov_flux!,
     :_gpu_activate_halo_blocks!,
     :_gpu_add_upwind_dissipation_mf!,
+    :_gpu_add_upwind_sensor_mf!,
     :_gpu_advance_electron_pressure_cgl!,
     :_gpu_advance_electron_pressure_pe!,
     :_gpu_advect_axis!,
