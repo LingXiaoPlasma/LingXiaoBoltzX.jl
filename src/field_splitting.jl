@@ -118,13 +118,15 @@ function fill_background_field!(
     ) where {ND, P}
     if grid.is_gpu
         if Base.isbits(bg)
-            _gpu_fill_background_field!(fields, basis, grid, bg)
-            for lev in 0:finest_level(grid)
-                L = lev + 1
-                geom = AMReX.geometry(grid, lev)
-                AMReX.fill_boundary!(fields.B0x[L], geom)
-                AMReX.fill_boundary!(fields.B0y[L], geom)
-                AMReX.fill_boundary!(fields.B0z[L], geom)
+            _with_gpu_stream(grid; sync_on_exit = false) do
+                _gpu_fill_background_field!(fields, basis, grid, bg)
+                for lev in 0:finest_level(grid)
+                    L = lev + 1
+                    geom = AMReX.geometry(grid, lev)
+                    AMReX.fill_boundary!(fields.B0x[L], geom)
+                    AMReX.fill_boundary!(fields.B0y[L], geom)
+                    AMReX.fill_boundary!(fields.B0z[L], geom)
+                end
             end
             return fields
         end

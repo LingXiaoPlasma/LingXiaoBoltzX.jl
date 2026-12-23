@@ -1084,62 +1084,64 @@ function _gpu_add_upwind_sensor_mf!(
     geom = AMReX.geometry(grid, lev)
     has_B0 = fields.has_B0
 
-    if ND >= 2 && compute_J
-        compute_current_density!(fields, basis, grid, lev)
-    elseif fill_B_ghosts
+    _with_gpu_stream(grid; sync_on_exit = false) do
+        if ND >= 2 && compute_J
+            compute_current_density!(fields, basis, grid, lev)
+        elseif fill_B_ghosts
+            if ND >= 2
+                AMReX.fill_boundary!(fields.Bx[L], geom)
+            end
+            AMReX.fill_boundary!(fields.By[L], geom)
+            AMReX.fill_boundary!(fields.Bz[L], geom)
+        end
         if ND >= 2
-            AMReX.fill_boundary!(fields.Bx[L], geom)
+            AMReX.fill_boundary!(fields.Jx[L], geom)
+            AMReX.fill_boundary!(fields.Jy[L], geom)
+            if ND == 3
+                AMReX.fill_boundary!(fields.Jz[L], geom)
+            end
         end
-        AMReX.fill_boundary!(fields.By[L], geom)
-        AMReX.fill_boundary!(fields.Bz[L], geom)
-    end
-    if ND >= 2
-        AMReX.fill_boundary!(fields.Jx[L], geom)
-        AMReX.fill_boundary!(fields.Jy[L], geom)
-        if ND == 3
-            AMReX.fill_boundary!(fields.Jz[L], geom)
+        if fill_static_ghosts
+            _fill_sensor_static_ghosts!(fields, geom, lev, Val(ND), is_pe)
         end
-    end
-    if fill_static_ghosts
-        _fill_sensor_static_ghosts!(fields, geom, lev, Val(ND), is_pe)
-    end
 
-    rby_d = _mf_desc(fields.rhs_By[L])
-    rby_d.n_fabs == 0 && return nothing
-    rbx_d = _mf_desc(fields.rhs_Bx[L])
-    rbz_d = _mf_desc(fields.rhs_Bz[L])
-    bx_d = _mf_desc(fields.Bx[L])
-    by_d = _mf_desc(fields.By[L])
-    bz_d = _mf_desc(fields.Bz[L])
-    b0x_d = has_B0 ? _mf_desc(fields.B0x[L]) : bx_d
-    b0y_d = has_B0 ? _mf_desc(fields.B0y[L]) : by_d
-    b0z_d = has_B0 ? _mf_desc(fields.B0z[L]) : bz_d
-    n_d = _mf_desc(fields.n[L])
-    ux_d = _mf_desc(fields.ux[L])
-    uy_d = ND >= 2 ? _mf_desc(fields.uy[L]) : ux_d
-    uz_d = ND == 3 ? _mf_desc(fields.uz[L]) : ux_d
-    jx_d = ND >= 2 ? _mf_desc(fields.Jx[L]) : ux_d
-    jy_d = ND >= 2 ? _mf_desc(fields.Jy[L]) : ux_d
-    jz_d = ND == 3 ? _mf_desc(fields.Jz[L]) : ux_d
-    pe_d = is_pe ? _mf_desc(fields.Pe[L]) : n_d
+        rby_d = _mf_desc(fields.rhs_By[L])
+        rby_d.n_fabs == 0 && return nothing
+        rbx_d = _mf_desc(fields.rhs_Bx[L])
+        rbz_d = _mf_desc(fields.rhs_Bz[L])
+        bx_d = _mf_desc(fields.Bx[L])
+        by_d = _mf_desc(fields.By[L])
+        bz_d = _mf_desc(fields.Bz[L])
+        b0x_d = has_B0 ? _mf_desc(fields.B0x[L]) : bx_d
+        b0y_d = has_B0 ? _mf_desc(fields.B0y[L]) : by_d
+        b0z_d = has_B0 ? _mf_desc(fields.B0z[L]) : bz_d
+        n_d = _mf_desc(fields.n[L])
+        ux_d = _mf_desc(fields.ux[L])
+        uy_d = ND >= 2 ? _mf_desc(fields.uy[L]) : ux_d
+        uz_d = ND == 3 ? _mf_desc(fields.uz[L]) : ux_d
+        jx_d = ND >= 2 ? _mf_desc(fields.Jx[L]) : ux_d
+        jy_d = ND >= 2 ? _mf_desc(fields.Jy[L]) : ux_d
+        jz_d = ND == 3 ? _mf_desc(fields.Jz[L]) : ux_d
+        pe_d = is_pe ? _mf_desc(fields.Pe[L]) : n_d
 
-    dom = AMReX.domain(geom)
-    drx, dry, drz = AMReX.bounds(dom)
-    dlo = (first(drx), first(dry), first(drz))
-    dhi = (last(drx), last(dry), last(drz))
-    inv_dx_raw = AMReX.inv_cell_sizes(geom)
-    inv_dx = (Float64(inv_dx_raw[1]), ND >= 2 ? Float64(inv_dx_raw[2]) : 0.0, ND >= 3 ? Float64(inv_dx_raw[3]) : 0.0)
-    mx, my, mz = _mf_max_fab_dims(fields.rhs_By[L])
-    _gpu_upwind_sensor_kernel!(cuda_backend(), _choose_wg(mx, my, mz))(
-        rbx_d, rby_d, rbz_d,
-        bx_d, by_d, bz_d, b0x_d, b0y_d, b0z_d,
-        n_d, ux_d, uy_d, uz_d, jx_d, jy_d, jz_d, pe_d,
-        basis.w, basis.modal_hi, basis.w_inv[1], basis.w_inv[P],
-        dlo, dhi, grid.is_periodic, inv_dx, grid.di_scale,
-        Te, gamma_e, is_pe, n_floor, phi_floor, alpha_w, has_B0,
-        Val(P), Val(ND);
-        ndrange = (mx, my, mz * rby_d.n_fabs),
-    )
+        dom = AMReX.domain(geom)
+        drx, dry, drz = AMReX.bounds(dom)
+        dlo = (first(drx), first(dry), first(drz))
+        dhi = (last(drx), last(dry), last(drz))
+        inv_dx_raw = AMReX.inv_cell_sizes(geom)
+        inv_dx = (Float64(inv_dx_raw[1]), ND >= 2 ? Float64(inv_dx_raw[2]) : 0.0, ND >= 3 ? Float64(inv_dx_raw[3]) : 0.0)
+        mx, my, mz = _mf_max_fab_dims(fields.rhs_By[L])
+        _gpu_upwind_sensor_kernel!(cuda_backend(), _choose_wg(mx, my, mz))(
+            rbx_d, rby_d, rbz_d,
+            bx_d, by_d, bz_d, b0x_d, b0y_d, b0z_d,
+            n_d, ux_d, uy_d, uz_d, jx_d, jy_d, jz_d, pe_d,
+            basis.w, basis.modal_hi, basis.w_inv[1], basis.w_inv[P],
+            dlo, dhi, grid.is_periodic, inv_dx, grid.di_scale,
+            Te, gamma_e, is_pe, n_floor, phi_floor, alpha_w, has_B0,
+            Val(P), Val(ND);
+            ndrange = (mx, my, mz * rby_d.n_fabs),
+        )
+    end
     return nothing
 end
 
