@@ -2,6 +2,7 @@ ENV["OMP_NUM_THREADS"] = get(ENV, "OMP_NUM_THREADS", "1")
 
 using Test
 using AMReX
+using JLD2
 using LingXiaoBoltzX
 
 if !AMReX.amrex_initialized()
