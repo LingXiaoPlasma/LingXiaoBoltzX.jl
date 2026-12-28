@@ -218,6 +218,9 @@ using LingXiaoBoltzX
         @test_throws ArgumentError Simulation(; P = 1)
         @test_throws ArgumentError Simulation(; cfl = -0.1)
         @test_throws ArgumentError Simulation(; bc_type = :bogus)
+        @test_throws "adapt_sparse = true requires sparse = true" Simulation(;
+            sparse = false, adapt_sparse = true,
+        )
 
         called_pin = Ref(0)
         sim_ls = Simulation(;
