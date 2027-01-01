@@ -186,6 +186,8 @@ function Simulation(;
         throw(ArgumentError("Unsupported cgl_isotropization_mode :$cgl_isotropization_mode"))
     bc_type in (:outflow, :reflect, :reflect_odd) ||
         throw(ArgumentError("Unsupported bc_type :$bc_type"))
+    adapt_sparse && !sparse &&
+        throw(ArgumentError("adapt_sparse = true requires sparse = true"))
     max_blocks_per_cell >= 0 ||
         throw(ArgumentError("max_blocks_per_cell must be >= 0 (got $max_blocks_per_cell)"))
     gf = Float64(sparse_growth_factor)
